@@ -155,8 +155,15 @@ public final class PeerConnection: @unchecked Sendable {
             if let data, !data.isEmpty {
                 do {
                     let frames = try self.codec.append(data)
+                    var batchedCoalesced: [WireMessage] = []
+                    batchedCoalesced.reserveCapacity(frames.count)
                     for frame in frames {
-                        try self.handleIncomingFrame(frame)
+                        if let decoded = try self.decodeIncomingFrame(frame) {
+                            Self.appendCoalescingHID(&batchedCoalesced, message: decoded)
+                        }
+                    }
+                    for msg in batchedCoalesced {
+                        self.eventHandler?(.message(msg))
                     }
                 } catch {
                     self.closeInternal(notifyClosed: false, errorMessage: "协议解包或解密失败: \(error.localizedDescription)")
@@ -178,7 +185,7 @@ public final class PeerConnection: @unchecked Sendable {
         }
     }
 
-    private func handleIncomingFrame(_ frame: RawFrame) throws {
+    private func decodeIncomingFrame(_ frame: RawFrame) throws -> WireMessage? {
         if frame.channel == .handshake {
             guard !hasCompletedCryptoHandshake else {
                 throw CryptoError.decryptionFailed
@@ -194,15 +201,40 @@ public final class PeerConnection: @unchecked Sendable {
                 identityPublicKeyBase64: remoteHello.identityPublicKeyBase64
             )
             eventHandler?(.handshakeCompleted(remoteHello: remoteHello, pairingCode: pairingCode, autoTrusted: autoTrusted))
-            return
+            return nil
         }
 
         guard hasCompletedCryptoHandshake else {
             throw CryptoError.handshakeNotCompleted
         }
         let plaintext = try crypto.decrypt(frame.payload)
-        let message = try WireMessageCodec.decode(plaintext)
-        eventHandler?(.message(message))
+        return try WireMessageCodec.decode(plaintext)
+    }
+
+    private static func appendCoalescingHID(_ list: inout [WireMessage], message: WireMessage) {
+        if let last = list.last {
+            switch (last, message) {
+            case (.hidMouseMove(let ldx, let ldy, let lmask), .hidMouseMove(let dx, let dy, let mask)) where lmask == mask:
+                list[list.count - 1] = .hidMouseMove(
+                    dx: ldx + dx,
+                    dy: ldy + dy,
+                    buttonMask: mask
+                )
+                return
+            case (.hidScroll(let ldx, let ldy, let lcont, let lflags), .hidScroll(let dx, let dy, let cont, let flags))
+                where lcont == cont && lflags == flags:
+                list[list.count - 1] = .hidScroll(
+                    dx: ldx + dx,
+                    dy: ldy + dy,
+                    isContinuous: cont,
+                    flags: flags
+                )
+                return
+            default:
+                break
+            }
+        }
+        list.append(message)
     }
 
     private func drainSendQueue() {

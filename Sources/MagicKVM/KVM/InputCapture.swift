@@ -14,7 +14,7 @@ public protocol InputCaptureDelegate: AnyObject {
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
 }
 
-/// 隐藏停靠光标的 4x4 透明无焦点浮窗
+/// 隐藏停靠光标的透明无焦点视图
 private final class HiddenCursorOverlayView: NSView {
     private static let invisibleCursor: NSCursor = {
         let image = NSImage(size: NSSize(width: 16, height: 16))
@@ -26,79 +26,129 @@ private final class HiddenCursorOverlayView: NSView {
     }
 }
 
-/// 全局 CGEventTap 输入捕获与拖拽边缘热区探测器（纯事件驱动，无定时器/无轮询）
-@MainActor
-public final class InputCapture {
+/// 可激活为 Key Window 的透明停靠窗，确保跨屏期间主控端处于前台以锁住与隐藏本机光标
+private final class CursorCaptureWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// 全局 CGEventTap 输入捕获与拖拽边缘热区探测器
+/// 核心事件拦截运行在独立 .userInteractive 线程的 CFRunLoop 上，完全脱离主线程并直通发送队列（零定时器/零轮询/零睡眠）
+public final class InputCapture: @unchecked Sendable {
     public static let edgeShowThreshold: CGFloat = 96.0
     public static let edgeHideThreshold: CGFloat = 160.0
 
-    public weak var delegate: InputCaptureDelegate?
+    @MainActor public weak var delegate: InputCaptureDelegate?
 
-    public var isConnected: Bool = false {
-        didSet {
-            if !isConnected {
-                setControllingRemote(false)
-                resetDragState()
+    /// 高速 HID 事件直通发送闭包（在独立捕获线程直接触发，不经过主线程）
+    public var onDirectHIDSend: (@Sendable (WireMessage) -> Void)? {
+        get { stateLock.withLock { _onDirectHIDSend } }
+        set { stateLock.withLock { _onDirectHIDSend = newValue } }
+    }
+
+    public var isConnected: Bool {
+        get { stateLock.withLock { _isConnected } }
+        set {
+            let becameDisconnected = stateLock.withLock { () -> Bool in
+                _isConnected = newValue
+                return !newValue
+            }
+            if becameDisconnected {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.setControllingRemote(false)
+                    self.setBeingControlledByRemote(false)
+                    self.resetDragState()
+                }
             }
         }
     }
-    public var edgeTowardsPeer: ScreenEdge = .right
-    public var isEdgeDropEnabled: Bool = true
-    public var isF1ScreenshotEnabled: Bool = false
 
-    public private(set) var isControllingRemote: Bool = false
-    public private(set) var isTapRunning: Bool = false
+    public var edgeTowardsPeer: ScreenEdge {
+        get { stateLock.withLock { _edgeTowardsPeer } }
+        set { stateLock.withLock { _edgeTowardsPeer = newValue } }
+    }
+
+    public var isEdgeDropEnabled: Bool {
+        get { stateLock.withLock { _isEdgeDropEnabled } }
+        set { stateLock.withLock { _isEdgeDropEnabled = newValue } }
+    }
+
+    public var isF1ScreenshotEnabled: Bool {
+        get { stateLock.withLock { _isF1ScreenshotEnabled } }
+        set { stateLock.withLock { _isF1ScreenshotEnabled = newValue } }
+    }
+
+    public var isControllingRemote: Bool {
+        stateLock.withLock { _isControllingRemote }
+    }
+
+    public var isTapRunning: Bool {
+        stateLock.withLock { _isTapRunning }
+    }
 
     private let displayGeometry: DisplayGeometry
+    private let stateLock = NSLock()
+    private let tapLock = NSLock()
+
+    // 快速状态快照（捕获线程与主线程共享）
+    private var _isConnected: Bool = false
+    private var _isControllingRemote: Bool = false
+    private var _isBeingControlledByRemote: Bool = false
+    private var _edgeTowardsPeer: ScreenEdge = .right
+    private var _isEdgeDropEnabled: Bool = true
+    private var _isF1ScreenshotEnabled: Bool = false
+    private var _parkPoint: CGPoint = .zero
+    private var _remoteButtonMask: UInt8 = 0
+    private var _onDirectHIDSend: (@Sendable (WireMessage) -> Void)?
+
+    // 独立捕获线程资源
+    private var captureThread: Thread?
+    private var captureRunLoop: CFRunLoop?
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var selfReference: Unmanaged<InputCapture>?
+    private var _isTapRunning: Bool = false
+
+    // 主线程 UI 状态
     private var terminateObserver: NSObjectProtocol?
+    private var cursorParkWindow: CursorCaptureWindow?
+    private var previousFrontmostApp: NSRunningApplication?
+    private var isCursorHidden: Bool = false
+    private var isUIParkedForRemote: Bool = false
 
-    // 停靠透明光标的小浮窗
-    private var cursorParkPanel: NSPanel?
-
-    // 拖拽监测状态
+    // 拖拽监测状态（仅主线程读写）
     private var lastDragChangeCount: Int = -1
     private var isDraggingLocalFiles: Bool = false
     private var isDropPanelShowing: Bool = false
 
-    // 当前远端按下按键掩码（Bit0=左键, Bit1=右键, Bit2=中键）
-    private var remoteButtonMask: UInt8 = 0
-
     public init(displayGeometry: DisplayGeometry) {
         self.displayGeometry = displayGeometry
-        self.lastDragChangeCount = NSPasteboard(name: .drag).changeCount
+        DisplayGeometry.configureZeroEventSuppression()
+        if Thread.isMainThread {
+            self.lastDragChangeCount = NSPasteboard(name: .drag).changeCount
+        }
         self.terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.emergencyRestoreCursorAssociation()
-            }
+            self?.emergencyRestoreCursorAssociation()
         }
     }
 
     deinit {
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
         if let observer = terminateObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-        }
-        selfReference?.release()
+        stopCaptureThreadOnly()
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
     }
 
     public static func hasAccessibilityPermission() -> Bool {
         AXIsProcessTrusted()
     }
 
+    @MainActor
     public static func requestAccessibilityPermission() {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
@@ -107,20 +157,49 @@ public final class InputCapture {
         }
     }
 
+    @MainActor
     @discardableResult
     public func startIfPermitted() -> Bool {
         guard Self.hasAccessibilityPermission() else {
             stop()
             return false
         }
-        if eventTap != nil {
-            if let tap = eventTap {
+
+        let alreadyRunning = tapLock.withLock { () -> Bool in
+            if let tap = eventTap, captureThread != nil, _isTapRunning {
                 CGEvent.tapEnable(tap: tap, enable: true)
-                isTapRunning = true
+                return true
             }
+            return false
+        }
+        if alreadyRunning {
             return true
         }
 
+        // 确保旧线程完全退出后再新建
+        stopCaptureThreadOnly()
+
+        let startupSemaphore = DispatchSemaphore(value: 0)
+        var startSucceeded = false
+
+        let thread = Thread { [weak self] in
+            guard let self else {
+                startupSemaphore.signal()
+                return
+            }
+            self.runCaptureThread(startupSemaphore: startupSemaphore, resultFlag: &startSucceeded)
+        }
+        thread.name = "com.magickvm.hid.capture"
+        thread.qualityOfService = .userInteractive
+        tapLock.withLock {
+            self.captureThread = thread
+        }
+        thread.start()
+        startupSemaphore.wait()
+        return startSucceeded
+    }
+
+    private func runCaptureThread(startupSemaphore: DispatchSemaphore, resultFlag: UnsafeMutablePointer<Bool>) {
         let eventMask: CGEventMask = [
             CGEventType.mouseMoved,
             CGEventType.leftMouseDown,
@@ -151,82 +230,199 @@ public final class InputCapture {
                     return Unmanaged.passUnretained(event)
                 }
                 let capture = Unmanaged<InputCapture>.fromOpaque(userInfo).takeUnretainedValue()
-                return MainActor.assumeIsolated {
-                    capture.handleTapEvent(proxy: proxy, type: type, event: event)
-                }
+                return capture.handleTapEvent(proxy: proxy, type: type, event: event)
             },
             userInfo: retainedSelf.toOpaque()
         ) else {
             retainedSelf.release()
-            isTapRunning = false
-            return false
-        }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        self.selfReference = retainedSelf
-        self.eventTap = tap
-        self.runLoopSource = source
-        self.isTapRunning = true
-        return true
-    }
-
-    public func stop() {
-        setControllingRemote(false)
-        resetDragState()
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            runLoopSource = nil
-        }
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-            eventTap = nil
-        }
-        if let ref = selfReference {
-            selfReference = nil
-            ref.release()
-        }
-        isTapRunning = false
-    }
-
-    public func setControllingRemote(_ active: Bool, returnPoint: CGPoint? = nil) {
-        if active == isControllingRemote {
-            if !active, let point = returnPoint {
-                CGWarpMouseCursorPosition(point)
+            tapLock.withLock {
+                self._isTapRunning = false
+                self.captureThread = nil
             }
+            resultFlag.pointee = false
+            startupSemaphore.signal()
             return
         }
 
-        isControllingRemote = active
-        remoteButtonMask = 0
+        let currentLoop = CFRunLoopGetCurrent()
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(currentLoop, source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
 
+        tapLock.withLock {
+            self.eventTap = tap
+            self.runLoopSource = source
+            self.captureRunLoop = currentLoop
+            self._isTapRunning = true
+        }
+        resultFlag.pointee = true
+        startupSemaphore.signal()
+
+        CFRunLoopRun()
+
+        // 退出 CFRunLoop 后清理所有事件监听句柄并平衡保留计数
+        CGEvent.tapEnable(tap: tap, enable: false)
+        if let source {
+            CFRunLoopRemoveSource(currentLoop, source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
+        }
+        CFMachPortInvalidate(tap)
+
+        tapLock.withLock {
+            if self.eventTap === tap { self.eventTap = nil }
+            if self.runLoopSource === source { self.runLoopSource = nil }
+            if self.captureRunLoop === currentLoop { self.captureRunLoop = nil }
+            self.captureThread = nil
+            self._isTapRunning = false
+        }
+        retainedSelf.release()
+    }
+
+    private func stopCaptureThreadOnly() {
+        let loopToStop = tapLock.withLock { () -> CFRunLoop? in
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+            }
+            if let src = runLoopSource, let loop = captureRunLoop {
+                CFRunLoopRemoveSource(loop, src, .commonModes)
+                CFRunLoopSourceInvalidate(src)
+            }
+            if let tap = eventTap {
+                CFMachPortInvalidate(tap)
+            }
+            _isTapRunning = false
+            return captureRunLoop
+        }
+        if let loopToStop {
+            CFRunLoopStop(loopToStop)
+        }
+    }
+
+    @MainActor
+    public func stop() {
+        stopCaptureThreadOnly()
+        setControllingRemote(false)
+        setBeingControlledByRemote(false)
+        resetDragState()
+    }
+
+    public func setBeingControlledByRemote(_ active: Bool) {
+        stateLock.withLock {
+            _isBeingControlledByRemote = active
+        }
+    }
+
+    @MainActor
+    public func setControllingRemote(_ active: Bool, returnPoint: CGPoint? = nil) {
         if active {
-            resetDragState()
             let mainBounds = displayGeometry.mainDisplayBounds
-            let parkPoint = CGPoint(x: mainBounds.midX, y: mainBounds.midY)
+            let parkPt = Self.computeParkPoint(in: mainBounds)
+            let alreadyControlling = stateLock.withLock { () -> Bool in
+                let prev = _isControllingRemote
+                _isControllingRemote = true
+                _remoteButtonMask = 0
+                _parkPoint = parkPt
+                return prev
+            }
+            if alreadyControlling && isUIParkedForRemote {
+                return
+            }
+
+            resetDragState()
+            isUIParkedForRemote = true
+            DisplayGeometry.configureZeroEventSuppression()
+
+            // 记下离开前的前台应用，确保退出控制后把焦点还给用户正在使用的软件
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previousFrontmostApp = front
+            }
+
+            showCursorParkWindow(atQuartzPoint: parkPt)
+            NSRunningApplication.current.activate(options: [])
+            if !isCursorHidden {
+                CGDisplayHideCursor(CGMainDisplayID())
+                NSCursor.hide()
+                isCursorHidden = true
+            }
             CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
-            CGWarpMouseCursorPosition(parkPoint)
-            showCursorParkPanel(atQuartzPoint: parkPoint)
+            CGWarpMouseCursorPosition(parkPt)
         } else {
-            hideCursorParkPanel()
+            let wasControlling = stateLock.withLock { () -> Bool in
+                let prev = _isControllingRemote
+                _isControllingRemote = false
+                _remoteButtonMask = 0
+                return prev
+            }
+            let wasParked = isUIParkedForRemote
+            isUIParkedForRemote = false
+
+            if !wasControlling && !wasParked && !isCursorHidden {
+                if let point = returnPoint {
+                    DisplayGeometry.configureZeroEventSuppression()
+                    CGWarpMouseCursorPosition(point)
+                }
+                return
+            }
+
+            if isCursorHidden {
+                NSCursor.unhide()
+                CGDisplayShowCursor(CGMainDisplayID())
+                isCursorHidden = false
+            }
+            hideCursorParkWindow()
+            DisplayGeometry.configureZeroEventSuppression()
             CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
             if let point = returnPoint {
                 CGWarpMouseCursorPosition(point)
             }
+            if let prevApp = previousFrontmostApp, !prevApp.isTerminated {
+                NSApp.yieldActivation(to: prevApp)
+                prevApp.activate(options: [])
+            }
+            previousFrontmostApp = nil
         }
     }
 
     public func emergencyRestoreCursorAssociation() {
-        hideCursorParkPanel()
-        isControllingRemote = false
-        remoteButtonMask = 0
+        stateLock.withLock {
+            _isControllingRemote = false
+            _isBeingControlledByRemote = false
+            _remoteButtonMask = 0
+        }
         CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        let restoreUI = { [weak self] in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                self.isUIParkedForRemote = false
+                if self.isCursorHidden {
+                    NSCursor.unhide()
+                    CGDisplayShowCursor(CGMainDisplayID())
+                    self.isCursorHidden = false
+                }
+                self.hideCursorParkWindow()
+                if let prevApp = self.previousFrontmostApp, !prevApp.isTerminated {
+                    NSApp.yieldActivation(to: prevApp)
+                    prevApp.activate(options: [])
+                }
+                self.previousFrontmostApp = nil
+            }
+        }
+        if Thread.isMainThread {
+            restoreUI()
+        } else {
+            DispatchQueue.main.async(execute: restoreUI)
+        }
     }
 
-    // MARK: - CGEventTap 主回调
+    private static func computeParkPoint(in mainBounds: CGRect) -> CGPoint {
+        guard mainBounds.width > 16, mainBounds.height > 16 else {
+            return CGPoint(x: mainBounds.midX, y: mainBounds.midY)
+        }
+        return CGPoint(x: mainBounds.maxX - 8, y: mainBounds.maxY - 8)
+    }
+
+    // MARK: - CGEventTap 主回调（运行在独立高优先级线程）
 
     private func handleTapEvent(
         proxy: CGEventTapProxy,
@@ -234,19 +430,37 @@ public final class InputCapture {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            let tap = tapLock.withLock { eventTap }
+            if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
         }
 
-        // 放行由 InputInjector 自身注入的事件，防止循环拦截
+        // 放行由 InputInjector 自身注入的事件，防止循环拦截与额外开销
         if event.getIntegerValueField(.eventSourceUserData) == InputInjector.injectedEventMagic {
             return Unmanaged.passUnretained(event)
         }
 
-        if isControllingRemote {
+        let (controlling, beingControlled) = stateLock.withLock {
+            (_isControllingRemote, _isBeingControlledByRemote)
+        }
+
+        if controlling {
             return handleRemoteControlEvent(type: type, event: event)
+        } else if beingControlled {
+            // 被对端控制期间，仅检查紧急退出热键，其余本机/注入事件零阻碍放行
+            if type == .keyDown {
+                let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+                let flags = event.flags
+                if keyCode == 53 && flags.contains(.maskControl) && flags.contains(.maskAlternate) {
+                    Task { @MainActor [weak self] in
+                        self?.delegate?.inputCaptureDidTriggerEmergencyReturn()
+                    }
+                    return nil
+                }
+            }
+            return Unmanaged.passUnretained(event)
         } else {
             return handleLocalModeEvent(type: type, event: event)
         }
@@ -256,41 +470,52 @@ public final class InputCapture {
         if type == .keyDown {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
+            let f1Enabled = stateLock.withLock { _isF1ScreenshotEnabled }
             let isCtrlOptA = keyCode == 0
                 && flags.contains(.maskControl)
                 && flags.contains(.maskAlternate)
                 && !flags.contains(.maskCommand)
-            let isPlainF1 = isF1ScreenshotEnabled
+            let isPlainF1 = f1Enabled
                 && keyCode == 122
                 && !flags.contains(.maskControl)
                 && !flags.contains(.maskAlternate)
                 && !flags.contains(.maskCommand)
             if isCtrlOptA || isPlainF1 {
-                delegate?.inputCaptureDidTriggerScreenshot()
+                Task { @MainActor [weak self] in
+                    self?.delegate?.inputCaptureDidTriggerScreenshot()
+                }
                 return nil
             }
         }
 
-        guard isConnected else { return Unmanaged.passUnretained(event) }
+        let (connected, dropEnabled, edge) = stateLock.withLock {
+            (_isConnected, _isEdgeDropEnabled, _edgeTowardsPeer)
+        }
+        guard connected else { return Unmanaged.passUnretained(event) }
 
         switch type {
         case .leftMouseDragged:
-            if isEdgeDropEnabled {
-                inspectFileDragAtCurrentPoint(event.location)
+            if dropEnabled {
+                let loc = event.location
+                Task { @MainActor [weak self] in
+                    self?.inspectFileDragAtCurrentPoint(loc)
+                }
             }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp:
-            if isDraggingLocalFiles || isDropPanelShowing {
-                resetDragState()
-                delegate?.inputCaptureDidEndFileDrag(self)
+            if dropEnabled {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.isDraggingLocalFiles || self.isDropPanelShowing {
+                        self.resetDragState()
+                        self.delegate?.inputCaptureDidEndFileDrag(self)
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved:
-            if isDraggingLocalFiles {
-                return Unmanaged.passUnretained(event)
-            }
             let loc = event.location
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
@@ -299,11 +524,29 @@ public final class InputCapture {
                 point: loc,
                 delta: CGVector(dx: dx, dy: dy),
                 bounds: bounds,
-                activeEdge: edgeTowardsPeer,
+                activeEdge: edge,
                 tolerance: 1.5
             ) {
-                delegate?.inputCaptureDidCrossToRemote(normalizedOffset: normalized)
-                return nil
+                let mainBounds = displayGeometry.mainDisplayBounds
+                let parkPt = Self.computeParkPoint(in: mainBounds)
+                let entered = stateLock.withLock { () -> Bool in
+                    guard !_isControllingRemote, !_isBeingControlledByRemote, _isConnected else {
+                        return false
+                    }
+                    _isControllingRemote = true
+                    _remoteButtonMask = 0
+                    _parkPoint = parkPt
+                    return true
+                }
+                if entered {
+                    DisplayGeometry.configureZeroEventSuppression()
+                    CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+                    CGWarpMouseCursorPosition(parkPt)
+                    Task { @MainActor [weak self] in
+                        self?.delegate?.inputCaptureDidCrossToRemote(normalizedOffset: normalized)
+                    }
+                    return nil
+                }
             }
             return Unmanaged.passUnretained(event)
 
@@ -319,84 +562,84 @@ public final class InputCapture {
             let flags = event.flags
             // 紧急切回快捷键：Control + Option + Esc (keyCode == 53)
             if keyCode == 53 && flags.contains(.maskControl) && flags.contains(.maskAlternate) {
-                delegate?.inputCaptureDidTriggerEmergencyReturn()
+                Task { @MainActor [weak self] in
+                    self?.delegate?.inputCaptureDidTriggerEmergencyReturn()
+                }
                 return nil
             }
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            delegate?.inputCapture(
-                self,
-                didSendRemoteHID: .hidKey(
-                    keyCode: keyCode,
-                    isDown: true,
-                    isRepeat: isRepeat,
-                    flags: flags.rawValue
-                )
-            )
+            dispatchHID(.hidKey(
+                keyCode: keyCode,
+                isDown: true,
+                isRepeat: isRepeat,
+                flags: flags.rawValue
+            ))
             return nil
 
         case .keyUp:
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            delegate?.inputCapture(
-                self,
-                didSendRemoteHID: .hidKey(
-                    keyCode: keyCode,
-                    isDown: false,
-                    isRepeat: false,
-                    flags: flags.rawValue
-                )
-            )
+            dispatchHID(.hidKey(
+                keyCode: keyCode,
+                isDown: false,
+                isRepeat: false,
+                flags: flags.rawValue
+            ))
             return nil
 
         case .flagsChanged:
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            delegate?.inputCapture(
-                self,
-                didSendRemoteHID: .hidFlagsChanged(keyCode: keyCode, flags: flags.rawValue)
-            )
+            dispatchHID(.hidFlagsChanged(keyCode: keyCode, flags: flags.rawValue))
             return nil
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
+            let (mask, parkPt) = stateLock.withLock { (_remoteButtonMask, _parkPoint) }
+
+            // 协作式激活在首帧完成前可能产生光标偏移，若偏离停靠点则零抑制归位
+            let loc = event.location
+            if abs(loc.x - parkPt.x) > 4.0 || abs(loc.y - parkPt.y) > 4.0 {
+                DisplayGeometry.configureZeroEventSuppression()
+                CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+                CGWarpMouseCursorPosition(parkPt)
+            }
+
             if dx != 0 || dy != 0 {
-                delegate?.inputCapture(
-                    self,
-                    didSendRemoteHID: .hidMouseMove(dx: dx, dy: dy, buttonMask: remoteButtonMask)
-                )
+                dispatchHID(.hidMouseMove(dx: dx, dy: dy, buttonMask: mask))
             }
             return nil
 
         case .leftMouseDown:
-            remoteButtonMask |= 0x01
+            stateLock.withLock { _remoteButtonMask |= 0x01 }
             sendMouseButton(button: 0, isDown: true, event: event)
             return nil
 
         case .leftMouseUp:
-            remoteButtonMask &= ~0x01
+            stateLock.withLock { _remoteButtonMask &= ~0x01 }
             sendMouseButton(button: 0, isDown: false, event: event)
             return nil
 
         case .rightMouseDown:
-            remoteButtonMask |= 0x02
+            stateLock.withLock { _remoteButtonMask |= 0x02 }
             sendMouseButton(button: 1, isDown: true, event: event)
             return nil
 
         case .rightMouseUp:
-            remoteButtonMask &= ~0x02
+            stateLock.withLock { _remoteButtonMask &= ~0x02 }
             sendMouseButton(button: 1, isDown: false, event: event)
             return nil
 
         case .otherMouseDown:
             let btn = UInt8(clamping: event.getIntegerValueField(.mouseEventButtonNumber))
-            remoteButtonMask |= 0x04
+            stateLock.withLock { _remoteButtonMask |= 0x04 }
             sendMouseButton(button: btn, isDown: true, event: event)
             return nil
 
         case .otherMouseUp:
             let btn = UInt8(clamping: event.getIntegerValueField(.mouseEventButtonNumber))
-            remoteButtonMask &= ~0x04
+            stateLock.withLock { _remoteButtonMask &= ~0x04 }
             sendMouseButton(button: btn, isDown: false, event: event)
             return nil
 
@@ -412,15 +655,12 @@ public final class InputCapture {
                 dy = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
             }
             if dx != 0 || dy != 0 {
-                delegate?.inputCapture(
-                    self,
-                    didSendRemoteHID: .hidScroll(
-                        dx: dx,
-                        dy: dy,
-                        isContinuous: isContinuous,
-                        flags: event.flags.rawValue
-                    )
-                )
+                dispatchHID(.hidScroll(
+                    dx: dx,
+                    dy: dy,
+                    isContinuous: isContinuous,
+                    flags: event.flags.rawValue
+                ))
             }
             return nil
 
@@ -431,20 +671,30 @@ public final class InputCapture {
 
     private func sendMouseButton(button: UInt8, isDown: Bool, event: CGEvent) {
         let clickCount = event.getIntegerValueField(.mouseEventClickState)
-        delegate?.inputCapture(
-            self,
-            didSendRemoteHID: .hidMouseButton(
-                button: button,
-                isDown: isDown,
-                clickCount: clickCount,
-                flags: event.flags.rawValue
-            )
-        )
+        dispatchHID(.hidMouseButton(
+            button: button,
+            isDown: isDown,
+            clickCount: clickCount,
+            flags: event.flags.rawValue
+        ))
     }
 
-    // MARK: - 拖拽文件检测与边缘热区触发
+    private func dispatchHID(_ message: WireMessage) {
+        if let fastSend = stateLock.withLock({ _onDirectHIDSend }) {
+            fastSend(message)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.delegate?.inputCapture(self, didSendRemoteHID: message)
+        }
+    }
 
+    // MARK: - 拖拽文件检测与边缘热区触发（仅主线程调用）
+
+    @MainActor
     private func inspectFileDragAtCurrentPoint(_ point: CGPoint) {
+        guard isConnected, isEdgeDropEnabled, !isControllingRemote else { return }
         let dragPasteboard = NSPasteboard(name: .drag)
         let currentCount = dragPasteboard.changeCount
         if currentCount != lastDragChangeCount {
@@ -482,6 +732,7 @@ public final class InputCapture {
         }
     }
 
+    @MainActor
     private func resetDragState() {
         isDraggingLocalFiles = false
         if isDropPanelShowing {
@@ -490,23 +741,26 @@ public final class InputCapture {
         }
     }
 
-    // MARK: - 透明光标停靠面板
+    // MARK: - 透明光标停靠窗口（仅主线程调用）
 
-    private func showCursorParkPanel(atQuartzPoint point: CGPoint) {
-        let quartzRect = CGRect(x: point.x - 2, y: point.y - 2, width: 4, height: 4)
+    @MainActor
+    private func showCursorParkWindow(atQuartzPoint point: CGPoint) {
+        let size: CGFloat = 80
+        let quartzRect = CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size)
         let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
 
-        let panel: NSPanel
-        if let existing = cursorParkPanel {
-            panel = existing
-            panel.setFrame(appKitRect, display: true)
+        let window: CursorCaptureWindow
+        if let existing = cursorParkWindow {
+            window = existing
+            window.setFrame(appKitRect, display: true)
         } else {
-            let created = NSPanel(
+            let created = CursorCaptureWindow(
                 contentRect: appKitRect,
-                styleMask: [.borderless, .nonactivatingPanel],
+                styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
             )
+            created.isReleasedWhenClosed = false
             created.isOpaque = false
             created.backgroundColor = .clear
             created.hasShadow = false
@@ -515,15 +769,16 @@ public final class InputCapture {
             created.ignoresMouseEvents = false
             let view = HiddenCursorOverlayView(frame: NSRect(origin: .zero, size: appKitRect.size))
             created.contentView = view
-            self.cursorParkPanel = created
-            panel = created
+            self.cursorParkWindow = created
+            window = created
         }
 
-        panel.orderFrontRegardless()
-        panel.invalidateCursorRects(for: panel.contentView ?? NSView())
+        window.makeKeyAndOrderFront(nil)
+        window.invalidateCursorRects(for: window.contentView ?? NSView())
     }
 
-    private func hideCursorParkPanel() {
-        cursorParkPanel?.orderOut(nil)
+    @MainActor
+    private func hideCursorParkWindow() {
+        cursorParkWindow?.orderOut(nil)
     }
 }

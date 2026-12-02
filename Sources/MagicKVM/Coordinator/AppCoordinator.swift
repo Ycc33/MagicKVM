@@ -88,6 +88,7 @@ public final class AppCoordinator: ObservableObject {
     private var activeObserver: NSObjectProtocol?
     private var didInitiateCurrentConnection = false
     private var isApplyingRemoteEdgeSync = false
+    private var hasPromptedAccessibilityOnRemoteRequest = false
     private var connectedPeerName: String = "对端 Mac"
 
     private enum Keys {
@@ -154,6 +155,15 @@ public final class AppCoordinator: ObservableObject {
         self.inputInjector.delegate = self
         self.edgeDropPanel.dropDelegate = self
         self.screenshotManager.delegate = self
+
+        let fastNetwork = self.networkManager
+        self.inputCapture.onDirectHIDSend = { message in
+            fastNetwork.send(message)
+        }
+        let fastInjector = self.inputInjector
+        self.networkManager.onFastHIDMessage = { message in
+            fastInjector.handle(message)
+        }
 
         self.fileTransferEngine.attach(transport: self)
         self.fileTransferEngine.onProgressUpdate = { [weak self] record in
@@ -324,6 +334,7 @@ public final class AppCoordinator: ObservableObject {
             networkManager.send(.leaveRemote(normalizedPos: 0.5))
         }
         if case .controlledByPeer = kvmRole {
+            inputCapture.setBeingControlledByRemote(false)
             inputInjector.endRemoteSession()
         }
         kvmRole = .idle
@@ -371,6 +382,7 @@ public final class AppCoordinator: ObservableObject {
     private func resetKVMAndTransfers(reason: String) {
         inputCapture.isConnected = false
         inputCapture.setControllingRemote(false)
+        inputCapture.setBeingControlledByRemote(false)
         inputInjector.endRemoteSession()
         edgeDropPanel.hidePanel()
         screenshotManager.isConnectedToPeer = false
@@ -440,8 +452,21 @@ extension AppCoordinator: NetworkManagerDelegate {
             isApplyingRemoteEdgeSync = false
 
         case .enterRemote(let returnEdge, let normalizedPos):
+            let trusted = InputCapture.hasAccessibilityPermission()
+            hasAccessibilityPermission = trusted
+            guard trusted else {
+                // 本机未开启辅助功能权限时立即把光标弹回对端，避免出现控制端隐藏光标且被控端无光标的“黑洞”状态
+                networkManager.send(.leaveRemote(normalizedPos: normalizedPos))
+                lastStatusNotice = "收到对端跨屏请求，但本机尚未开启「辅助功能」权限！请点击顶部「前往授权」开启"
+                if !hasPromptedAccessibilityOnRemoteRequest {
+                    hasPromptedAccessibilityOnRemoteRequest = true
+                    InputCapture.requestAccessibilityPermission()
+                }
+                return
+            }
             // 防止对端同时进入控制产生死锁：让出控制状态转为被控端
             inputCapture.setControllingRemote(false)
+            inputCapture.setBeingControlledByRemote(true)
             edgeDropPanel.hidePanel()
             inputInjector.beginRemoteSession(returnEdge: returnEdge, normalizedOffset: normalizedPos)
             kvmRole = .controlledByPeer(peerName: connectedPeerName)
@@ -454,10 +479,11 @@ extension AppCoordinator: NetworkManagerDelegate {
                     on: edgeTowardsPeer,
                     normalizedOffset: normalizedPos,
                     bounds: bounds,
-                    inset: 4.0
+                    inset: 16.0
                 )
                 inputCapture.setControllingRemote(false, returnPoint: returnPoint)
             } else if case .controlledByPeer = kvmRole {
+                inputCapture.setBeingControlledByRemote(false)
                 inputInjector.endRemoteSession()
             }
             kvmRole = .idle
@@ -513,10 +539,10 @@ extension AppCoordinator: FileTransferTransport {
 extension AppCoordinator: InputCaptureDelegate {
     public func inputCaptureDidCrossToRemote(normalizedOffset: Double) {
         guard case .connected = sessionState else { return }
-        pushClipboardIfChanged()
         inputCapture.setControllingRemote(true)
         kvmRole = .controllingPeer(peerName: connectedPeerName)
         networkManager.send(.enterRemote(returnEdge: edgeTowardsPeer.opposite, normalizedPos: normalizedOffset))
+        pushClipboardIfChanged()
     }
 
     public func inputCaptureDidTriggerEmergencyReturn() {
@@ -553,9 +579,10 @@ extension AppCoordinator: InputCaptureDelegate {
 
 extension AppCoordinator: InputInjectorDelegate {
     public func inputInjector(_ injector: InputInjector, didCrossReturnEdge normalizedOffset: Double) {
-        pushClipboardIfChanged()
+        inputCapture.setBeingControlledByRemote(false)
         kvmRole = .idle
         networkManager.send(.leaveRemote(normalizedPos: normalizedOffset))
+        pushClipboardIfChanged()
     }
 }
 

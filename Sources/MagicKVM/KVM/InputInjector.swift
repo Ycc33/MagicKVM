@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import MagicKVMCore
@@ -7,17 +8,44 @@ public protocol InputInjectorDelegate: AnyObject {
     func inputInjector(_ injector: InputInjector, didCrossReturnEdge normalizedOffset: Double)
 }
 
-/// 在被控端通过 CGEvent 还原远端传来的鼠标移动、双击拖拽、平滑滚轮与键盘组合键
-@MainActor
-public final class InputInjector {
+/// 在被控端独立 .userInteractive 队列上高速还原远端键鼠事件：
+/// 1. 内置待处理鼠标位移合并器（永远最多 1 个移动任务在飞，彻底消除排队延迟）
+/// 2. 同步更新 CGWarpMouseCursorPosition 硬件光标图层并唤醒光标可见性（0.0s 抑制间隔）
+public final class InputInjector: @unchecked Sendable {
     /// 写入所有注入事件的 userData 魔数，避免与 InputCapture 自身冲突
     public static let injectedEventMagic: Int64 = 0x4D4B564D // 'MKVM'
 
-    public weak var delegate: InputInjectorDelegate?
+    @MainActor public weak var delegate: InputInjectorDelegate?
 
-    public var remotePlatform: PeerPlatform = .macos
-    public var isSmartModifierMappingEnabled: Bool = true
-    public private(set) var isReceivingRemoteControl: Bool = false
+    private let stateLock = NSLock()
+    private var _remotePlatform: PeerPlatform = .macos
+    private var _isSmartModifierMappingEnabled: Bool = true
+    private var _isReceivingRemoteControl: Bool = false
+
+    public var remotePlatform: PeerPlatform {
+        get { stateLock.withLock { _remotePlatform } }
+        set { stateLock.withLock { _remotePlatform = newValue } }
+    }
+
+    public var isSmartModifierMappingEnabled: Bool {
+        get { stateLock.withLock { _isSmartModifierMappingEnabled } }
+        set { stateLock.withLock { _isSmartModifierMappingEnabled = newValue } }
+    }
+
+    public var isReceivingRemoteControl: Bool {
+        stateLock.withLock { _isReceivingRemoteControl }
+    }
+
+    // 独立注入串行队列（完全脱离 UI 主线程）
+    private let queue = DispatchQueue(label: "com.magickvm.hid.injector", qos: .userInteractive)
+
+    // 高频位移合并器状态（moveLock 保护）
+    private let moveLock = NSLock()
+    private var pendingDX: Double = 0
+    private var pendingDY: Double = 0
+    private var isMoveScheduled: Bool = false
+
+    // 以下状态仅在 queue 上读写
     private var returnEdge: ScreenEdge = .left
     private var cursorPoint: CGPoint = .zero
     private var pressedButtons: Set<UInt8> = []
@@ -28,58 +56,123 @@ public final class InputInjector {
 
     public init(displayGeometry: DisplayGeometry) {
         self.displayGeometry = displayGeometry
-        self.eventSource = CGEventSource(stateID: .privateState)
+        let source = CGEventSource(stateID: .hidSystemState)
+        self.eventSource = source
+        DisplayGeometry.configureZeroEventSuppression(extraSource: source)
     }
 
     public func beginRemoteSession(returnEdge: ScreenEdge, normalizedOffset: Double) {
-        self.returnEdge = returnEdge
-        let bounds = displayGeometry.unionDisplayBounds
-        let startPoint = ScreenGeometry.entryPoint(
-            on: returnEdge,
-            normalizedOffset: normalizedOffset,
-            bounds: bounds,
-            inset: 4.0
-        )
-        self.cursorPoint = displayGeometry.clampToActiveDisplays(startPoint)
-        self.isReceivingRemoteControl = true
+        moveLock.withLock {
+            pendingDX = 0
+            pendingDY = 0
+            isMoveScheduled = false
+        }
+        stateLock.withLock {
+            _isReceivingRemoteControl = true
+        }
 
-        CGWarpMouseCursorPosition(self.cursorPoint)
-        if let moveEvent = CGEvent(
-            mouseEventSource: eventSource,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: self.cursorPoint,
-            mouseButton: .left
-        ) {
-            post(moveEvent)
+        queue.async { [self] in
+            self.returnEdge = returnEdge
+            let bounds = self.displayGeometry.unionDisplayBounds
+            let startPoint = ScreenGeometry.entryPoint(
+                on: returnEdge,
+                normalizedOffset: normalizedOffset,
+                bounds: bounds,
+                inset: 16.0
+            )
+            self.cursorPoint = self.displayGeometry.clampToActiveDisplays(startPoint)
+
+            DisplayGeometry.configureZeroEventSuppression(extraSource: self.eventSource)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            CGDisplayShowCursor(CGMainDisplayID())
+            CGWarpMouseCursorPosition(self.cursorPoint)
+
+            if let moveEvent = CGEvent(
+                mouseEventSource: self.eventSource,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: self.cursorPoint,
+                mouseButton: .left
+            ) {
+                self.post(moveEvent)
+            }
+        }
+
+        DispatchQueue.main.async {
+            NSCursor.setHiddenUntilMouseMoves(false)
         }
     }
 
     public func endRemoteSession() {
-        isReceivingRemoteControl = false
-        releaseAllHeldInputs()
-    }
-
-    public func handle(_ message: WireMessage) {
-        guard isReceivingRemoteControl else { return }
-
-        switch message {
-        case .hidMouseMove(let dx, let dy, _):
-            handleMouseMove(dx: dx, dy: dy)
-        case .hidMouseButton(let button, let isDown, let clickCount, let flags):
-            handleMouseButton(button: button, isDown: isDown, clickCount: clickCount, flags: flags)
-        case .hidScroll(let dx, let dy, let isContinuous, let flags):
-            handleScroll(dx: dx, dy: dy, isContinuous: isContinuous, flags: flags)
-        case .hidKey(let keyCode, let isDown, let isRepeat, let flags):
-            handleKey(keyCode: keyCode, isDown: isDown, isRepeat: isRepeat, flags: flags)
-        case .hidFlagsChanged(let keyCode, let flags):
-            handleFlagsChanged(keyCode: keyCode, flags: flags)
-        default:
-            break
+        moveLock.withLock {
+            pendingDX = 0
+            pendingDY = 0
+            isMoveScheduled = false
+        }
+        stateLock.withLock {
+            _isReceivingRemoteControl = false
+        }
+        queue.async { [self] in
+            self.releaseAllHeldInputsOnQueue()
         }
     }
 
-    /// 退出控制或断连时自动释放所有未抬起的按键、鼠标键与修饰键
-    public func releaseAllHeldInputs() {
+    public func handle(_ message: WireMessage) {
+        guard stateLock.withLock({ _isReceivingRemoteControl }) else { return }
+
+        if case .hidMouseMove(let dx, let dy, _) = message {
+            let shouldSchedule = moveLock.withLock { () -> Bool in
+                pendingDX += dx
+                pendingDY += dy
+                if isMoveScheduled {
+                    return false
+                }
+                isMoveScheduled = true
+                return true
+            }
+            if shouldSchedule {
+                queue.async { [self] in
+                    self.flushPendingMouseMoveOnQueue()
+                }
+            }
+            return
+        }
+
+        queue.async { [self] in
+            guard self.stateLock.withLock({ self._isReceivingRemoteControl }) else { return }
+            // 点击/滚轮/按键前先将待处理位移一次性落位，确保交互精准对位
+            self.flushPendingMouseMoveOnQueue()
+
+            switch message {
+            case .hidMouseButton(let button, let isDown, let clickCount, let flags):
+                self.handleMouseButtonOnQueue(button: button, isDown: isDown, clickCount: clickCount, flags: flags)
+            case .hidScroll(let dx, let dy, let isContinuous, let flags):
+                self.handleScrollOnQueue(dx: dx, dy: dy, isContinuous: isContinuous, flags: flags)
+            case .hidKey(let keyCode, let isDown, let isRepeat, let flags):
+                self.handleKeyOnQueue(keyCode: keyCode, isDown: isDown, isRepeat: isRepeat, flags: flags)
+            case .hidFlagsChanged(let keyCode, let flags):
+                self.handleFlagsChangedOnQueue(keyCode: keyCode, flags: flags)
+            default:
+                break
+            }
+        }
+    }
+
+    private func flushPendingMouseMoveOnQueue() {
+        let (dx, dy) = moveLock.withLock { () -> (Double, Double) in
+            let outDX = pendingDX
+            let outDY = pendingDY
+            pendingDX = 0
+            pendingDY = 0
+            isMoveScheduled = false
+            return (outDX, outDY)
+        }
+        guard stateLock.withLock({ _isReceivingRemoteControl }) else { return }
+        guard dx != 0 || dy != 0 else { return }
+        applyMouseMoveOnQueue(dx: dx, dy: dy)
+    }
+
+    /// 退出控制或断连时自动释放所有未抬起的按键、鼠标键与修饰键（在 queue 上运行）
+    private func releaseAllHeldInputsOnQueue() {
         for button in pressedButtons {
             let (mouseType, cgButton) = mouseUpEventInfo(for: button)
             if let ev = CGEvent(
@@ -108,7 +201,7 @@ public final class InputInjector {
         }
     }
 
-    private func handleMouseMove(dx: Double, dy: Double) {
+    private func applyMouseMoveOnQueue(dx: Double, dy: Double) {
         let candidate = CGPoint(x: cursorPoint.x + dx, y: cursorPoint.y + dy)
         let unionBounds = displayGeometry.unionDisplayBounds
 
@@ -121,12 +214,26 @@ public final class InputInjector {
                activeEdge: returnEdge,
                tolerance: 1.0
            ) {
-            endRemoteSession()
-            delegate?.inputInjector(self, didCrossReturnEdge: normalized)
+            stateLock.withLock {
+                _isReceivingRemoteControl = false
+            }
+            moveLock.withLock {
+                pendingDX = 0
+                pendingDY = 0
+                isMoveScheduled = false
+            }
+            releaseAllHeldInputsOnQueue()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.delegate?.inputInjector(self, didCrossReturnEdge: normalized)
+            }
             return
         }
 
         cursorPoint = displayGeometry.clampToActiveDisplays(candidate)
+
+        // 先同步移动 macOS 硬件光标层，再投递带增量的事件保证光标实体可见且顺滑
+        CGWarpMouseCursorPosition(cursorPoint)
 
         let eventType: CGEventType
         let cgButton: CGMouseButton
@@ -156,7 +263,7 @@ public final class InputInjector {
         }
     }
 
-    private func handleMouseButton(button: UInt8, isDown: Bool, clickCount: Int64, flags: UInt64) {
+    private func handleMouseButtonOnQueue(button: UInt8, isDown: Bool, clickCount: Int64, flags: UInt64) {
         if isDown {
             pressedButtons.insert(button)
         } else {
@@ -167,10 +274,11 @@ public final class InputInjector {
             ? mouseDownEventInfo(for: button)
             : mouseUpEventInfo(for: button)
 
+        let (plat, smart) = stateLock.withLock { (_remotePlatform, _isSmartModifierMappingEnabled) }
         let mappedFlags = CrossPlatformKeyMap.remapFlagsForLocalMac(
             flags,
-            remotePlatform: remotePlatform,
-            smartMapping: isSmartModifierMappingEnabled
+            remotePlatform: plat,
+            smartMapping: smart
         )
         if let ev = CGEvent(
             mouseEventSource: eventSource,
@@ -185,11 +293,12 @@ public final class InputInjector {
         }
     }
 
-    private func handleScroll(dx: Double, dy: Double, isContinuous: Bool, flags: UInt64) {
+    private func handleScrollOnQueue(dx: Double, dy: Double, isContinuous: Bool, flags: UInt64) {
+        let (plat, smart) = stateLock.withLock { (_remotePlatform, _isSmartModifierMappingEnabled) }
         let mappedFlags = CrossPlatformKeyMap.remapFlagsForLocalMac(
             flags,
-            remotePlatform: remotePlatform,
-            smartMapping: isSmartModifierMappingEnabled
+            remotePlatform: plat,
+            smartMapping: smart
         )
         let units: CGScrollEventUnit = isContinuous ? .pixel : .line
         let wheel1 = Int32(clamping: Int(dy.rounded()))
@@ -211,12 +320,13 @@ public final class InputInjector {
         }
     }
 
-    private func handleKey(keyCode: UInt16, isDown: Bool, isRepeat: Bool, flags: UInt64) {
+    private func handleKeyOnQueue(keyCode: UInt16, isDown: Bool, isRepeat: Bool, flags: UInt64) {
+        let (plat, smart) = stateLock.withLock { (_remotePlatform, _isSmartModifierMappingEnabled) }
         let mapped = CrossPlatformKeyMap.remapForLocalMac(
             keyCode: keyCode,
             flags: flags,
-            remotePlatform: remotePlatform,
-            smartMapping: isSmartModifierMappingEnabled
+            remotePlatform: plat,
+            smartMapping: smart
         )
         if isDown {
             pressedKeys.insert(mapped.keyCode)
@@ -231,12 +341,13 @@ public final class InputInjector {
         }
     }
 
-    private func handleFlagsChanged(keyCode: UInt16, flags: UInt64) {
+    private func handleFlagsChangedOnQueue(keyCode: UInt16, flags: UInt64) {
+        let (plat, smart) = stateLock.withLock { (_remotePlatform, _isSmartModifierMappingEnabled) }
         let mapped = CrossPlatformKeyMap.remapForLocalMac(
             keyCode: keyCode,
             flags: flags,
-            remotePlatform: remotePlatform,
-            smartMapping: isSmartModifierMappingEnabled
+            remotePlatform: plat,
+            smartMapping: smart
         )
         if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: mapped.keyCode, keyDown: true) {
             ev.type = .flagsChanged
