@@ -4,6 +4,7 @@ pub mod drop_overlay;
 pub mod gui;
 pub mod input_hook;
 pub mod input_inject;
+pub mod snipaste;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -37,6 +38,8 @@ use crate::win32::input_inject::{InputInjector, InputInjectorObserver};
 pub const WM_APP_STATE_CHANGED: u32 = WM_APP + 10;
 pub const WM_APP_EDGE_DROP_SHOW: u32 = WM_APP + 11;
 pub const WM_APP_EDGE_DROP_HIDE: u32 = WM_APP + 12;
+pub const WM_APP_SHOW_REMOTE_PIN: u32 = WM_APP + 13;
+pub const WM_APP_TRIGGER_SNIP: u32 = WM_APP + 14;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvmRole {
@@ -52,7 +55,15 @@ struct AppSettings {
     edge_drop_enabled: bool,
     clipboard_sync_enabled: bool,
     smart_modifier_mapping: bool,
+    #[serde(default)]
+    f1_screenshot_enabled: bool,
+    #[serde(default = "default_true")]
+    auto_pin_remote_screenshot: bool,
     drop_dir: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub struct UiSnapshot {
@@ -67,6 +78,9 @@ pub struct UiSnapshot {
     pub edge_drop_enabled: bool,
     pub clipboard_sync_enabled: bool,
     pub smart_modifier_mapping: bool,
+    pub f1_screenshot_enabled: bool,
+    pub auto_pin_remote_screenshot: bool,
+    pub pinned_count: usize,
     pub drop_dir: PathBuf,
     pub transfers: Vec<TransferProgressRecord>,
     pub last_notice: Option<String>,
@@ -82,6 +96,10 @@ struct CoordinatorInner {
     edge_drop_enabled: bool,
     clipboard_sync_enabled: bool,
     smart_modifier_mapping: bool,
+    f1_screenshot_enabled: bool,
+    auto_pin_remote_screenshot: bool,
+    pinned_count: usize,
+    pending_remote_pins: Vec<Vec<u8>>,
     drop_dir: PathBuf,
     transfers: Vec<TransferProgressRecord>,
     last_notice: Option<String>,
@@ -272,6 +290,10 @@ impl WinCoordinator {
                     edge_drop_enabled: settings.edge_drop_enabled,
                     clipboard_sync_enabled: settings.clipboard_sync_enabled,
                     smart_modifier_mapping: settings.smart_modifier_mapping,
+                    f1_screenshot_enabled: settings.f1_screenshot_enabled,
+                    auto_pin_remote_screenshot: settings.auto_pin_remote_screenshot,
+                    pinned_count: 0,
+                    pending_remote_pins: Vec::new(),
                     drop_dir,
                     transfers: Vec::new(),
                     last_notice: None,
@@ -293,6 +315,7 @@ impl WinCoordinator {
 
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        snipaste::close_all_pinned_windows();
         self.capture.stop();
         self.injector.end_remote_session();
         self.mdns.stop();
@@ -313,6 +336,9 @@ impl WinCoordinator {
             edge_drop_enabled: st.edge_drop_enabled,
             clipboard_sync_enabled: st.clipboard_sync_enabled,
             smart_modifier_mapping: st.smart_modifier_mapping,
+            f1_screenshot_enabled: st.f1_screenshot_enabled,
+            auto_pin_remote_screenshot: st.auto_pin_remote_screenshot,
+            pinned_count: st.pinned_count,
             drop_dir: st.drop_dir.clone(),
             transfers: st.transfers.clone(),
             last_notice: st.last_notice.clone(),
@@ -413,6 +439,100 @@ impl WinCoordinator {
             save_settings_locked(&self.config_dir, &st);
         }
         self.injector.set_smart_modifier_mapping(enabled);
+        self.notify_ui();
+    }
+
+    pub fn set_f1_screenshot_enabled(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.f1_screenshot_enabled = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_auto_pin_remote_screenshot(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.auto_pin_remote_screenshot = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.notify_ui();
+    }
+
+    pub fn make_snip_callbacks(self: &Arc<Self>) -> snipaste::SnipCallbacks {
+        let c_copy = Arc::clone(self);
+        let c_color = Arc::clone(self);
+        let c_share = Arc::clone(self);
+        let c_pin = Arc::clone(self);
+        let c_can = Arc::clone(self);
+        snipaste::SnipCallbacks {
+            on_copy_png: Arc::new(move |png| c_copy.handle_local_screenshot_copied(png)),
+            on_copy_color: Arc::new(move |hex| c_color.handle_local_color_copied(hex)),
+            on_share_png: Arc::new(move |png| c_share.handle_local_screenshot_shared(png)),
+            on_pin_count_changed: Arc::new(move |cnt| {
+                c_pin.inner.lock().unwrap().pinned_count = cnt;
+                c_pin.notify_ui();
+            }),
+            can_share: Arc::new(move || {
+                matches!(
+                    c_can.inner.lock().unwrap().session_state,
+                    NetworkSessionState::Connected { .. }
+                )
+            }),
+        }
+    }
+
+    pub fn take_pending_remote_pins(&self) -> Vec<Vec<u8>> {
+        let mut st = self.inner.lock().unwrap();
+        std::mem::take(&mut st.pending_remote_pins)
+    }
+
+    fn handle_local_screenshot_copied(&self, png_data: Vec<u8>) {
+        self.clipboard.apply_remote_image_png(&png_data);
+        let (is_conn, clip_sync) = {
+            let st = self.inner.lock().unwrap();
+            (
+                matches!(st.session_state, NetworkSessionState::Connected { .. }),
+                st.clipboard_sync_enabled,
+            )
+        };
+        if is_conn && clip_sync {
+            self.network.send(WireMessage::ClipboardImagePNG(png_data));
+            self.inner.lock().unwrap().last_notice =
+                Some("已复制截图到本机与对端剪贴板（可直接粘贴）".into());
+        } else {
+            self.inner.lock().unwrap().last_notice = Some("已复制标注截图到剪贴板".into());
+        }
+        self.notify_ui();
+    }
+
+    fn handle_local_color_copied(&self, hex: String) {
+        self.clipboard.apply_remote_text(&hex);
+        self.inner.lock().unwrap().last_notice = Some(format!("已复制色值 {hex} 到剪贴板"));
+        self.notify_ui();
+    }
+
+    fn handle_local_screenshot_shared(&self, png_data: Vec<u8>) {
+        self.clipboard.apply_remote_image_png(&png_data);
+        let peer_name = {
+            let st = self.inner.lock().unwrap();
+            match &st.session_state {
+                NetworkSessionState::Connected { remote_name, .. } => Some(remote_name.clone()),
+                _ => None,
+            }
+        };
+        if let Some(name) = peer_name {
+            self.network.send(WireMessage::SharedScreenshot {
+                png_data,
+                auto_pin: true,
+            });
+            self.inner.lock().unwrap().last_notice =
+                Some(format!("已将标注截图共享到 {name} 桌面并写入其剪贴板"));
+        } else {
+            self.inner.lock().unwrap().last_notice =
+                Some("尚未连接对端设备，已先将截图复制到本机剪贴板".into());
+        }
         self.notify_ui();
     }
 
@@ -619,6 +739,39 @@ impl WinCoordinator {
                     self.clipboard.apply_remote_image_png(&png_data);
                 }
             }
+            WireMessage::SharedScreenshot { png_data, auto_pin } => {
+                self.clipboard.apply_remote_image_png(&png_data);
+                let (drop_dir, should_pin, ui_hwnd) = {
+                    let st = self.inner.lock().unwrap();
+                    (
+                        st.drop_dir.clone(),
+                        auto_pin && st.auto_pin_remote_screenshot,
+                        st.ui_hwnd as HWND,
+                    )
+                };
+                let screenshots_dir = drop_dir.join("Screenshots");
+                let _ = fs::create_dir_all(&screenshots_dir);
+                let file_name = format!(
+                    "MagicKVM-{}.png",
+                    &uuid::Uuid::new_v4().to_string()[..8]
+                );
+                let _ = fs::write(screenshots_dir.join(&file_name), &png_data);
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.last_notice = Some(format!(
+                        "收到对端共享截图，已写入剪贴板并保存为 Screenshots\\{file_name}"
+                    ));
+                    if should_pin {
+                        st.pending_remote_pins.push(png_data);
+                    }
+                }
+                if should_pin && !ui_hwnd.is_null() && !self.shutting_down.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = PostMessageW(ui_hwnd, WM_APP_SHOW_REMOTE_PIN, 0, 0);
+                    }
+                }
+                self.notify_ui();
+            }
             WireMessage::TransferManifest(_)
             | WireMessage::TransferChunk { .. }
             | WireMessage::TransferItemFinish { .. }
@@ -773,6 +926,8 @@ fn load_settings(dir: &PathBuf, default_downloads: &PathBuf) -> AppSettings {
         edge_drop_enabled: true,
         clipboard_sync_enabled: true,
         smart_modifier_mapping: true,
+        f1_screenshot_enabled: false,
+        auto_pin_remote_screenshot: true,
         drop_dir: default_downloads.to_string_lossy().into_owned(),
     }
 }
@@ -783,6 +938,8 @@ fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
         edge_drop_enabled: st.edge_drop_enabled,
         clipboard_sync_enabled: st.clipboard_sync_enabled,
         smart_modifier_mapping: st.smart_modifier_mapping,
+        f1_screenshot_enabled: st.f1_screenshot_enabled,
+        auto_pin_remote_screenshot: st.auto_pin_remote_screenshot,
         drop_dir: st.drop_dir.to_string_lossy().into_owned(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&settings) {

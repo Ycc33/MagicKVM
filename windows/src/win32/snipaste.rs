@@ -1,0 +1,1859 @@
+use std::ffi::c_void;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GetDC, InvalidateRect,
+    MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetDIBitsToDevice,
+    SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CAPTUREBLT, DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, LineTo, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT, BeginPaint, EndPaint,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, LWA_ALPHA,
+    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, HTCAPTION,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus};
+
+use crate::protocol::ScreenBounds;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinTool {
+    Select,
+    Rect,
+    Ellipse,
+    Arrow,
+    Pen,
+    Mosaic,
+    Text,
+}
+
+const COLOR_PRESETS: [(u32, &str); 6] = [
+    (0x003D_3DF5, "红"), // COLORREF = 0x00BBGGRR
+    (0x0024_94FA, "橙"),
+    (0x0028_D6FA, "黄"),
+    (0x006B_D12E, "绿"),
+    (0x00FA_8E_2E, "蓝"),
+    (0x00FA_FA_FA, "白"),
+];
+
+const WIDTH_PRESETS: [(i32, &str); 3] = [(2, "细"), (4, "中"), (8, "粗")];
+
+#[derive(Clone)]
+enum WinAnnotation {
+    Rect { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
+    Ellipse { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
+    Arrow { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
+    Pen { pts: Vec<(i32, i32)>, color: u32, width: i32 },
+    Mosaic { pts: Vec<(i32, i32)>, radius: i32 },
+    Text { x: i32, y: i32, text: String, color: u32, font_px: i32 },
+}
+
+pub struct SnipCallbacks {
+    pub on_copy_png: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    pub on_copy_color: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_share_png: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    pub on_pin_count_changed: Arc<dyn Fn(usize) + Send + Sync>,
+    pub can_share: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    None,
+    Creating { ax: i32, ay: i32 },
+    Moving { lx: i32, ly: i32 },
+    Resizing { handle: usize },
+    Drawing,
+}
+
+#[derive(Clone)]
+struct ToolbarButtonRect {
+    rect: RECT,
+    label: String,
+    action: ToolbarAction,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolbarAction {
+    Tool(WinTool),
+    Color(usize),
+    Width(usize),
+    Undo,
+    Save,
+    Pin,
+    Share,
+    Cancel,
+    Copy,
+}
+
+struct SnipOverlayState {
+    bounds: ScreenBounds,
+    w: i32,
+    h: i32,
+    orig_bgra: Vec<u8>,
+    dim_bgra: Vec<u8>,
+    selection: Option<RECT>,
+    drag_mode: DragMode,
+    hover_x: i32,
+    hover_y: i32,
+    active_tool: WinTool,
+    color_idx: usize,
+    width_idx: usize,
+    annotations: Vec<WinAnnotation>,
+    draft: Option<WinAnnotation>,
+    draft_x0: i32,
+    draft_y0: i32,
+    draft_pts: Vec<(i32, i32)>,
+    toolbar_items: Vec<ToolbarButtonRect>,
+    toolbar_rect: RECT,
+    text_edit_hwnd: HWND,
+    text_anchor_x: i32,
+    text_anchor_y: i32,
+    callbacks: SnipCallbacks,
+}
+
+struct SendHwnd(HWND);
+unsafe impl Send for SendHwnd {}
+unsafe impl Sync for SendHwnd {}
+unsafe impl Send for SnipOverlayState {}
+
+static ACTIVE_SNIP: OnceLock<Mutex<Option<(SendHwnd, Box<SnipOverlayState>)>>> = OnceLock::new();
+static PINNED_MANAGER: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+static SNIP_CLASS_REG: OnceLock<()> = OnceLock::new();
+static PIN_CLASS_REG: OnceLock<()> = OnceLock::new();
+
+pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
+    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+    if cell.lock().unwrap().is_some() {
+        return;
+    }
+
+    let w = (bounds.width as i32).max(1);
+    let h = (bounds.height as i32).max(1);
+    let vx = bounds.x as i32;
+    let vy = bounds.y as i32;
+
+    let Some(orig_bgra) = capture_virtual_screen_bgra(vx, vy, w, h) else {
+        return;
+    };
+    let mut dim_bgra = orig_bgra.clone();
+    for px in dim_bgra.chunks_exact_mut(4) {
+        px[0] = (px[0] as u16 * 52 / 100) as u8;
+        px[1] = (px[1] as u16 * 52 / 100) as u8;
+        px[2] = (px[2] as u16 * 52 / 100) as u8;
+    }
+
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+
+    let state = Box::new(SnipOverlayState {
+        bounds,
+        w,
+        h,
+        orig_bgra,
+        dim_bgra,
+        selection: None,
+        drag_mode: DragMode::None,
+        hover_x: (pt.x - vx).clamp(0, w - 1),
+        hover_y: (pt.y - vy).clamp(0, h - 1),
+        active_tool: WinTool::Select,
+        color_idx: 0,
+        width_idx: 1,
+        annotations: Vec::new(),
+        draft: None,
+        draft_x0: 0,
+        draft_y0: 0,
+        draft_pts: Vec::new(),
+        toolbar_items: Vec::new(),
+        toolbar_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        text_edit_hwnd: std::ptr::null_mut(),
+        text_anchor_x: 0,
+        text_anchor_y: 0,
+        callbacks,
+    });
+
+    unsafe {
+        let hmod = GetModuleHandleW(std::ptr::null());
+        let cls_name = to_w("MagicKVMSnipOverlayWnd");
+        SNIP_CLASS_REG.get_or_init(|| {
+            let wc = WNDCLASSW {
+                style: 0x0008, // CS_DBLCLKS
+                lpfnWndProc: Some(snip_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hmod,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_CROSS),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: cls_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls_name.as_ptr(),
+            cls_name.as_ptr(),
+            WS_POPUP,
+            vx,
+            vy,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hmod,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        *cell.lock().unwrap() = Some((SendHwnd(hwnd), state));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+pub fn show_pinned_from_png(
+    png_data: &[u8],
+    pos_x: Option<i32>,
+    pos_y: Option<i32>,
+    bounds: ScreenBounds,
+    callbacks: SnipCallbacks,
+) {
+    let Some((w, h, bgra)) = decode_png_to_bgra(png_data) else {
+        return;
+    };
+    let (init_x, init_y, init_w, init_h) = if let (Some(x), Some(y)) = (pos_x, pos_y) {
+        (x, y, w as i32, h as i32)
+    } else {
+        // 远端发来的贴图默认靠主屏右上角显示，超宽超高按 75% 等比缩放
+        let max_w = (bounds.width * 0.75).max(100.0);
+        let max_h = (bounds.height * 0.75).max(100.0);
+        let mut dw = w as f64;
+        let mut dh = h as f64;
+        if dw > max_w || dh > max_h {
+            let ratio = (max_w / dw).min(max_h / dh);
+            dw = (dw * ratio).round();
+            dh = (dh * ratio).round();
+        }
+        let existing_cnt = pinned_count() as i32;
+        let cascade = (existing_cnt % 5) * 26;
+        let x = (bounds.max_x() as i32 - dw as i32 - 36 - cascade).max(bounds.min_x() as i32 + 24);
+        let y = (bounds.min_y() as i32 + 36 + cascade).min(bounds.max_y() as i32 - dh as i32 - 24);
+        (x, y, dw as i32, dh as i32)
+    };
+
+    create_pinned_window(
+        w as i32,
+        h as i32,
+        bgra,
+        png_data.to_vec(),
+        init_x,
+        init_y,
+        init_w,
+        init_h,
+        callbacks,
+    );
+}
+
+pub fn close_all_pinned_windows() {
+    let list = PINNED_MANAGER.get_or_init(|| Mutex::new(Vec::new()));
+    let hwnds: Vec<HWND> = list
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|v| v as HWND)
+        .collect();
+    for hwnd in hwnds {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+pub fn pinned_count() -> usize {
+    PINNED_MANAGER
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .len()
+}
+
+// MARK: - 抓屏与像素操作
+
+fn capture_virtual_screen_bgra(vx: i32, vy: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if hbm.is_null() || bits.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
+
+        let old = SelectObject(mem_dc, hbm as HGDIOBJ);
+        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, vx, vy, SRCCOPY | CAPTUREBLT);
+        let result = if ok != 0 {
+            let byte_len = (w as usize) * (h as usize) * 4;
+            let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
+            Some(slice.to_vec())
+        } else {
+            None
+        };
+
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(hbm as _);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        result
+    }
+}
+
+unsafe extern "system" fn snip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            let cur = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_ref() {
+                    if let Some(sel) = st.selection {
+                        if point_in_rect(&st.toolbar_rect, st.hover_x, st.hover_y)
+                            || hit_test_handle(sel, st.hover_x, st.hover_y).is_some()
+                        {
+                            LoadCursorW(std::ptr::null_mut(), IDC_HAND)
+                        } else if st.active_tool == WinTool::Select
+                            && point_in_rect(&sel, st.hover_x, st.hover_y)
+                        {
+                            LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL)
+                        } else {
+                            LoadCursorW(std::ptr::null_mut(), IDC_CROSS)
+                        }
+                    } else {
+                        LoadCursorW(std::ptr::null_mut(), IDC_CROSS)
+                    }
+                } else {
+                    LoadCursorW(std::ptr::null_mut(), IDC_ARROW)
+                }
+            };
+            windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(cur);
+            1
+        }
+        WM_PAINT => {
+            paint_snip_overlay(hwnd);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let need_repaint = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let mut guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_mut() {
+                    on_snip_mouse_move(st, x, y);
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let action = on_snip_lbutton_down(hwnd, x, y);
+            handle_overlay_action(hwnd, action);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let should_copy = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_ref() {
+                    st.active_tool == WinTool::Select
+                        && st.selection.map(|r| point_in_rect(&r, x, y)).unwrap_or(false)
+                        && !point_in_rect(&st.toolbar_rect, x, y)
+                } else {
+                    false
+                }
+            };
+            if should_copy {
+                handle_overlay_action(hwnd, Some(ToolbarAction::Copy));
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let need_repaint = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let mut guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_mut() {
+                    on_snip_lbutton_up(st);
+                    true
+                } else {
+                    false
+                }
+            };
+            let _ = ReleaseCapture();
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            close_snip_overlay(hwnd);
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
+            let action = match vk {
+                0x1B => Some(ToolbarAction::Cancel), // Esc
+                0x0D => {
+                    if ctrl {
+                        Some(ToolbarAction::Share)
+                    } else {
+                        Some(ToolbarAction::Copy)
+                    }
+                }
+                0x54 => Some(ToolbarAction::Pin), // T
+                0x5A if ctrl => Some(ToolbarAction::Undo), // Ctrl+Z
+                0x53 if ctrl => Some(ToolbarAction::Save), // Ctrl+S
+                0x43 if ctrl => Some(ToolbarAction::Copy), // Ctrl+C
+                0x43 if !ctrl => {
+                    // C 复制色值
+                    let hex_cb = {
+                        let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                        let guard = cell.lock().unwrap();
+                        guard.as_ref().map(|(_, st)| {
+                            let hex = sample_hex(&st.orig_bgra, st.w, st.h, st.hover_x, st.hover_y);
+                            (hex, Arc::clone(&st.callbacks.on_copy_color))
+                        })
+                    };
+                    if let Some((hex, cb)) = hex_cb {
+                        close_snip_overlay(hwnd);
+                        cb(hex);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            handle_overlay_action(hwnd, action);
+            0
+        }
+        WM_DESTROY => 0,
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn on_snip_mouse_move(st: &mut SnipOverlayState, raw_x: i32, raw_y: i32) {
+    let x = raw_x.clamp(0, st.w - 1);
+    let y = raw_y.clamp(0, st.h - 1);
+    st.hover_x = x;
+    st.hover_y = y;
+
+    match st.drag_mode {
+        DragMode::None => {}
+        DragMode::Creating { ax, ay } => {
+            st.selection = Some(norm_rect(ax, ay, x, y));
+        }
+        DragMode::Moving { lx, ly } => {
+            if let Some(mut sel) = st.selection {
+                let sw = sel.right - sel.left;
+                let sh = sel.bottom - sel.top;
+                let nx = (sel.left + (x - lx)).clamp(0, st.w - sw);
+                let ny = (sel.top + (y - ly)).clamp(0, st.h - sh);
+                sel = RECT {
+                    left: nx,
+                    top: ny,
+                    right: nx + sw,
+                    bottom: ny + sh,
+                };
+                st.selection = Some(sel);
+                st.drag_mode = DragMode::Moving { lx: x, ly: y };
+            }
+        }
+        DragMode::Resizing { handle } => {
+            if let Some(sel) = st.selection {
+                st.selection = Some(resize_rect(sel, handle, x, y));
+            }
+        }
+        DragMode::Drawing => {
+            st.draft_pts.push((x, y));
+            update_draft_annotation(st, x, y);
+        }
+    }
+}
+
+unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarAction> {
+    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    let (_, st) = guard.as_mut()?;
+
+    st.hover_x = x;
+    st.hover_y = y;
+
+    if !st.text_edit_hwnd.is_null() {
+        commit_text_edit(st);
+    }
+
+    // 1. 先命中工具栏按钮
+    for item in &st.toolbar_items {
+        if point_in_rect(&item.rect, x, y) {
+            return Some(item.action);
+        }
+    }
+
+    // 2. 没有选区时新建选区
+    let Some(sel) = st.selection else {
+        st.toolbar_items.clear();
+        st.toolbar_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        st.drag_mode = DragMode::Creating { ax: x, ay: y };
+        st.selection = Some(RECT { left: x, top: y, right: x, bottom: y });
+        SetCapture(hwnd);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        return None;
+    };
+
+    // 3. 检查 8 手柄
+    if let Some(h_idx) = hit_test_handle(sel, x, y) {
+        st.toolbar_items.clear();
+        st.drag_mode = DragMode::Resizing { handle: h_idx };
+        SetCapture(hwnd);
+        return None;
+    }
+
+    // 4. 选区外重新框选
+    if !point_in_rect(&sel, x, y) && st.annotations.is_empty() && st.active_tool == WinTool::Select {
+        st.toolbar_items.clear();
+        st.drag_mode = DragMode::Creating { ax: x, ay: y };
+        st.selection = Some(RECT { left: x, top: y, right: x, bottom: y });
+        SetCapture(hwnd);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        return None;
+    }
+
+    if !point_in_rect(&sel, x, y) {
+        return None;
+    }
+
+    if st.active_tool == WinTool::Select {
+        st.toolbar_items.clear();
+        st.drag_mode = DragMode::Moving { lx: x, ly: y };
+        SetCapture(hwnd);
+        return None;
+    }
+
+    if st.active_tool == WinTool::Text {
+        begin_text_edit(hwnd, st, x, y);
+        return None;
+    }
+
+    st.drag_mode = DragMode::Drawing;
+    st.draft_x0 = x;
+    st.draft_y0 = y;
+    st.draft_pts = vec![(x, y)];
+    update_draft_annotation(st, x, y);
+    SetCapture(hwnd);
+    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+    None
+}
+
+fn on_snip_lbutton_up(st: &mut SnipOverlayState) {
+    match st.drag_mode {
+        DragMode::Creating { .. } | DragMode::Moving { .. } | DragMode::Resizing { .. } => {
+            if let Some(sel) = st.selection {
+                if sel.right - sel.left >= 6 && sel.bottom - sel.top >= 6 {
+                    rebuild_toolbar_layout(st, sel);
+                } else {
+                    st.selection = None;
+                    st.toolbar_items.clear();
+                }
+            }
+        }
+        DragMode::Drawing => {
+            if let Some(item) = st.draft.take() {
+                st.annotations.push(item);
+            }
+        }
+        DragMode::None => {}
+    }
+    st.drag_mode = DragMode::None;
+}
+
+unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
+    let Some(act) = action else { return };
+    match act {
+        ToolbarAction::Tool(t) => {
+            let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+            if let Some((_, st)) = cell.lock().unwrap().as_mut() {
+                st.active_tool = if st.active_tool == t { WinTool::Select } else { t };
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ToolbarAction::Color(idx) => {
+            let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+            if let Some((_, st)) = cell.lock().unwrap().as_mut() {
+                st.color_idx = idx;
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ToolbarAction::Width(idx) => {
+            let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+            if let Some((_, st)) = cell.lock().unwrap().as_mut() {
+                st.width_idx = idx;
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ToolbarAction::Undo => {
+            let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+            if let Some((_, st)) = cell.lock().unwrap().as_mut() {
+                let _ = st.annotations.pop();
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ToolbarAction::Cancel => {
+            close_snip_overlay(hwnd);
+        }
+        ToolbarAction::Copy | ToolbarAction::Pin | ToolbarAction::Share | ToolbarAction::Save => {
+            let rendered = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let mut guard = cell.lock().unwrap();
+                let Some((_, st)) = guard.as_mut() else { return };
+                if !st.text_edit_hwnd.is_null() {
+                    commit_text_edit(st);
+                }
+                let Some(sel) = st.selection else { return };
+                let Some((cw, ch, bgra, png)) = render_selection_png(st, sel) else { return };
+                let abs_x = st.bounds.x as i32 + sel.left;
+                let abs_y = st.bounds.y as i32 + sel.top;
+                let cbs = SnipCallbacks {
+                    on_copy_png: Arc::clone(&st.callbacks.on_copy_png),
+                    on_copy_color: Arc::clone(&st.callbacks.on_copy_color),
+                    on_share_png: Arc::clone(&st.callbacks.on_share_png),
+                    on_pin_count_changed: Arc::clone(&st.callbacks.on_pin_count_changed),
+                    can_share: Arc::clone(&st.callbacks.can_share),
+                };
+                (cw, ch, bgra, png, abs_x, abs_y, cbs)
+            };
+
+            close_snip_overlay(hwnd);
+            let (cw, ch, bgra, png, abs_x, abs_y, cbs) = rendered;
+            match act {
+                ToolbarAction::Copy => (cbs.on_copy_png)(png),
+                ToolbarAction::Share => (cbs.on_share_png)(png),
+                ToolbarAction::Pin => {
+                    create_pinned_window(cw, ch, bgra, png, abs_x, abs_y, cw, ch, cbs);
+                }
+                ToolbarAction::Save => {
+                    save_png_dialog(std::ptr::null_mut(), &png);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+unsafe fn close_snip_overlay(hwnd: HWND) {
+    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+    let taken = cell.lock().unwrap().take();
+    if let Some((SendHwnd(h), mut st)) = taken {
+        if !st.text_edit_hwnd.is_null() {
+            let _ = DestroyWindow(st.text_edit_hwnd);
+            st.text_edit_hwnd = std::ptr::null_mut();
+        }
+        let _ = DestroyWindow(h);
+    } else {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+// MARK: - 双缓冲绘屏与工具栏绘制
+
+unsafe fn paint_snip_overlay(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+
+    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    let Some((_, st)) = guard.as_mut() else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
+
+    let mem_dc = CreateCompatibleDC(hdc);
+    let mem_bm = CreateCompatibleBitmap(hdc, st.w, st.h);
+    let old_bm = SelectObject(mem_dc, mem_bm as HGDIOBJ);
+
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = st.w;
+    bmi.bmiHeader.biHeight = -st.h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    // 1. 先整屏铺暗色遮罩底图
+    SetDIBitsToDevice(
+        mem_dc,
+        0,
+        0,
+        st.w as u32,
+        st.h as u32,
+        0,
+        0,
+        0,
+        st.h as u32,
+        st.dim_bgra.as_ptr() as *const _,
+        &bmi,
+        DIB_RGB_COLORS,
+    );
+
+    if let Some(sel) = st.selection {
+        let sw = (sel.right - sel.left).max(0);
+        let sh = (sel.bottom - sel.top).max(0);
+        if sw > 0 && sh > 0 {
+            // 2. 选区内恢复原亮度像素（支持马赛克预览）
+            let src_top = st.h - sel.bottom;
+            StretchDIBits(
+                mem_dc,
+                sel.left,
+                sel.top,
+                sw,
+                sh,
+                sel.left,
+                src_top,
+                sw,
+                sh,
+                st.orig_bgra.as_ptr() as *const _,
+                &bmi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+
+            // 3. 绘制所有选区内标注（并裁在选区内）
+            let clip_rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(
+                sel.left, sel.top, sel.right, sel.bottom,
+            );
+            windows_sys::Win32::Graphics::Gdi::SelectClipRgn(mem_dc, clip_rgn);
+            for ann in &st.annotations {
+                draw_annotation_gdi(mem_dc, ann, &st.orig_bgra, st.w, st.h, 0, 0);
+            }
+            if let Some(draft) = &st.draft {
+                draw_annotation_gdi(mem_dc, draft, &st.orig_bgra, st.w, st.h, 0, 0);
+            }
+            windows_sys::Win32::Graphics::Gdi::SelectClipRgn(mem_dc, std::ptr::null_mut());
+            let _ = DeleteObject(clip_rgn as _);
+
+            // 4. 选区青色边框与 8 手柄
+            let pen = CreatePen(PS_SOLID as i32, 2, 0x00FB_CE_38);
+            let old_pen = SelectObject(mem_dc, pen as _);
+            let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(5); // NULL_BRUSH
+            let old_brush = SelectObject(mem_dc, null_brush);
+            Rectangle(mem_dc, sel.left, sel.top, sel.right, sel.bottom);
+            SelectObject(mem_dc, old_brush);
+            SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(pen as _);
+
+            let h_brush = CreateSolidBrush(0x00FF_FF_FF);
+            let h_pen = CreatePen(PS_SOLID as i32, 1, 0x00F5_8A_23);
+            let op = SelectObject(mem_dc, h_pen as _);
+            let ob = SelectObject(mem_dc, h_brush as _);
+            for hr in handle_rects(sel) {
+                Ellipse(mem_dc, hr.left, hr.top, hr.right, hr.bottom);
+            }
+            SelectObject(mem_dc, ob);
+            SelectObject(mem_dc, op);
+            let _ = DeleteObject(h_brush as _);
+            let _ = DeleteObject(h_pen as _);
+
+            // 5. 尺寸角标
+            draw_badge(mem_dc, sel, st.w, st.h);
+
+            // 6. 工具条（未拖拽调整时展示）
+            if st.drag_mode == DragMode::None && !st.toolbar_items.is_empty() {
+                draw_toolbar(mem_dc, st);
+            }
+        }
+    } else {
+        draw_crosshair(mem_dc, st.hover_x, st.hover_y, st.w, st.h);
+        draw_magnifier(mem_dc, st);
+    }
+
+    if matches!(st.drag_mode, DragMode::Creating { .. } | DragMode::Resizing { .. }) {
+        draw_magnifier(mem_dc, st);
+    }
+
+    // 一次性单次 BitBlt 上屏，彻底消除闪烁
+    BitBlt(hdc, 0, 0, st.w, st.h, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_bm);
+    let _ = DeleteObject(mem_bm as _);
+    DeleteDC(mem_dc);
+
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn draw_crosshair(hdc: HDC, hx: i32, hy: i32, w: i32, h: i32) {
+    let pen = CreatePen(PS_SOLID as i32, 1, 0x00FA_DC_3E);
+    let old = SelectObject(hdc, pen as _);
+    MoveToEx(hdc, 0, hy, std::ptr::null_mut());
+    LineTo(hdc, w, hy);
+    MoveToEx(hdc, hx, 0, std::ptr::null_mut());
+    LineTo(hdc, hx, h);
+    SelectObject(hdc, old);
+    let _ = DeleteObject(pen as _);
+}
+
+unsafe fn draw_magnifier(hdc: HDC, st: &SnipOverlayState) {
+    let mag_size = 120;
+    let info_h = 44;
+    let offset = 20;
+    let mut mx = st.hover_x + offset;
+    let mut my = st.hover_y + offset;
+    if mx + mag_size > st.w - 8 {
+        mx = st.hover_x - offset - mag_size;
+    }
+    if my + mag_size + info_h > st.h - 8 {
+        my = st.hover_y - offset - mag_size - info_h;
+    }
+
+    let bg = CreateSolidBrush(0x0024_1E_1A);
+    let box_rc = RECT { left: mx, top: my, right: mx + mag_size, bottom: my + mag_size + info_h };
+    FillRect(hdc, &box_rc, bg);
+    let _ = DeleteObject(bg as _);
+
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = st.w;
+    bmi.bmiHeader.biHeight = -st.h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let patch_r = 7;
+    let patch_w = patch_r * 2 + 1;
+    let sx = (st.hover_x - patch_r).clamp(0, (st.w - patch_w).max(0));
+    let sy = (st.hover_y - patch_r).clamp(0, (st.h - patch_w).max(0));
+    let dib_y = st.h - (sy + patch_w);
+    StretchDIBits(
+        hdc,
+        mx + 4,
+        my + 4,
+        mag_size - 8,
+        mag_size - 8,
+        sx,
+        dib_y,
+        patch_w,
+        patch_w,
+        st.orig_bgra.as_ptr() as *const _,
+        &bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+
+    // 中心十字准星框
+    let cell = (mag_size - 8) / patch_w;
+    let cx = mx + 4 + patch_r * cell;
+    let cy = my + 4 + patch_r * cell;
+    let pen = CreatePen(PS_SOLID as i32, 2, 0x00FB_CE_38);
+    let op = SelectObject(hdc, pen as _);
+    let nb = windows_sys::Win32::Graphics::Gdi::GetStockObject(5);
+    let ob = SelectObject(hdc, nb);
+    Rectangle(hdc, cx, cy, cx + cell, cy + cell);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    let _ = DeleteObject(pen as _);
+
+    let hex = sample_hex(&st.orig_bgra, st.w, st.h, st.hover_x, st.hover_y);
+    let text = format!("{},{} {hex}\n按 C 复制色值", st.hover_x, st.hover_y);
+    draw_ui_text(
+        hdc,
+        &text,
+        RECT {
+            left: mx + 2,
+            top: my + mag_size,
+            right: mx + mag_size - 2,
+            bottom: my + mag_size + info_h,
+        },
+        0x00FF_FF_FF,
+        -12,
+    );
+}
+
+unsafe fn draw_badge(hdc: HDC, sel: RECT, _w: i32, _h: i32) {
+    let bw = 112;
+    let bh = 24;
+    let by = if sel.top - bh - 6 >= 4 { sel.top - bh - 6 } else { sel.top + 6 };
+    let rc = RECT { left: sel.left, top: by, right: sel.left + bw, bottom: by + bh };
+    let bg = CreateSolidBrush(0x001E_1A_18);
+    FillRect(hdc, &rc, bg);
+    let _ = DeleteObject(bg as _);
+    let txt = format!("{} × {}", sel.right - sel.left, sel.bottom - sel.top);
+    draw_ui_text(hdc, &txt, rc, 0x00FF_FF_FF, -13);
+}
+
+fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
+    st.toolbar_items.clear();
+    let total_w = 668;
+    let total_h = 38;
+    let tx = (sel.right - total_w).clamp(6, (st.w - total_w - 6).max(6));
+    let mut ty = sel.bottom + 8;
+    if ty + total_h > st.h - 6 {
+        ty = sel.top - total_h - 8;
+    }
+    if ty < 6 {
+        ty = (sel.bottom - total_h - 8).max(6);
+    }
+    st.toolbar_rect = RECT { left: tx, top: ty, right: tx + total_w, bottom: ty + total_h };
+
+    let mut cur_x = tx + 8;
+    let top = ty + 6;
+    let bottom = ty + 32;
+
+    let tools = [
+        (WinTool::Rect, "框"),
+        (WinTool::Ellipse, "圆"),
+        (WinTool::Arrow, "箭"),
+        (WinTool::Pen, "笔"),
+        (WinTool::Mosaic, "码"),
+        (WinTool::Text, "字"),
+    ];
+    for (tool, lbl) in tools {
+        let bw = 28;
+        st.toolbar_items.push(ToolbarButtonRect {
+            rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
+            label: lbl.into(),
+            action: ToolbarAction::Tool(tool),
+        });
+        cur_x += bw + 3;
+    }
+    cur_x += 6;
+
+    for idx in 0..COLOR_PRESETS.len() {
+        let bw = 18;
+        st.toolbar_items.push(ToolbarButtonRect {
+            rect: RECT { left: cur_x, top: ty + 10, right: cur_x + bw, bottom: ty + 28 },
+            label: String::new(),
+            action: ToolbarAction::Color(idx),
+        });
+        cur_x += bw + 4;
+    }
+    cur_x += 6;
+
+    for (idx, (_, lbl)) in WIDTH_PRESETS.iter().enumerate() {
+        let bw = 24;
+        st.toolbar_items.push(ToolbarButtonRect {
+            rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
+            label: (*lbl).into(),
+            action: ToolbarAction::Width(idx),
+        });
+        cur_x += bw + 3;
+    }
+    cur_x += 6;
+
+    let actions = [
+        (ToolbarAction::Undo, "撤销", 38),
+        (ToolbarAction::Save, "保存", 38),
+        (ToolbarAction::Pin, "贴图", 38),
+        (ToolbarAction::Share, "发对端", 50),
+        (ToolbarAction::Cancel, "取消", 38),
+        (ToolbarAction::Copy, "复制✓", 52),
+    ];
+    for (act, lbl, bw) in actions {
+        st.toolbar_items.push(ToolbarButtonRect {
+            rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
+            label: lbl.into(),
+            action: act,
+        });
+        cur_x += bw + 4;
+    }
+}
+
+unsafe fn draw_toolbar(hdc: HDC, st: &SnipOverlayState) {
+    let tr = st.toolbar_rect;
+    let bg = CreateSolidBrush(0x002B_25_22);
+    let pen = CreatePen(PS_SOLID as i32, 1, 0x0060_5A_55);
+    let ob = SelectObject(hdc, bg as _);
+    let op = SelectObject(hdc, pen as _);
+    RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 10, 10);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    let _ = DeleteObject(bg as _);
+    let _ = DeleteObject(pen as _);
+
+    let can_share = (st.callbacks.can_share)();
+    for item in &st.toolbar_items {
+        match item.action {
+            ToolbarAction::Color(idx) => {
+                let (col, _) = COLOR_PRESETS[idx];
+                let br = CreateSolidBrush(col);
+                let border = if idx == st.color_idx { 0x00FF_FF_FF } else { 0x0010_10_10 };
+                let p = CreatePen(PS_SOLID as i32, if idx == st.color_idx { 2 } else { 1 }, border);
+                let ob2 = SelectObject(hdc, br as _);
+                let op2 = SelectObject(hdc, p as _);
+                Ellipse(hdc, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom);
+                SelectObject(hdc, ob2);
+                SelectObject(hdc, op2);
+                let _ = DeleteObject(br as _);
+                let _ = DeleteObject(p as _);
+            }
+            _ => {
+                let is_active = match item.action {
+                    ToolbarAction::Tool(t) => st.active_tool == t,
+                    ToolbarAction::Width(i) => st.width_idx == i,
+                    ToolbarAction::Copy => true,
+                    _ => false,
+                };
+                let is_disabled = item.action == ToolbarAction::Share && !can_share;
+                let fill = if item.action == ToolbarAction::Copy {
+                    0x00D8_72_18
+                } else if is_active {
+                    0x0078_56_36
+                } else {
+                    0x003D_36_32
+                };
+                let br = CreateSolidBrush(fill);
+                let p = CreatePen(PS_SOLID as i32, 1, if is_active { 0x00FB_CE_38 } else { 0x0052_4C_48 });
+                let ob2 = SelectObject(hdc, br as _);
+                let op2 = SelectObject(hdc, p as _);
+                RoundRect(hdc, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, 6, 6);
+                SelectObject(hdc, ob2);
+                SelectObject(hdc, op2);
+                let _ = DeleteObject(br as _);
+                let _ = DeleteObject(p as _);
+
+                let text_color = if is_disabled { 0x0080_80_80 } else { 0x00FF_FF_FF };
+                draw_ui_text(hdc, &item.label, item.rect, text_color, -12);
+            }
+        }
+    }
+}
+
+unsafe fn begin_text_edit(parent: HWND, st: &mut SnipOverlayState, x: i32, y: i32) {
+    let hmod = GetModuleHandleW(std::ptr::null());
+    let cls = to_w("EDIT");
+    let edit = CreateWindowExW(
+        0,
+        cls.as_ptr(),
+        std::ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER,
+        x,
+        y - 12,
+        200,
+        28,
+        parent,
+        0 as _,
+        hmod,
+        std::ptr::null(),
+    );
+    if !edit.is_null() {
+        let font = create_font(-(WIDTH_PRESETS[st.width_idx].0 * 4 + 8), 600);
+        SendMessageW(edit, 0x0030 /* WM_SETFONT */, font as WPARAM, 1);
+        let _ = SetFocus(edit);
+        st.text_edit_hwnd = edit;
+        st.text_anchor_x = x;
+        st.text_anchor_y = y - 12;
+    }
+}
+
+unsafe fn commit_text_edit(st: &mut SnipOverlayState) {
+    let edit = st.text_edit_hwnd;
+    if edit.is_null() {
+        return;
+    }
+    let len = GetWindowTextLengthW(edit);
+    if len > 0 {
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+        let txt = String::from_utf16_lossy(&buf[..copied.max(0) as usize]).trim().to_string();
+        if !txt.is_empty() {
+            let color = COLOR_PRESETS[st.color_idx].0;
+            let font_px = WIDTH_PRESETS[st.width_idx].0 * 4 + 8;
+            st.annotations.push(WinAnnotation::Text {
+                x: st.text_anchor_x,
+                y: st.text_anchor_y,
+                text: txt,
+                color,
+                font_px,
+            });
+        }
+    }
+    let _ = DestroyWindow(edit);
+    st.text_edit_hwnd = std::ptr::null_mut();
+}
+
+// MARK: - GDI 矢量与马赛克绘制与导出 PNG
+
+fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32) {
+    let color = COLOR_PRESETS[st.color_idx].0;
+    let width = WIDTH_PRESETS[st.width_idx].0;
+    st.draft = match st.active_tool {
+        WinTool::Rect => Some(WinAnnotation::Rect {
+            x1: st.draft_x0, y1: st.draft_y0, x2: x, y2: y, color, width,
+        }),
+        WinTool::Ellipse => Some(WinAnnotation::Ellipse {
+            x1: st.draft_x0, y1: st.draft_y0, x2: x, y2: y, color, width,
+        }),
+        WinTool::Arrow => Some(WinAnnotation::Arrow {
+            x1: st.draft_x0, y1: st.draft_y0, x2: x, y2: y, color, width,
+        }),
+        WinTool::Pen => Some(WinAnnotation::Pen {
+            pts: st.draft_pts.clone(), color, width,
+        }),
+        WinTool::Mosaic => Some(WinAnnotation::Mosaic {
+            pts: st.draft_pts.clone(), radius: width * 4 + 4,
+        }),
+        WinTool::Select | WinTool::Text => None,
+    };
+}
+
+unsafe fn draw_annotation_gdi(
+    hdc: HDC,
+    ann: &WinAnnotation,
+    orig_bgra: &[u8],
+    img_w: i32,
+    img_h: i32,
+    ox: i32,
+    oy: i32,
+) {
+    match ann {
+        WinAnnotation::Rect { x1, y1, x2, y2, color, width } => {
+            let r = norm_rect(x1 - ox, y1 - oy, x2 - ox, y2 - oy);
+            let pen = CreatePen(PS_SOLID as i32, *width, *color);
+            let op = SelectObject(hdc, pen as _);
+            let nb = windows_sys::Win32::Graphics::Gdi::GetStockObject(5);
+            let ob = SelectObject(hdc, nb);
+            Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            let _ = DeleteObject(pen as _);
+        }
+        WinAnnotation::Ellipse { x1, y1, x2, y2, color, width } => {
+            let r = norm_rect(x1 - ox, y1 - oy, x2 - ox, y2 - oy);
+            let pen = CreatePen(PS_SOLID as i32, *width, *color);
+            let op = SelectObject(hdc, pen as _);
+            let nb = windows_sys::Win32::Graphics::Gdi::GetStockObject(5);
+            let ob = SelectObject(hdc, nb);
+            Ellipse(hdc, r.left, r.top, r.right, r.bottom);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            let _ = DeleteObject(pen as _);
+        }
+        WinAnnotation::Arrow { x1, y1, x2, y2, color, width } => {
+            let sx = (*x1 - ox) as f64;
+            let sy = (*y1 - oy) as f64;
+            let ex = (*x2 - ox) as f64;
+            let ey = (*y2 - oy) as f64;
+            let len = (ex - sx).hypot(ey - sy);
+            if len < 2.0 {
+                return;
+            }
+            let ang = (ey - sy).atan2(ex - sx);
+            let head_len = (len * 0.45).min((*width as f64 * 4.5).max(14.0));
+            let head_w = head_len * 0.72;
+            let shaft_x = (ex - ang.cos() * head_len * 0.72).round() as i32;
+            let shaft_y = (ey - ang.sin() * head_len * 0.72).round() as i32;
+
+            let pen = CreatePen(PS_SOLID as i32, *width, *color);
+            let op = SelectObject(hdc, pen as _);
+            MoveToEx(hdc, sx.round() as i32, sy.round() as i32, std::ptr::null_mut());
+            LineTo(hdc, shaft_x, shaft_y);
+
+            let lw_x = (ex - ang.cos() * head_len + ang.sin() * head_w * 0.5).round() as i32;
+            let lw_y = (ey - ang.sin() * head_len - ang.cos() * head_w * 0.5).round() as i32;
+            let rw_x = (ex - ang.cos() * head_len - ang.sin() * head_w * 0.5).round() as i32;
+            let rw_y = (ey - ang.sin() * head_len + ang.cos() * head_w * 0.5).round() as i32;
+
+            let br = CreateSolidBrush(*color);
+            let ob = SelectObject(hdc, br as _);
+            let tri = [
+                POINT { x: ex.round() as i32, y: ey.round() as i32 },
+                POINT { x: lw_x, y: lw_y },
+                POINT { x: rw_x, y: rw_y },
+            ];
+            Polygon(hdc, tri.as_ptr(), 3);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            let _ = DeleteObject(br as _);
+            let _ = DeleteObject(pen as _);
+        }
+        WinAnnotation::Pen { pts, color, width } => {
+            if pts.len() < 2 {
+                return;
+            }
+            let pen = CreatePen(PS_SOLID as i32, *width, *color);
+            let op = SelectObject(hdc, pen as _);
+            MoveToEx(hdc, pts[0].0 - ox, pts[0].1 - oy, std::ptr::null_mut());
+            for &(px, py) in &pts[1..] {
+                LineTo(hdc, px - ox, py - oy);
+            }
+            SelectObject(hdc, op);
+            let _ = DeleteObject(pen as _);
+        }
+        WinAnnotation::Mosaic { pts, radius } => {
+            let block = 12;
+            for &(px, py) in pts {
+                let bx0 = ((px - radius) / block).max(0);
+                let bx1 = ((px + radius) / block).min((img_w - 1) / block);
+                let by0 = ((py - radius) / block).max(0);
+                let by1 = ((py + radius) / block).min((img_h - 1) / block);
+                for bx in bx0..=bx1 {
+                    for by in by0..=by1 {
+                        let cx = (bx * block + block / 2).clamp(0, img_w - 1);
+                        let cy = (by * block + block / 2).clamp(0, img_h - 1);
+                        let idx = (cy as usize * img_w as usize + cx as usize) * 4;
+                        let col = (orig_bgra[idx] as u32) << 16
+                            | (orig_bgra[idx + 1] as u32) << 8
+                            | (orig_bgra[idx + 2] as u32);
+                        let br = CreateSolidBrush(col);
+                        let rc = RECT {
+                            left: bx * block - ox,
+                            top: by * block - oy,
+                            right: (bx + 1) * block - ox,
+                            bottom: (by + 1) * block - oy,
+                        };
+                        FillRect(hdc, &rc, br);
+                        let _ = DeleteObject(br as _);
+                    }
+                }
+            }
+        }
+        WinAnnotation::Text { x, y, text, color, font_px } => {
+            let font = create_font(-*font_px, 600);
+            let of = SelectObject(hdc, font as _);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            let mut wtxt: Vec<u16> = text.encode_utf16().collect();
+            let mut shadow_rc = RECT {
+                left: x - ox + 1, top: y - oy + 1, right: x - ox + 1000, bottom: y - oy + 300,
+            };
+            SetTextColor(hdc, 0x0000_0000);
+            DrawTextW(hdc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut shadow_rc, 0);
+            let mut rc = RECT {
+                left: x - ox, top: y - oy, right: x - ox + 1000, bottom: y - oy + 300,
+            };
+            SetTextColor(hdc, *color);
+            DrawTextW(hdc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut rc, 0);
+            SelectObject(hdc, of);
+            let _ = DeleteObject(font as _);
+        }
+    }
+}
+
+unsafe fn render_selection_png(
+    st: &SnipOverlayState,
+    sel: RECT,
+) -> Option<(i32, i32, Vec<u8>, Vec<u8>)> {
+    let cw = (sel.right - sel.left).max(1);
+    let ch = (sel.bottom - sel.top).max(1);
+
+    let screen_dc = GetDC(std::ptr::null_mut());
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = cw;
+    bmi.bmiHeader.biHeight = -ch;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let hbm = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if hbm.is_null() || bits.is_null() {
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        return None;
+    }
+
+    let old_bm = SelectObject(mem_dc, hbm as HGDIOBJ);
+    let mut src_bmi: BITMAPINFO = std::mem::zeroed();
+    src_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    src_bmi.bmiHeader.biWidth = st.w;
+    src_bmi.bmiHeader.biHeight = -st.h;
+    src_bmi.bmiHeader.biPlanes = 1;
+    src_bmi.bmiHeader.biBitCount = 32;
+    src_bmi.bmiHeader.biCompression = BI_RGB;
+
+    StretchDIBits(
+        mem_dc,
+        0,
+        0,
+        cw,
+        ch,
+        sel.left,
+        st.h - sel.bottom,
+        cw,
+        ch,
+        st.orig_bgra.as_ptr() as *const _,
+        &src_bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+
+    for ann in &st.annotations {
+        draw_annotation_gdi(mem_dc, ann, &st.orig_bgra, st.w, st.h, sel.left, sel.top);
+    }
+
+    let byte_len = (cw as usize) * (ch as usize) * 4;
+    let bgra = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
+
+    SelectObject(mem_dc, old_bm);
+    let _ = DeleteObject(hbm as _);
+    DeleteDC(mem_dc);
+    ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+    let png_data = encode_bgra_to_png(cw as u32, ch as u32, &bgra)?;
+    Some((cw, ch, bgra, png_data))
+}
+
+// MARK: - 悬浮置顶贴图窗
+
+struct PinWindowState {
+    img_w: i32,
+    img_h: i32,
+    bgra: Vec<u8>,
+    png_data: Vec<u8>,
+    zoom: f64,
+    alpha: u8,
+    callbacks: SnipCallbacks,
+}
+
+const PIN_CMD_COPY: i32 = 1;
+const PIN_CMD_SHARE: i32 = 2;
+const PIN_CMD_SAVE: i32 = 3;
+const PIN_CMD_RESET: i32 = 4;
+const PIN_CMD_ALPHA_100: i32 = 5;
+const PIN_CMD_ALPHA_80: i32 = 6;
+const PIN_CMD_ALPHA_50: i32 = 7;
+const PIN_CMD_CLOSE: i32 = 8;
+const PIN_CMD_CLOSE_ALL: i32 = 9;
+
+fn create_pinned_window(
+    img_w: i32,
+    img_h: i32,
+    bgra: Vec<u8>,
+    png_data: Vec<u8>,
+    x: i32,
+    y: i32,
+    win_w: i32,
+    win_h: i32,
+    callbacks: SnipCallbacks,
+) {
+    unsafe {
+        let hmod = GetModuleHandleW(std::ptr::null());
+        let cls = to_w("MagicKVMPinnedShotWnd");
+        PIN_CLASS_REG.get_or_init(|| {
+            let wc = WNDCLASSW {
+                style: 0x0008, // CS_DBLCLKS
+                lpfnWndProc: Some(pin_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hmod,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: cls.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            cls.as_ptr(),
+            cls.as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            win_w.max(40),
+            win_h.max(40),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hmod,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let state = Box::new(PinWindowState {
+            img_w,
+            img_h,
+            bgra,
+            png_data,
+            zoom: (win_w as f64 / img_w.max(1) as f64).clamp(0.25, 3.0),
+            alpha: 255,
+            callbacks,
+        });
+        let cb_pin = Arc::clone(&state.callbacks.on_pin_count_changed);
+        SetWindowLongPtrW(hwnd, -21, Box::into_raw(state) as isize);
+        let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+
+        let list = PINNED_MANAGER.get_or_init(|| Mutex::new(Vec::new()));
+        let cnt = {
+            let mut g = list.lock().unwrap();
+            g.push(hwnd as usize);
+            g.len()
+        };
+        cb_pin(cnt);
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+unsafe extern "system" fn pin_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_NCHITTEST => HTCAPTION as isize, // 直接允许左键按住任意位置拖动贴图窗
+        0x00A3 /* WM_NCLBUTTONDBLCLK */ | WM_LBUTTONDBLCLK => {
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+        0x00A5 /* WM_NCRBUTTONUP */ | WM_RBUTTONUP => {
+            show_pin_menu(hwnd);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as i16) as f64;
+            let ptr = GetWindowLongPtrW(hwnd, -21) as *mut PinWindowState;
+            if !ptr.is_null() && delta != 0.0 {
+                let st = &mut *ptr;
+                let factor = if delta > 0.0 { 1.1 } else { 0.9 };
+                st.zoom = (st.zoom * factor).clamp(0.25, 3.0);
+                let mut rc: RECT = std::mem::zeroed();
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
+                let nw = ((st.img_w as f64) * st.zoom).round().max(40.0) as i32;
+                let nh = ((st.img_h as f64) * st.zoom).round().max(40.0) as i32;
+                let nx = (rc.left + rc.right - nw) / 2;
+                let ny = (rc.top + rc.bottom - nh) / 2;
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
+            if vk == 0x1B {
+                let _ = DestroyWindow(hwnd);
+            } else if ctrl && vk == 0x43 {
+                let ptr = GetWindowLongPtrW(hwnd, -21) as *mut PinWindowState;
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    (st.callbacks.on_copy_png)(st.png_data.clone());
+                }
+            } else if ctrl && vk == 0x53 {
+                let ptr = GetWindowLongPtrW(hwnd, -21) as *mut PinWindowState;
+                if !ptr.is_null() {
+                    save_png_dialog(hwnd, &(*ptr).png_data);
+                }
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd = (wparam & 0xFFFF) as i32;
+            let ptr = GetWindowLongPtrW(hwnd, -21) as *mut PinWindowState;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                match cmd {
+                    PIN_CMD_COPY => (st.callbacks.on_copy_png)(st.png_data.clone()),
+                    PIN_CMD_SHARE => (st.callbacks.on_share_png)(st.png_data.clone()),
+                    PIN_CMD_SAVE => save_png_dialog(hwnd, &st.png_data),
+                    PIN_CMD_RESET => {
+                        st.zoom = 1.0;
+                        let _ = SetWindowPos(
+                            hwnd, HWND_TOPMOST, 0, 0, st.img_w, st.img_h, SWP_NOMOVE | SWP_NOACTIVATE,
+                        );
+                        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    PIN_CMD_ALPHA_100 => {
+                        st.alpha = 255;
+                        let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    }
+                    PIN_CMD_ALPHA_80 => {
+                        st.alpha = 204;
+                        let _ = SetLayeredWindowAttributes(hwnd, 0, 204, LWA_ALPHA);
+                    }
+                    PIN_CMD_ALPHA_50 => {
+                        st.alpha = 128;
+                        let _ = SetLayeredWindowAttributes(hwnd, 0, 128, LWA_ALPHA);
+                    }
+                    PIN_CMD_CLOSE => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    PIN_CMD_CLOSE_ALL => close_all_pinned_windows(),
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let ptr = GetWindowLongPtrW(hwnd, -21) as *mut PinWindowState;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut rc: RECT = std::mem::zeroed();
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                let dst_w = (rc.right - rc.left).max(1);
+                let dst_h = (rc.bottom - rc.top).max(1);
+
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = st.img_w;
+                bmi.bmiHeader.biHeight = -st.img_h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+
+                SetStretchBltMode(hdc, HALFTONE as i32);
+                StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    dst_w,
+                    dst_h,
+                    0,
+                    0,
+                    st.img_w,
+                    st.img_h,
+                    st.bgra.as_ptr() as *const _,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+
+                // 1.5px 青色细边框
+                let pen = CreatePen(PS_SOLID as i32, 2, 0x00FB_CE_38);
+                let op = SelectObject(hdc, pen as _);
+                let nb = windows_sys::Win32::Graphics::Gdi::GetStockObject(5);
+                let ob = SelectObject(hdc, nb);
+                Rectangle(hdc, 0, 0, dst_w, dst_h);
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+                let _ = DeleteObject(pen as _);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, -21) as *mut PinWindowState;
+            SetWindowLongPtrW(hwnd, -21, 0);
+            let list = PINNED_MANAGER.get_or_init(|| Mutex::new(Vec::new()));
+            let cnt = {
+                let mut g = list.lock().unwrap();
+                g.retain(|&h| h != hwnd as usize);
+                g.len()
+            };
+            if !ptr.is_null() {
+                let st = Box::from_raw(ptr);
+                (st.callbacks.on_pin_count_changed)(cnt);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_pin_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let items = [
+        (PIN_CMD_COPY, "复制图片 (Ctrl+C)"),
+        (PIN_CMD_SHARE, "发送到对端设备贴图"),
+        (PIN_CMD_SAVE, "另存为 PNG… (Ctrl+S)"),
+        (0, ""),
+        (PIN_CMD_RESET, "还原 100% 大小"),
+        (PIN_CMD_ALPHA_100, "透明度 100%"),
+        (PIN_CMD_ALPHA_80, "透明度 80%"),
+        (PIN_CMD_ALPHA_50, "透明度 50%"),
+        (0, ""),
+        (PIN_CMD_CLOSE, "关闭此贴图 (Esc / 双击)"),
+        (PIN_CMD_CLOSE_ALL, "关闭全部贴图"),
+    ];
+    for (id, label) in items {
+        if id == 0 {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        } else {
+            let w = to_w(label);
+            let _ = AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
+        }
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | 0x0100, // TPM_RETURNCMD
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    let _ = DestroyMenu(menu);
+    if cmd > 0 {
+        let _ = PostMessageW(hwnd, WM_COMMAND, cmd as WPARAM, 0);
+    }
+}
+
+// MARK: - PNG 编解码与保存对话框
+
+pub fn encode_bgra_to_png(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for px in bgra.chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    Some(out)
+}
+
+pub fn decode_png_to_bgra(png_data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let decoder = png::Decoder::new(Cursor::new(png_data));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let mut bgra = Vec::with_capacity((info.width * info.height * 4) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for px in raw.chunks_exact(4) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in raw.chunks_exact(3) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in raw {
+                bgra.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.chunks_exact(2) {
+                bgra.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        _ => return None,
+    }
+    Some((info.width, info.height, bgra))
+}
+
+#[repr(C)]
+struct SaveFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: HWND,
+    h_instance: *mut core::ffi::c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *const core::ffi::c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut core::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetSaveFileNameW(sfn: *mut SaveFileNameW) -> BOOL;
+}
+
+unsafe fn save_png_dialog(hwnd: HWND, png_data: &[u8]) {
+    let mut buf = vec![0u16; 1024];
+    let default_name: Vec<u16> = "MagicKVM-Screenshot.png".encode_utf16().collect();
+    buf[..default_name.len()].copy_from_slice(&default_name);
+    let filter = to_w("PNG 图片 (*.png)\0*.png\0");
+    let def_ext = to_w("png");
+    let title = to_w("保存截图为 PNG");
+    let mut sfn: SaveFileNameW = std::mem::zeroed();
+    sfn.l_struct_size = std::mem::size_of::<SaveFileNameW>() as u32;
+    sfn.hwnd_owner = hwnd;
+    sfn.lpstr_filter = filter.as_ptr();
+    sfn.lpstr_file = buf.as_mut_ptr();
+    sfn.n_max_file = buf.len() as u32;
+    sfn.lpstr_title = title.as_ptr();
+    sfn.lpstr_def_ext = def_ext.as_ptr();
+    sfn.flags = 0x0000_0002 | 0x0000_0008; // OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
+
+    if GetSaveFileNameW(&mut sfn) != 0 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
+        let _ = std::fs::write(path, png_data);
+    }
+}
+
+// MARK: - 小工具函数
+
+fn norm_rect(x1: i32, y1: i32, x2: i32, y2: i32) -> RECT {
+    RECT {
+        left: x1.min(x2),
+        top: y1.min(y2),
+        right: x1.max(x2),
+        bottom: y1.max(y2),
+    }
+}
+
+fn point_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn handle_rects(sel: RECT) -> [RECT; 8] {
+    let mx = (sel.left + sel.right) / 2;
+    let my = (sel.top + sel.bottom) / 2;
+    let pts = [
+        (sel.left, sel.top),
+        (mx, sel.top),
+        (sel.right, sel.top),
+        (sel.right, my),
+        (sel.right, sel.bottom),
+        (mx, sel.bottom),
+        (sel.left, sel.bottom),
+        (sel.left, my),
+    ];
+    let mut out = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 8];
+    for (i, (px, py)) in pts.into_iter().enumerate() {
+        out[i] = RECT { left: px - 5, top: py - 5, right: px + 5, bottom: py + 5 };
+    }
+    out
+}
+
+fn hit_test_handle(sel: RECT, x: i32, y: i32) -> Option<usize> {
+    for (idx, r) in handle_rects(sel).into_iter().enumerate() {
+        let expanded = RECT {
+            left: r.left - 4, top: r.top - 4, right: r.right + 4, bottom: r.bottom + 4,
+        };
+        if point_in_rect(&expanded, x, y) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn resize_rect(sel: RECT, handle: usize, x: i32, y: i32) -> RECT {
+    let mut l = sel.left;
+    let mut t = sel.top;
+    let mut r = sel.right;
+    let mut b = sel.bottom;
+    match handle {
+        0 => { l = x; t = y; }
+        1 => { t = y; }
+        2 => { r = x; t = y; }
+        3 => { r = x; }
+        4 => { r = x; b = y; }
+        5 => { b = y; }
+        6 => { l = x; b = y; }
+        7 => { l = x; }
+        _ => {}
+    }
+    let out = norm_rect(l, t, r, b);
+    RECT {
+        left: out.left,
+        top: out.top,
+        right: out.right.max(out.left + 8),
+        bottom: out.bottom.max(out.top + 8),
+    }
+}
+
+fn sample_hex(bgra: &[u8], w: i32, h: i32, x: i32, y: i32) -> String {
+    let cx = x.clamp(0, w - 1) as usize;
+    let cy = y.clamp(0, h - 1) as usize;
+    let idx = (cy * w as usize + cx) * 4;
+    if idx + 3 < bgra.len() {
+        format!("#{:02X}{:02X}{:02X}", bgra[idx + 2], bgra[idx + 1], bgra[idx])
+    } else {
+        "#000000".into()
+    }
+}
+
+unsafe fn create_font(height: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    let name = to_w("Microsoft YaHei UI");
+    CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 0, 0, name.as_ptr())
+}
+
+unsafe fn draw_ui_text(hdc: HDC, text: &str, mut rc: RECT, color: u32, height: i32) {
+    let font = create_font(height, 600);
+    let of = SelectObject(hdc, font as _);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, color);
+    let mut wtxt: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(hdc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut rc, 0x0001 | 0x0004 | 0x0020 /* DT_CENTER | DT_VCENTER | DT_SINGLELINE */);
+    SelectObject(hdc, of);
+    let _ = DeleteObject(font as _);
+}
+
+fn to_w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}

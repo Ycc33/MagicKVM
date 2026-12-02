@@ -15,7 +15,9 @@ public enum KVMControlRole: Equatable {
 public final class AppCoordinator: ObservableObject {
     // 权限与网络状态
     @Published public private(set) var hasAccessibilityPermission: Bool = false
+    @Published public private(set) var hasScreenCapturePermission: Bool = false
     @Published public private(set) var isEventTapActive: Bool = false
+    @Published public private(set) var pinnedScreenshotCount: Int = 0
     @Published public private(set) var localDeviceName: String = ""
     @Published public private(set) var localIPAddresses: [String] = []
     @Published public private(set) var listeningPort: UInt16?
@@ -55,6 +57,17 @@ public final class AppCoordinator: ObservableObject {
             inputInjector.isSmartModifierMappingEnabled = isSmartModifierMappingEnabled
         }
     }
+    @Published public var isF1ScreenshotEnabled: Bool {
+        didSet {
+            defaults.set(isF1ScreenshotEnabled, forKey: Keys.f1ScreenshotEnabled)
+            inputCapture.isF1ScreenshotEnabled = isF1ScreenshotEnabled
+        }
+    }
+    @Published public var isAutoPinRemoteScreenshotEnabled: Bool {
+        didSet {
+            defaults.set(isAutoPinRemoteScreenshotEnabled, forKey: Keys.autoPinRemoteScreenshotEnabled)
+        }
+    }
     @Published public private(set) var dropDirectoryURL: URL
 
     // 传输记录
@@ -69,6 +82,8 @@ public final class AppCoordinator: ObservableObject {
     private let inputInjector: InputInjector
     private let clipboardBridge = ClipboardBridge()
     private let edgeDropPanel = EdgeDropPanel()
+    private let screenshotManager = ScreenshotManager()
+    public var excludedCaptureWindowNumbersProvider: (() -> Set<Int>)?
 
     private var activeObserver: NSObjectProtocol?
     private var didInitiateCurrentConnection = false
@@ -80,6 +95,8 @@ public final class AppCoordinator: ObservableObject {
         static let edgeDropEnabled = "MagicKVM.edgeDropEnabled"
         static let clipboardSyncEnabled = "MagicKVM.clipboardSyncEnabled"
         static let smartModifierMappingEnabled = "MagicKVM.smartModifierMappingEnabled"
+        static let f1ScreenshotEnabled = "MagicKVM.f1ScreenshotEnabled"
+        static let autoPinRemoteScreenshotEnabled = "MagicKVM.autoPinRemoteScreenshotEnabled"
         static let dropDirectoryPath = "MagicKVM.dropDirectoryPath"
     }
 
@@ -100,6 +117,8 @@ public final class AppCoordinator: ObservableObject {
         let initialDropEnabled = defaults.object(forKey: Keys.edgeDropEnabled) as? Bool ?? true
         let initialClipboardEnabled = defaults.object(forKey: Keys.clipboardSyncEnabled) as? Bool ?? true
         let initialSmartModifier = defaults.object(forKey: Keys.smartModifierMappingEnabled) as? Bool ?? true
+        let initialF1Screenshot = defaults.object(forKey: Keys.f1ScreenshotEnabled) as? Bool ?? false
+        let initialAutoPinRemote = defaults.object(forKey: Keys.autoPinRemoteScreenshotEnabled) as? Bool ?? true
 
         let defaultDownloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
@@ -114,6 +133,8 @@ public final class AppCoordinator: ObservableObject {
         self.isEdgeDropEnabled = initialDropEnabled
         self.isClipboardSyncEnabled = initialClipboardEnabled
         self.isSmartModifierMappingEnabled = initialSmartModifier
+        self.isF1ScreenshotEnabled = initialF1Screenshot
+        self.isAutoPinRemoteScreenshotEnabled = initialAutoPinRemote
         self.dropDirectoryURL = savedDropDir
         self.localDeviceName = identity.deviceName
         self.trustedPeers = store.allPeers()
@@ -125,12 +146,14 @@ public final class AppCoordinator: ObservableObject {
 
         self.inputCapture.edgeTowardsPeer = initialEdge
         self.inputCapture.isEdgeDropEnabled = initialDropEnabled
+        self.inputCapture.isF1ScreenshotEnabled = initialF1Screenshot
         self.inputInjector.isSmartModifierMappingEnabled = initialSmartModifier
 
         self.networkManager.delegate = self
         self.inputCapture.delegate = self
         self.inputInjector.delegate = self
         self.edgeDropPanel.dropDelegate = self
+        self.screenshotManager.delegate = self
 
         self.fileTransferEngine.attach(transport: self)
         self.fileTransferEngine.onProgressUpdate = { [weak self] record in
@@ -170,11 +193,13 @@ public final class AppCoordinator: ObservableObject {
         inputCapture.stop()
         inputInjector.endRemoteSession()
         edgeDropPanel.hidePanel()
+        screenshotManager.closeAllPinnedScreenshots()
         networkManager.stop()
     }
 
     public func refreshPermissionsAndNetworkInfo() {
         localIPAddresses = NetworkManager.localIPv4Addresses()
+        hasScreenCapturePermission = ScreenCapturer.hasScreenCapturePermission()
         let trusted = InputCapture.hasAccessibilityPermission()
         hasAccessibilityPermission = trusted
         if trusted {
@@ -187,6 +212,19 @@ public final class AppCoordinator: ObservableObject {
 
     public func requestAccessibilityPermission() {
         InputCapture.requestAccessibilityPermission()
+    }
+
+    public func requestScreenCapturePermission() {
+        ScreenCapturer.requestScreenCapturePermission()
+    }
+
+    public func beginScreenshotCapture() {
+        let excluded = excludedCaptureWindowNumbersProvider?() ?? []
+        screenshotManager.beginCapture(excludingWindowNumbers: excluded)
+    }
+
+    public func closeAllPinnedScreenshots() {
+        screenshotManager.closeAllPinnedScreenshots()
     }
 
     public func connect(to peer: DiscoveredPeer) {
@@ -335,6 +373,7 @@ public final class AppCoordinator: ObservableObject {
         inputCapture.setControllingRemote(false)
         inputInjector.endRemoteSession()
         edgeDropPanel.hidePanel()
+        screenshotManager.isConnectedToPeer = false
         kvmRole = .idle
         fileTransferEngine.cancelAllActiveTransfers(reason: reason)
     }
@@ -365,6 +404,7 @@ extension AppCoordinator: NetworkManagerDelegate {
                 self.inputInjector.remotePlatform = remotePlatform
                 self.trustedPeers = self.networkManager.trustedStore.allPeers()
                 self.inputCapture.isConnected = true
+                self.screenshotManager.isConnectedToPeer = true
                 self.clipboardBridge.markCurrentAsHandled()
                 self.lastStatusNotice = nil
                 if self.didInitiateCurrentConnection {
@@ -435,6 +475,14 @@ extension AppCoordinator: NetworkManagerDelegate {
                 clipboardBridge.applyRemoteImagePNG(pngData)
             }
 
+        case .sharedScreenshot(let pngData, let autoPin):
+            clipboardBridge.applyRemoteImagePNG(pngData)
+            screenshotManager.handleIncomingSharedScreenshot(
+                pngData: pngData,
+                autoPin: autoPin && isAutoPinRemoteScreenshotEnabled,
+                dropDirectory: dropDirectoryURL
+            )
+
         case .transferManifest, .transferChunk, .transferItemFinish, .transferBatchComplete, .transferError:
             fileTransferEngine.handleIncomingMessage(message)
 
@@ -476,6 +524,10 @@ extension AppCoordinator: InputCaptureDelegate {
         lastStatusNotice = "已通过紧急热键 ⌃⌥Esc 切回本机控制"
     }
 
+    public func inputCaptureDidTriggerScreenshot() {
+        beginScreenshotCapture()
+    }
+
     public func inputCapture(_ capture: InputCapture, didSendRemoteHID message: WireMessage) {
         networkManager.send(message)
     }
@@ -512,5 +564,46 @@ extension AppCoordinator: InputInjectorDelegate {
 extension AppCoordinator: EdgeDropPanelDelegate {
     public func edgeDropPanel(_ panel: EdgeDropPanel, didReceiveDroppedURLs urls: [URL]) {
         sendDroppedFiles(urls)
+    }
+}
+
+// MARK: - ScreenshotManagerDelegate
+
+extension AppCoordinator: ScreenshotManagerDelegate {
+    public func screenshotManager(_ manager: ScreenshotManager, didCopyImagePNG pngData: Data) {
+        clipboardBridge.applyRemoteImagePNG(pngData)
+        if case .connected = sessionState, isClipboardSyncEnabled {
+            networkManager.send(.clipboardImagePNG(pngData))
+            lastStatusNotice = "已复制截图到本机与对端剪贴板（可直接 ⌘V / Ctrl+V 粘贴）"
+        } else {
+            lastStatusNotice = "已复制标注截图到剪贴板"
+        }
+    }
+
+    public func screenshotManager(_ manager: ScreenshotManager, didCopyColorHex hex: String) {
+        clipboardBridge.applyRemoteText(hex)
+        lastStatusNotice = "已复制像素色值 \(hex) 到剪贴板"
+    }
+
+    public func screenshotManager(_ manager: ScreenshotManager, didSharePNGToPeer pngData: Data) {
+        clipboardBridge.applyRemoteImagePNG(pngData)
+        guard case .connected(_, let peerName, _, _) = sessionState else {
+            lastStatusNotice = "尚未连接对端设备，已先将截图复制到本机剪贴板"
+            return
+        }
+        networkManager.send(.sharedScreenshot(pngData: pngData, autoPin: true))
+        lastStatusNotice = "已将标注截图共享到 \(peerName) 桌面并写入其剪贴板"
+    }
+
+    public func screenshotManager(_ manager: ScreenshotManager, didSaveArchivedRemoteScreenshot url: URL) {
+        lastStatusNotice = "收到对端共享截图，已写入剪贴板并保存至 \(url.lastPathComponent)"
+    }
+
+    public func screenshotManager(_ manager: ScreenshotManager, didFailWithMessage message: String) {
+        lastStatusNotice = message
+    }
+
+    public func screenshotManagerDidUpdatePinCount(_ manager: ScreenshotManager, count: Int) {
+        pinnedScreenshotCount = count
     }
 }

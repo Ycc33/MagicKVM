@@ -74,9 +74,10 @@ public enum WireMessage: Sendable, Equatable {
     case hidKey(keyCode: UInt16, isDown: Bool, isRepeat: Bool, flags: UInt64)
     case hidFlagsChanged(keyCode: UInt16, flags: UInt64)
 
-    // 剪贴板同步
+    // 剪贴板同步与局域网截图共享
     case clipboardText(String)
     case clipboardImagePNG(Data)
+    case sharedScreenshot(pngData: Data, autoPin: Bool)
 
     // 文件流式传输
     case transferManifest(TransferManifest)
@@ -124,6 +125,7 @@ public enum WireMessageCodec {
         case hidFlagsChanged = 0x14
         case transferChunk = 0x20
         case clipboardImagePNG = 0x30
+        case sharedScreenshot = 0x31
     }
 
     private enum JSONEnvelope: Codable, Equatable {
@@ -303,6 +305,13 @@ public enum WireMessageCodec {
             writer.writeData(pngData)
             return writer.data
 
+        case .sharedScreenshot(let pngData, let autoPin):
+            writer.writeUInt8(Tag.sharedScreenshot.rawValue)
+            writer.writeUInt8(autoPin ? 1 : 0)
+            writer.writeUInt32(UInt32(pngData.count))
+            writer.writeData(pngData)
+            return writer.data
+
         case .handshakeHello(let hello):
             return try encodeJSON(.handshakeHello(hello))
         case .pairingDecision(let accepted):
@@ -398,6 +407,12 @@ public enum WireMessageCodec {
             let len = Int(try reader.readUInt32())
             let pngData = try reader.readData(count: len)
             return .clipboardImagePNG(pngData)
+
+        case .sharedScreenshot:
+            let autoPin = try reader.readUInt8() != 0
+            let len = Int(try reader.readUInt32())
+            let pngData = try reader.readData(count: len)
+            return .sharedScreenshot(pngData: pngData, autoPin: autoPin)
         }
     }
 

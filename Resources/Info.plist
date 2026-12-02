@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -29,7 +29,9 @@
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MagicKVM 需要局域网权限以自动发现同一网络下的另一台 Mac，并实时传输键鼠控制信号、剪贴板内容及文件。</string>
+    <string>MagicKVM 需要局域网权限以自动发现同一网络下的另一台设备，并实时传输键鼠控制信号、剪贴板内容、截图及文件。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>MagicKVM 需要屏幕录制权限以实现高清区域截图、标注与局域网即时贴图共享。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_magickvm._tcp</string>

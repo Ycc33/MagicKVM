@@ -21,6 +21,9 @@ public struct MainView: View {
                 if !coordinator.hasAccessibilityPermission {
                     accessibilityWarningCard
                 }
+                if !coordinator.hasScreenCapturePermission {
+                    screenCaptureWarningCard
+                }
                 if case .awaitingPairing(let remoteID, let remoteName, let remotePlatform, _, let code, let localAccepted, let remoteAccepted) = coordinator.sessionState {
                     pairingCard(
                         remoteID: remoteID,
@@ -133,6 +136,36 @@ public struct MainView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.orange.opacity(0.4), lineWidth: 1)
+        )
+    }
+
+    private var screenCaptureWarningCard: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "camera.viewfinder")
+                .font(.title2)
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("截图需要「屏幕录制」权限")
+                    .font(.headline)
+                Text("使用 Snipaste 风格区域截图标注与局域网贴图共享前，请允许屏幕录制权限。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("重新检测") {
+                coordinator.refreshPermissionsAndNetworkInfo()
+            }
+            .buttonStyle(.bordered)
+            Button("前往授权") {
+                coordinator.requestScreenCapturePermission()
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(14)
+        .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.blue.opacity(0.35), lineWidth: 1)
         )
     }
 
@@ -431,9 +464,25 @@ public struct MainView: View {
                 Toggle("拖着文件靠近跨屏边缘时自动弹出投送条", isOn: $coordinator.isEdgeDropEnabled)
                 Toggle("跨屏时自动同步剪贴板（支持文本、截图、文件 ⌘C/⌘V）", isOn: $coordinator.isClipboardSyncEnabled)
                 Toggle("跨系统智能快捷键（Windows 控制本机时 Ctrl ↔ ⌘）", isOn: $coordinator.isSmartModifierMappingEnabled)
+                Toggle("启用 F1 快捷键截图标注（默认快捷键 ⌃⌥A 始终可用）", isOn: $coordinator.isF1ScreenshotEnabled)
+                Toggle("收到对端局域网截图时自动弹出置顶贴图", isOn: $coordinator.isAutoPinRemoteScreenshotEnabled)
 
-                HStack {
-                    Button("立即同步一次剪贴板") {
+                HStack(spacing: 8) {
+                    Button("区域截图 (⌃⌥A)") {
+                        coordinator.beginScreenshotCapture()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    if coordinator.pinnedScreenshotCount > 0 {
+                        Button("关闭全部贴图 (\(coordinator.pinnedScreenshotCount))") {
+                            coordinator.closeAllPinnedScreenshots()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button("同步剪贴板") {
                         coordinator.syncClipboardNow()
                     }
                     .buttonStyle(.bordered)
@@ -441,7 +490,7 @@ public struct MainView: View {
                     .disabled(!isConnected)
 
                     Spacer()
-                    Text("紧急切回快捷键：⌃⌥Esc")
+                    Text("切回热键：⌃⌥Esc")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

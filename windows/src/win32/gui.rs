@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetStockObject, HFONT, WHITE_BRUSH,
+    CreateFontW, DeleteObject, GetStockObject, UpdateWindow, HFONT, WHITE_BRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::OleInitialize;
@@ -13,7 +13,9 @@ use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
     PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+};
 use windows_sys::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHBrowseForFolderW, SHGetPathFromIDListW,
     ShellExecuteW, Shell_NotifyIconW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
@@ -28,9 +30,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, IDC_ARROW, IDI_APPLICATION,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, MF_SEPARATOR, MF_STRING, MSG,
     SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::peer::NetworkSessionState;
@@ -38,12 +40,14 @@ use crate::protocol::ScreenEdge;
 use crate::transfer::{TransferDirection, TransferStatus};
 use crate::win32::drop_overlay::EdgeDropOverlay;
 use crate::win32::{
-    KvmRole, UiSnapshot, WinCoordinator, WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW,
-    WM_APP_STATE_CHANGED,
+    snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW,
+    WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED, WM_APP_TRIGGER_SNIP,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 200;
 const TRAY_ICON_ID: u32 = 1001;
+const ID_HK_SNIP_CAA: i32 = 1;
+const ID_HK_SNIP_F1: i32 = 2;
 
 // 控件 ID
 const ID_BTN_REFRESH_NET: i32 = 101;
@@ -68,14 +72,20 @@ const ID_BTN_SEND_FOLDER: i32 = 119;
 const ID_BTN_CLEAR_TRANSFERS: i32 = 120;
 const ID_BTN_RETURN_LOCAL: i32 = 121;
 const ID_BTN_COPY_IP: i32 = 122;
+const ID_BTN_SNIP: i32 = 123;
+const ID_BTN_CLOSE_PINS: i32 = 124;
+const ID_CHK_F1_SNIP: i32 = 125;
+const ID_CHK_AUTO_PIN_REMOTE: i32 = 126;
 const ID_LIST_DISCOVERED: i32 = 201;
 const ID_EDIT_IP: i32 = 202;
 const ID_EDIT_PORT: i32 = 203;
 const ID_COMBO_TRUSTED: i32 = 204;
 const ID_LIST_TRANSFERS: i32 = 205;
 const ID_TRAY_SHOW: i32 = 901;
-const ID_TRAY_RETURN: i32 = 902;
-const ID_TRAY_EXIT: i32 = 903;
+const ID_TRAY_SNIP: i32 = 902;
+const ID_TRAY_CLOSE_PINS: i32 = 903;
+const ID_TRAY_RETURN: i32 = 904;
+const ID_TRAY_EXIT: i32 = 905;
 
 struct GuiState {
     coord: Arc<WinCoordinator>,
@@ -103,12 +113,16 @@ struct GuiState {
     chk_edge_drop: HWND,
     chk_clipboard: HWND,
     chk_smart_keys: HWND,
+    chk_f1_snip: HWND,
+    chk_auto_pin_remote: HWND,
+    btn_close_pins: HWND,
     lbl_drop_dir: HWND,
     lbl_notice: HWND,
     progress_bar: HWND,
     list_transfers: HWND,
     last_snapshot_trusted_ids: Vec<String>,
     last_first_ip: Option<String>,
+    f1_hotkey_registered: bool,
 }
 
 unsafe impl Send for GuiState {}
@@ -165,9 +179,9 @@ pub fn run_gui() {
             win_title.as_ptr(),
             style,
             120,
-            80,
+            60,
             960,
-            680,
+            740,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hmod,
@@ -179,6 +193,7 @@ pub fn run_gui() {
         }
 
         DragAcceptFiles(hwnd, 1);
+        let _ = RegisterHotKey(hwnd, ID_HK_SNIP_CAA, MOD_CONTROL | MOD_ALT, 0x41);
 
         let font = create_ui_font(-14, 400);
         let font_bold = create_ui_font(-15, 700);
@@ -199,6 +214,8 @@ pub fn run_gui() {
             DispatchMessageW(&msg);
         }
 
+        let _ = UnregisterHotKey(hwnd, ID_HK_SNIP_CAA);
+        let _ = UnregisterHotKey(hwnd, ID_HK_SNIP_F1);
         remove_tray_icon(hwnd);
         coord.shutdown();
         if let Some(st) = cell.lock().unwrap().take() {
@@ -249,27 +266,31 @@ unsafe fn build_controls(
     let lbl_notice = create_ctrl(hwnd, hmod, "STATIC", "提示：两台电脑核对一次 6 位配对码后即可自动信任重连。", 32, 580, 416, 24, 0, 0, font);
 
     // 右上：屏幕方位与协作设置
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "跨屏方位与协作设置", 478, 54, 456, 266, BS_GROUPBOX as u32, 0, font_bold);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "跨屏方位、截图标注与协作设置", 478, 54, 456, 336, BS_GROUPBOX as u32, 0, font_bold);
     let _ = create_ctrl(hwnd, hmod, "STATIC", "选择对端 Mac / PC 位于本机屏幕哪一侧（自动双向同步）：", 494, 80, 424, 22, 0, 0, font);
     let btn_edge_left = create_ctrl(hwnd, hmod, "BUTTON", "放左侧", 494, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_LEFT, font);
     let btn_edge_right = create_ctrl(hwnd, hmod, "BUTTON", "放右侧", 600, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_RIGHT, font);
     let btn_edge_top = create_ctrl(hwnd, hmod, "BUTTON", "放上方", 706, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_TOP, font);
     let btn_edge_bottom = create_ctrl(hwnd, hmod, "BUTTON", "放下方", 812, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_BOTTOM, font);
 
-    let chk_edge_drop = create_ctrl(hwnd, hmod, "BUTTON", "拖着文件靠近屏幕边缘自动弹出投送条", 494, 150, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_EDGE_DROP, font);
-    let chk_clipboard = create_ctrl(hwnd, hmod, "BUTTON", "跨屏时自动同步剪贴板（文本 / 截图 / 文件）", 494, 178, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_CLIPBOARD, font);
-    let chk_smart_keys = create_ctrl(hwnd, hmod, "BUTTON", "跨系统智能快捷键（Mac ⌘ Command ↔ Win Ctrl）", 494, 206, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_SMART_KEYS, font);
+    let chk_edge_drop = create_ctrl(hwnd, hmod, "BUTTON", "拖着文件靠近屏幕边缘自动弹出投送条", 494, 148, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_EDGE_DROP, font);
+    let chk_clipboard = create_ctrl(hwnd, hmod, "BUTTON", "跨屏时自动同步剪贴板（文本 / 截图 / 文件）", 494, 174, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_CLIPBOARD, font);
+    let chk_smart_keys = create_ctrl(hwnd, hmod, "BUTTON", "跨系统智能快捷键（Mac ⌘ Command ↔ Win Ctrl）", 494, 200, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_SMART_KEYS, font);
+    let chk_f1_snip = create_ctrl(hwnd, hmod, "BUTTON", "启用 F1 快捷键截图（默认 Ctrl+Alt+A 始终可用）", 494, 226, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_F1_SNIP, font);
+    let chk_auto_pin_remote = create_ctrl(hwnd, hmod, "BUTTON", "收到对端共享截图时自动弹出置顶贴图窗", 494, 252, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_AUTO_PIN_REMOTE, font);
 
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "立即同步剪贴板", 494, 238, 136, 28, BS_PUSHBUTTON as u32, ID_BTN_SYNC_CLIPBOARD, font);
-    let lbl_drop_dir = create_ctrl(hwnd, hmod, "STATIC", "接收目录：Downloads", 494, 276, 270, 26, 0, 0, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "打开", 772, 272, 64, 28, BS_PUSHBUTTON as u32, ID_BTN_OPEN_DIR, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "更改…", 844, 272, 64, 28, BS_PUSHBUTTON as u32, ID_BTN_CHANGE_DIR, font);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "区域截图 (Ctrl+Alt+A)", 494, 286, 166, 28, BS_PUSHBUTTON as u32, ID_BTN_SNIP, font);
+    let btn_close_pins = create_ctrl(hwnd, hmod, "BUTTON", "关闭贴图 (0)", 668, 286, 112, 28, BS_PUSHBUTTON as u32, ID_BTN_CLOSE_PINS, font);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "同步剪贴板", 788, 286, 120, 28, BS_PUSHBUTTON as u32, ID_BTN_SYNC_CLIPBOARD, font);
+    let lbl_drop_dir = create_ctrl(hwnd, hmod, "STATIC", "接收目录：Downloads", 494, 344, 270, 26, 0, 0, font);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "打开", 772, 340, 64, 28, BS_PUSHBUTTON as u32, ID_BTN_OPEN_DIR, font);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "更改…", 844, 340, 64, 28, BS_PUSHBUTTON as u32, ID_BTN_CHANGE_DIR, font);
 
     // 右下：局域网文件传输（支持直接拖入窗口）
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "局域网文件直传（可直接把文件/文件夹拖入此窗口）", 478, 330, 456, 286, BS_GROUPBOX as u32, 0, font_bold);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "选择文件发送…", 494, 358, 140, 30, BS_PUSHBUTTON as u32, ID_BTN_SEND_FILE, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "选择文件夹发送…", 644, 358, 150, 30, BS_PUSHBUTTON as u32, ID_BTN_SEND_FOLDER, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "清除已完成", 814, 358, 102, 30, BS_PUSHBUTTON as u32, ID_BTN_CLEAR_TRANSFERS, font);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "局域网文件直传（可直接把文件/文件夹拖入此窗口）", 478, 398, 456, 276, BS_GROUPBOX as u32, 0, font_bold);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "选择文件发送…", 494, 426, 140, 30, BS_PUSHBUTTON as u32, ID_BTN_SEND_FILE, font);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "选择文件夹发送…", 644, 426, 150, 30, BS_PUSHBUTTON as u32, ID_BTN_SEND_FOLDER, font);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "清除已完成", 814, 426, 102, 30, BS_PUSHBUTTON as u32, ID_BTN_CLEAR_TRANSFERS, font);
 
     let progress_bar = CreateWindowExW(
         0,
@@ -277,7 +298,7 @@ unsafe fn build_controls(
         std::ptr::null(),
         WS_CHILD | WS_VISIBLE,
         494,
-        398,
+        466,
         422,
         18,
         hwnd,
@@ -287,7 +308,7 @@ unsafe fn build_controls(
     );
     SendMessageW(progress_bar, PBM_SETRANGE32, 0, 100);
 
-    let list_transfers = create_ctrl(hwnd, hmod, "LISTBOX", "", 494, 424, 422, 178, WS_BORDER | WS_VSCROLL, ID_LIST_TRANSFERS, font);
+    let list_transfers = create_ctrl(hwnd, hmod, "LISTBOX", "", 494, 492, 422, 168, WS_BORDER | WS_VSCROLL, ID_LIST_TRANSFERS, font);
 
     GuiState {
         coord,
@@ -315,12 +336,16 @@ unsafe fn build_controls(
         chk_edge_drop,
         chk_clipboard,
         chk_smart_keys,
+        chk_f1_snip,
+        chk_auto_pin_remote,
+        btn_close_pins,
         lbl_drop_dir,
         lbl_notice,
         progress_bar,
         list_transfers,
         last_snapshot_trusted_ids: Vec::new(),
         last_first_ip: None,
+        f1_hotkey_registered: false,
     }
 }
 
@@ -517,7 +542,21 @@ fn refresh_ui() {
         SendMessageW(st.chk_edge_drop, BM_SETCHECK, if snap.edge_drop_enabled { 1 } else { 0 }, 0);
         SendMessageW(st.chk_clipboard, BM_SETCHECK, if snap.clipboard_sync_enabled { 1 } else { 0 }, 0);
         SendMessageW(st.chk_smart_keys, BM_SETCHECK, if snap.smart_modifier_mapping { 1 } else { 0 }, 0);
+        SendMessageW(st.chk_f1_snip, BM_SETCHECK, if snap.f1_screenshot_enabled { 1 } else { 0 }, 0);
+        SendMessageW(st.chk_auto_pin_remote, BM_SETCHECK, if snap.auto_pin_remote_screenshot { 1 } else { 0 }, 0);
+        EnableWindow(st.btn_close_pins, if snap.pinned_count > 0 { 1 } else { 0 });
+
+        let main_hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(st.chk_f1_snip);
+        if !main_hwnd.is_null() {
+            if snap.f1_screenshot_enabled && !st.f1_hotkey_registered {
+                st.f1_hotkey_registered = RegisterHotKey(main_hwnd, ID_HK_SNIP_F1, 0, 0x70) != 0;
+            } else if !snap.f1_screenshot_enabled && st.f1_hotkey_registered {
+                let _ = UnregisterHotKey(main_hwnd, ID_HK_SNIP_F1);
+                st.f1_hotkey_registered = false;
+            }
+        }
     }
+    set_window_text(st.btn_close_pins, &format!("关闭贴图 ({})", snap.pinned_count));
 
     set_window_text(st.lbl_drop_dir, &format!("接收目录：{}", snap.drop_dir.display()));
     if let Some(notice) = &snap.last_notice {
@@ -586,6 +625,38 @@ unsafe extern "system" fn main_wnd_proc(
             }
             0
         }
+        WM_APP_SHOW_REMOTE_PIN => {
+            if let Some(cell) = GUI_STATE.get() {
+                let pending_ctx = {
+                    let guard = cell.lock().unwrap();
+                    guard.as_ref().map(|st| {
+                        (
+                            st.coord.take_pending_remote_pins(),
+                            st.coord.display.primary_bounds(),
+                            st.coord.make_snip_callbacks(),
+                        )
+                    })
+                };
+                if let Some((items, bounds, _)) = pending_ctx {
+                    if let Some(guard_st) = cell.lock().unwrap().as_ref() {
+                        for png in items {
+                            snipaste::show_pinned_from_png(
+                                &png,
+                                None,
+                                None,
+                                bounds,
+                                guard_st.coord.make_snip_callbacks(),
+                            );
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_TRIGGER_SNIP | WM_HOTKEY => {
+            trigger_snip_from_ui(hwnd, false);
+            0
+        }
         WM_DISPLAYCHANGE => {
             if let Some(cell) = GUI_STATE.get() {
                 if let Some(st) = cell.lock().unwrap().as_ref() {
@@ -649,7 +720,20 @@ unsafe extern "system" fn main_wnd_proc(
 unsafe fn handle_command(hwnd: HWND, id: i32) {
     let Some(cell) = GUI_STATE.get() else { return };
     // 先提取需要的句柄与快照信息，避免在调用 coord 或系统对话框时长期持有 GUI_STATE 锁
-    let action_ctx = {
+        let (
+        coord,
+        list_disc,
+        edit_ip,
+        edit_port,
+        combo_trusted,
+        chk_edge,
+        chk_clip,
+        chk_smart,
+        chk_f1,
+        chk_auto_pin,
+        first_ip,
+        trusted_ids,
+    ) = {
         let guard = cell.lock().unwrap();
         let Some(st) = guard.as_ref() else { return };
         (
@@ -661,23 +745,12 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
             st.chk_edge_drop,
             st.chk_clipboard,
             st.chk_smart_keys,
+            st.chk_f1_snip,
+            st.chk_auto_pin_remote,
             st.last_first_ip.clone(),
             st.last_snapshot_trusted_ids.clone(),
         )
     };
-
-    let (
-        coord,
-        list_disc,
-        edit_ip,
-        edit_port,
-        combo_trusted,
-        chk_edge,
-        chk_clip,
-        chk_smart,
-        first_ip,
-        trusted_ids,
-    ) = action_ctx;
 
     match id {
         ID_BTN_REFRESH_NET => coord.refresh_network_discovery(),
@@ -725,6 +798,17 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
             let checked = SendMessageW(chk_smart, BM_GETCHECK, 0, 0) != 0;
             coord.set_smart_modifier_mapping(checked);
         }
+        ID_CHK_F1_SNIP => {
+            let checked = SendMessageW(chk_f1, BM_GETCHECK, 0, 0) != 0;
+            coord.set_f1_screenshot_enabled(checked);
+        }
+        ID_CHK_AUTO_PIN_REMOTE => {
+            let checked = SendMessageW(chk_auto_pin, BM_GETCHECK, 0, 0) != 0;
+            coord.set_auto_pin_remote_screenshot(checked);
+        }
+        ID_BTN_SNIP => trigger_snip_from_ui(hwnd, true),
+        ID_BTN_CLOSE_PINS | ID_TRAY_CLOSE_PINS => snipaste::close_all_pinned_windows(),
+        ID_TRAY_SNIP => trigger_snip_from_ui(hwnd, false),
         ID_BTN_SYNC_CLIPBOARD => coord.sync_clipboard_now(),
         ID_BTN_OPEN_DIR => {
             let dir = coord.snapshot().drop_dir;
@@ -767,9 +851,13 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         return;
     }
     let s1 = to_w("打开 MagicKVM 主控制台");
+    let s_snip = to_w("区域截图标注 (Ctrl+Alt+A)");
+    let s_pins = to_w("关闭全部贴图");
     let s2 = to_w("切回本机控制 (Ctrl+Alt+Esc)");
     let s3 = to_w("退出 MagicKVM");
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW as usize, s1.as_ptr());
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SNIP as usize, s_snip.as_ptr());
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_CLOSE_PINS as usize, s_pins.as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_RETURN as usize, s2.as_ptr());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT as usize, s3.as_ptr());
@@ -946,6 +1034,32 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn trigger_snip_from_ui(hwnd: HWND, hide_main: bool) {
+    let ctx = {
+        let Some(cell) = GUI_STATE.get() else { return };
+        let guard = cell.lock().unwrap();
+        guard.as_ref().map(|st| {
+            (
+                st.coord.display.virtual_bounds(),
+                st.coord.make_snip_callbacks(),
+            )
+        })
+    };
+    let Some((bounds, cbs)) = ctx else { return };
+
+    unsafe {
+        let was_visible = hide_main && windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0;
+        if was_visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = UpdateWindow(hwnd);
+        }
+        snipaste::start_snip_overlay(bounds, cbs);
+        if was_visible {
+            let _ = ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+        }
     }
 }
 
