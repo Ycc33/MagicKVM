@@ -1,0 +1,462 @@
+import CryptoKit
+import Foundation
+import Network
+import XCTest
+@testable import MagicKVMCore
+
+final class MagicKVMCoreTests: XCTestCase {
+    private var tempDirs: [URL] = []
+
+    override func tearDown() {
+        for dir in tempDirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        tempDirs.removeAll()
+        super.tearDown()
+    }
+
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MagicKVMTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        return dir
+    }
+
+    // MARK: - 1. 屏幕边缘几何计算测试
+
+    func testScreenEdgeCrossingAllDirections() {
+        let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        // 右侧边缘：向右移动到达右边界才触发，向左不触发
+        XCTAssertNil(ScreenGeometry.checkEdgeCrossing(
+            point: CGPoint(x: 1920, y: 540),
+            delta: CGVector(dx: -2, dy: 0),
+            bounds: bounds,
+            activeEdge: .right
+        ))
+        let rightNorm = ScreenGeometry.checkEdgeCrossing(
+            point: CGPoint(x: 1919.5, y: 270),
+            delta: CGVector(dx: 5, dy: 0),
+            bounds: bounds,
+            activeEdge: .right
+        )
+        XCTAssertNotNil(rightNorm)
+        XCTAssertEqual(rightNorm!, 0.25, accuracy: 0.001)
+
+        // 左侧边缘
+        let leftNorm = ScreenGeometry.checkEdgeCrossing(
+            point: CGPoint(x: 0.5, y: 810),
+            delta: CGVector(dx: -3, dy: 0),
+            bounds: bounds,
+            activeEdge: .left
+        )
+        XCTAssertEqual(leftNorm!, 0.75, accuracy: 0.001)
+
+        // 上方边缘
+        let topNorm = ScreenGeometry.checkEdgeCrossing(
+            point: CGPoint(x: 960, y: 0),
+            delta: CGVector(dx: 0, dy: -4),
+            bounds: bounds,
+            activeEdge: .top
+        )
+        XCTAssertEqual(topNorm!, 0.5, accuracy: 0.001)
+
+        // 下方边缘
+        let bottomNorm = ScreenGeometry.checkEdgeCrossing(
+            point: CGPoint(x: 480, y: 1079.5),
+            delta: CGVector(dx: 0, dy: 2),
+            bounds: bounds,
+            activeEdge: .bottom
+        )
+        XCTAssertEqual(bottomNorm!, 0.25, accuracy: 0.001)
+
+        // 进入点内缩测试
+        let entryLeft = ScreenGeometry.entryPoint(on: .left, normalizedOffset: 0.5, bounds: bounds, inset: 4)
+        XCTAssertEqual(entryLeft.x, 4, accuracy: 0.01)
+        XCTAssertEqual(entryLeft.y, 540, accuracy: 0.01)
+        XCTAssertEqual(ScreenEdge.right.opposite, .left)
+        XCTAssertEqual(ScreenEdge.top.opposite, .bottom)
+    }
+
+    // MARK: - 2. FrameCodec 粘包/半包拆包与协议编解码测试
+
+    func testFrameCodecSplitAndCoalescedChunks() throws {
+        let codec = FrameCodec()
+        let msg1 = WireMessage.hidMouseMove(dx: 12.5, dy: -7.25, buttonMask: 0x01)
+        let msg2 = WireMessage.clipboardText("你好 MagicKVM 🚀")
+        let msg3 = WireMessage.hidKey(keyCode: 36, isDown: true, isRepeat: false, flags: 0x100000)
+
+        let p1 = try FrameCodec.pack(channel: msg1.channel, payload: try WireMessageCodec.encode(msg1))
+        let p2 = try FrameCodec.pack(channel: msg2.channel, payload: try WireMessageCodec.encode(msg2))
+        let p3 = try FrameCodec.pack(channel: msg3.channel, payload: try WireMessageCodec.encode(msg3))
+
+        var combined = Data()
+        combined.append(p1)
+        combined.append(p2)
+        combined.append(p3)
+
+        // 按不规则切片逐段喂入（模拟 TCP 任意半包与粘包）
+        var parsed: [WireMessage] = []
+        let sliceSizes = [2, 3, 7, 11, 1, 19, 1024]
+        var cursor = 0
+        var sliceIdx = 0
+        while cursor < combined.count {
+            let size = sliceSizes[sliceIdx % sliceSizes.count]
+            let end = min(combined.count, cursor + size)
+            let chunk = Data(combined[cursor..<end])
+            let frames = try codec.append(chunk)
+            for frame in frames {
+                parsed.append(try WireMessageCodec.decode(frame.payload))
+            }
+            cursor = end
+            sliceIdx += 1
+        }
+
+        XCTAssertEqual(parsed, [msg1, msg2, msg3])
+    }
+
+    // MARK: - 3. SessionCrypto 握手、配对码一致性、信任列表与 AES-GCM 防篡改测试
+
+    func testSessionCryptoHandshakeAndTamperRejection() throws {
+        let dirA = try makeTempDir()
+        let dirB = try makeTempDir()
+        let idA = try LocalIdentity.loadOrCreate(in: dirA, deviceName: "Mac-A")
+        let idB = try LocalIdentity.loadOrCreate(in: dirB, deviceName: "Mac-B")
+        let storeA = try TrustedPeerStore(directoryURL: dirA)
+        let storeB = try TrustedPeerStore(directoryURL: dirB)
+
+        let cryptoA = SessionCrypto(localIdentity: idA)
+        let cryptoB = SessionCrypto(localIdentity: idB)
+
+        let helloA = try cryptoA.makeLocalHello()
+        let helloB = try cryptoB.makeLocalHello()
+
+        let codeA = try cryptoA.processRemoteHello(helloB)
+        let codeB = try cryptoB.processRemoteHello(helloA)
+        XCTAssertEqual(codeA, codeB)
+        XCTAssertEqual(codeA.count, 7) // "123 456"
+
+        // 信任记录与防篡改公钥检查
+        XCTAssertFalse(storeA.isTrusted(deviceID: idB.deviceID, identityPublicKeyBase64: idB.identityPublicKeyBase64))
+        try storeA.trust(TrustedPeer(
+            deviceID: idB.deviceID,
+            deviceName: "Mac-B",
+            identityPublicKeyBase64: idB.identityPublicKeyBase64
+        ))
+        XCTAssertTrue(storeA.isTrusted(deviceID: idB.deviceID, identityPublicKeyBase64: idB.identityPublicKeyBase64))
+        XCTAssertFalse(storeA.isTrusted(deviceID: idB.deviceID, identityPublicKeyBase64: "TAMPERED_KEY"))
+        _ = storeB
+
+        // AES-GCM 双向加解密
+        let secretPayload = Data("Secret KVM Packet".utf8)
+        let encrypted = try cryptoA.encrypt(secretPayload)
+        let decrypted = try cryptoB.decrypt(encrypted)
+        XCTAssertEqual(decrypted, secretPayload)
+
+        // 密文篡改必须拒绝
+        var tampered = encrypted
+        tampered[tampered.count - 1] ^= 0xFF
+        XCTAssertThrowsError(try cryptoB.decrypt(tampered))
+
+        // 重放旧包必须拒绝
+        XCTAssertThrowsError(try cryptoB.decrypt(encrypted))
+    }
+
+    // MARK: - 4. 真实本地回环 PeerConnection + 并发 KVM 控制 & 多文件/目录传输测试
+
+    func testLoopbackPeerConnectionAndDirectoryTransferWithKVMInterleaving() throws {
+        let dirSender = try makeTempDir()
+        let dirReceiver = try makeTempDir()
+        let sourceRoot = try makeTempDir()
+        let dropDest = try makeTempDir()
+
+        let idSender = try LocalIdentity.loadOrCreate(in: dirSender, deviceName: "Sender-Mac")
+        let idReceiver = try LocalIdentity.loadOrCreate(in: dirReceiver, deviceName: "Receiver-Mac")
+        let storeSender = try TrustedPeerStore(directoryURL: dirSender)
+        let storeReceiver = try TrustedPeerStore(directoryURL: dirReceiver)
+
+        // 预先互相信任以测免确认自动鉴权连通
+        try storeSender.trust(TrustedPeer(
+            deviceID: idReceiver.deviceID,
+            deviceName: idReceiver.deviceName,
+            identityPublicKeyBase64: idReceiver.identityPublicKeyBase64
+        ))
+        try storeReceiver.trust(TrustedPeer(
+            deviceID: idSender.deviceID,
+            deviceName: idSender.deviceName,
+            identityPublicKeyBase64: idSender.identityPublicKeyBase64
+        ))
+
+        // 准备测试数据：1个约 220KB 的大文件 + 1个包含嵌套目录、可执行脚本与 0 字节空文件的文件夹
+        let singleFileURL = sourceRoot.appendingPathComponent("payload.bin")
+        var randomBytes = Data(count: 220 * 1024)
+        for i in 0..<randomBytes.count {
+            randomBytes[i] = UInt8((i * 31 + 17) & 0xFF)
+        }
+        try randomBytes.write(to: singleFileURL)
+
+        let folderURL = sourceRoot.appendingPathComponent("ProjectBundle", isDirectory: true)
+        let subFolderURL = folderURL.appendingPathComponent("Scripts/Nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: subFolderURL, withIntermediateDirectories: true)
+
+        let scriptURL = subFolderURL.appendingPathComponent("run.sh")
+        try Data("#!/bin/sh\necho magic\n".utf8).write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: scriptURL.path)
+
+        let emptyFileURL = folderURL.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyFileURL)
+
+        // 在本地回环预先创建一个同名 payload.bin 验证防重名逻辑
+        try Data("existing".utf8).write(to: dropDest.appendingPathComponent("payload.bin"))
+
+        final class TransportBridge: FileTransferTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var savedProducer: (() -> WireMessage?)?
+            private var _peer: PeerConnection?
+
+            var peer: PeerConnection? {
+                get {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return _peer
+                }
+                set {
+                    lock.lock()
+                    _peer = newValue
+                    let producer = savedProducer
+                    lock.unlock()
+                    newValue?.setBulkProducer(producer)
+                }
+            }
+
+            func sendControlMessage(_ message: WireMessage) { peer?.send(message) }
+            func registerBulkProducer(_ producer: (() -> WireMessage?)?) {
+                lock.lock()
+                savedProducer = producer
+                let p = _peer
+                lock.unlock()
+                p?.setBulkProducer(producer)
+            }
+            func notifyBulkChunkReady() { peer?.notifyBulkAvailable() }
+        }
+
+        let senderBridge = TransportBridge()
+        let receiverBridge = TransportBridge()
+        let senderEngine = FileTransferEngine(dropDirectoryURL: dropDest)
+        let receiverEngine = FileTransferEngine(dropDirectoryURL: dropDest)
+        senderEngine.attach(transport: senderBridge)
+        receiverEngine.attach(transport: receiverBridge)
+
+        let connectedExpectation = expectation(description: "Both sides authenticated")
+        connectedExpectation.expectedFulfillmentCount = 2
+        let kvmExpectation = expectation(description: "KVM message received during transfer")
+        let transferExpectation = expectation(description: "Transfer completed with SHA256 verification")
+
+        final class ResultBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var receivedURLs: [URL] = []
+            var receivedKVM = false
+
+            func setURLs(_ urls: [URL]) {
+                lock.lock()
+                receivedURLs = urls
+                lock.unlock()
+            }
+
+            func getURLs() -> [URL] {
+                lock.lock()
+                defer { lock.unlock() }
+                return receivedURLs
+            }
+
+            func markKVMIfFirst() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if receivedKVM { return false }
+                receivedKVM = true
+                return true
+            }
+        }
+        let resultBox = ResultBox()
+
+        receiverEngine.onReceiveCompleted = { purpose, urls in
+            XCTAssertEqual(purpose, .dropZone)
+            resultBox.setURLs(urls)
+            transferExpectation.fulfill()
+        }
+
+        let listenerQueue = DispatchQueue(label: "test.listener")
+        let listener = try NWListener(using: PeerConnection.makeTCPParameters(), on: .any)
+        var serverPeer: PeerConnection?
+        var clientPeer: PeerConnection?
+
+        listener.newConnectionHandler = { incoming in
+            let conn = PeerConnection(
+                connection: incoming,
+                isOutgoing: false,
+                localIdentity: idReceiver,
+                trustedStore: storeReceiver
+            )
+            serverPeer = conn
+            receiverBridge.peer = conn
+            conn.start { event in
+                switch event {
+                case .handshakeCompleted(_, _, let autoTrusted):
+                    XCTAssertTrue(autoTrusted)
+                    connectedExpectation.fulfill()
+                case .message(let msg):
+                    switch msg {
+                    case .hidMouseMove(let dx, let dy, let mask):
+                        if dx == 42 && dy == -18 && mask == 0x01 && resultBox.markKVMIfFirst() {
+                            kvmExpectation.fulfill()
+                        }
+                    case .transferManifest, .transferChunk, .transferItemFinish, .transferBatchComplete, .transferError:
+                        receiverEngine.handleIncomingMessage(msg)
+                    default:
+                        break
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        let listenerReady = expectation(description: "Listener ready")
+        listener.stateUpdateHandler = { state in
+            if case .ready = state {
+                listenerReady.fulfill()
+            }
+        }
+        listener.start(queue: listenerQueue)
+        wait(for: [listenerReady], timeout: 5.0)
+
+        let port = try XCTUnwrap(listener.port)
+        let clientNW = NWConnection(
+            to: .hostPort(host: "127.0.0.1", port: port),
+            using: PeerConnection.makeTCPParameters()
+        )
+        let outPeer = PeerConnection(
+            connection: clientNW,
+            isOutgoing: true,
+            localIdentity: idSender,
+            trustedStore: storeSender
+        )
+        clientPeer = outPeer
+        senderBridge.peer = outPeer
+
+        outPeer.start { event in
+            if case .handshakeCompleted(_, _, let autoTrusted) = event {
+                XCTAssertTrue(autoTrusted)
+                connectedExpectation.fulfill()
+            }
+        }
+
+        wait(for: [connectedExpectation], timeout: 5.0)
+
+        // 同时发送高优 KVM 事件 + 混合多文件与文件夹
+        _ = try senderEngine.enqueueSend(urls: [singleFileURL, folderURL], purpose: .dropZone)
+        outPeer.send(.hidMouseMove(dx: 42, dy: -18, buttonMask: 0x01))
+
+        wait(for: [kvmExpectation, transferExpectation], timeout: 10.0)
+
+        XCTAssertEqual(resultBox.getURLs().count, 2)
+        // 验证防重名后的单文件字节完全一致
+        let savedSingle = dropDest.appendingPathComponent("payload (2).bin")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedSingle.path))
+        XCTAssertEqual(try Data(contentsOf: savedSingle), randomBytes)
+
+        // 验证已有文件未被覆盖
+        XCTAssertEqual(try Data(contentsOf: dropDest.appendingPathComponent("payload.bin")), Data("existing".utf8))
+
+        // 验证嵌套目录、空文件及 POSIX 权限保留
+        let savedScript = dropDest.appendingPathComponent("ProjectBundle/Scripts/Nested/run.sh")
+        XCTAssertEqual(try Data(contentsOf: savedScript), Data("#!/bin/sh\necho magic\n".utf8))
+        let perms = try FileManager.default.attributesOfItem(atPath: savedScript.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(perms?.uint16Value, 0o755)
+
+        let savedEmpty = dropDest.appendingPathComponent("ProjectBundle/empty.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedEmpty.path))
+        XCTAssertEqual(try Data(contentsOf: savedEmpty), Data())
+
+        clientPeer?.close()
+        serverPeer?.close()
+        listener.cancel()
+    }
+
+    // MARK: - 5. 路径穿越防护测试
+
+    func testFileTransferRejectsPathTraversal() throws {
+        let dropDest = try makeTempDir()
+        let engine = FileTransferEngine(dropDirectoryURL: dropDest)
+        let failedExpectation = expectation(description: "Unsafe path rejected")
+
+        engine.onProgressUpdate = { record in
+            if case .failed = record.status {
+                failedExpectation.fulfill()
+            }
+        }
+
+        let maliciousManifest = TransferManifest(
+            batchID: "evil-batch",
+            purpose: .dropZone,
+            topLevelNames: ["../escape.txt"],
+            items: [
+                TransferItemDescriptor(relativePath: "../escape.txt", isDirectory: false, byteSize: 4, posixPermissions: 0o644)
+            ],
+            totalBytes: 4
+        )
+        engine.handleIncomingMessage(.transferManifest(maliciousManifest))
+        wait(for: [failedExpectation], timeout: 3.0)
+    }
+
+    // MARK: - 6. 跨平台显式 JSON 标签、默认平台兼容与智能修饰键映射测试
+
+    func testExplicitJSONTagAndCrossPlatformKeyMap() throws {
+        let msg = WireMessage.enterRemote(returnEdge: .left, normalizedPos: 0.42)
+        let encoded = try WireMessageCodec.encode(msg)
+        XCTAssertEqual(encoded.first, 0x01)
+        let jsonString = try XCTUnwrap(String(data: encoded.dropFirst(), encoding: .utf8))
+        XCTAssertTrue(jsonString.contains("\"type\":\"enterRemote\""))
+        XCTAssertTrue(jsonString.contains("\"returnEdge\":\"left\""))
+        XCTAssertEqual(try WireMessageCodec.decode(encoded), msg)
+
+        // 缺少 platform 字段的旧 HandshakeHello 默认解析为 .macos
+        let legacyJSON = """
+        {
+          "protocolVersion": 1,
+          "deviceID": "id-1",
+          "deviceName": "LegacyMac",
+          "identityPublicKeyBase64": "AAAA",
+          "ephemeralPublicKeyBase64": "BBBB",
+          "nonceBase64": "CCCC",
+          "signatureBase64": "DDDD"
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(HandshakeHello.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.platform, .macos)
+
+        // 智能键位映射：来自 Windows 的 Left Control + Control flag -> Mac Left Command + Command flag
+        let ctrlFlag = CGEventFlags.maskControl.rawValue
+        let cmdFlag = CGEventFlags.maskCommand.rawValue
+        let remapped = CrossPlatformKeyMap.remapForLocalMac(
+            keyCode: CrossPlatformKeyMap.macLeftControl,
+            flags: ctrlFlag,
+            remotePlatform: .windows,
+            smartMapping: true
+        )
+        XCTAssertEqual(remapped.keyCode, CrossPlatformKeyMap.macLeftCommand)
+        XCTAssertEqual(remapped.flags & cmdFlag, cmdFlag)
+        XCTAssertEqual(remapped.flags & ctrlFlag, 0)
+
+        // 对端为 macOS 或关闭智能映射时保持原样
+        let unchanged = CrossPlatformKeyMap.remapForLocalMac(
+            keyCode: CrossPlatformKeyMap.macLeftControl,
+            flags: ctrlFlag,
+            remotePlatform: .macos,
+            smartMapping: true
+        )
+        XCTAssertEqual(unchanged.keyCode, CrossPlatformKeyMap.macLeftControl)
+        XCTAssertEqual(unchanged.flags, ctrlFlag)
+    }
+}

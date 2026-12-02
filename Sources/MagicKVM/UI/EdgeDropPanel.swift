@@ -1,0 +1,225 @@
+import AppKit
+import MagicKVMCore
+
+@MainActor
+public protocol EdgeDropPanelDelegate: AnyObject {
+    func edgeDropPanel(_ panel: EdgeDropPanel, didReceiveDroppedURLs urls: [URL])
+}
+
+/// 屏幕边缘半透明毛玻璃感应投送条（拖着文件靠近跨屏边缘时滑出，松手即传输）
+@MainActor
+public final class EdgeDropPanel: NSPanel {
+    public weak var dropDelegate: EdgeDropPanelDelegate?
+
+    private let dropView = EdgeDropTargetView()
+    private var currentEdge: ScreenEdge = .right
+    private var targetDeviceName: String = "对端 Mac"
+
+    public init() {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 92, height: 340),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .popUpMenu
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        hidesOnDeactivate = false
+
+        dropView.onDropURLs = { [weak self] urls in
+            guard let self else { return }
+            self.hidePanel()
+            self.dropDelegate?.edgeDropPanel(self, didReceiveDroppedURLs: urls)
+        }
+        contentView = dropView
+    }
+
+    public func showPanel(
+        on edge: ScreenEdge,
+        displayGeometry: DisplayGeometry,
+        targetDeviceName: String
+    ) {
+        self.currentEdge = edge
+        self.targetDeviceName = targetDeviceName
+
+        let quartzScreen = displayGeometry.mainDisplayBounds
+        let margin: CGFloat = 6
+        let quartzFrame: CGRect
+
+        switch edge {
+        case .left:
+            let w: CGFloat = 96
+            let h: CGFloat = min(360, quartzScreen.height * 0.5)
+            quartzFrame = CGRect(
+                x: quartzScreen.minX + margin,
+                y: quartzScreen.midY - h / 2,
+                width: w,
+                height: h
+            )
+        case .right:
+            let w: CGFloat = 96
+            let h: CGFloat = min(360, quartzScreen.height * 0.5)
+            quartzFrame = CGRect(
+                x: quartzScreen.maxX - w - margin,
+                y: quartzScreen.midY - h / 2,
+                width: w,
+                height: h
+            )
+        case .top:
+            let w: CGFloat = min(400, quartzScreen.width * 0.45)
+            let h: CGFloat = 84
+            quartzFrame = CGRect(
+                x: quartzScreen.midX - w / 2,
+                y: quartzScreen.minY + margin,
+                width: w,
+                height: h
+            )
+        case .bottom:
+            let w: CGFloat = min(400, quartzScreen.width * 0.45)
+            let h: CGFloat = 84
+            quartzFrame = CGRect(
+                x: quartzScreen.midX - w / 2,
+                y: quartzScreen.maxY - h - margin,
+                width: w,
+                height: h
+            )
+        }
+
+        let appKitFrame = displayGeometry.quartzToAppKitRect(quartzFrame)
+        setFrame(appKitFrame, display: true)
+        dropView.configure(edge: edge, targetDeviceName: targetDeviceName, isHovered: false)
+        orderFrontRegardless()
+    }
+
+    public func hidePanel() {
+        dropView.configure(edge: currentEdge, targetDeviceName: targetDeviceName, isHovered: false)
+        orderOut(nil)
+    }
+}
+
+private final class EdgeDropTargetView: NSView {
+    var onDropURLs: (([URL]) -> Void)?
+
+    private let effectView = NSVisualEffectView()
+    private let borderLayer = CAShapeLayer()
+    private let stackView = NSStackView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+
+    private var edge: ScreenEdge = .right
+    private var targetName: String = "对端 Mac"
+    private var isHovered: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupUI()
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupUI() {
+        wantsLayer = true
+        layer?.cornerRadius = 20
+        layer?.masksToBounds = true
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(effectView)
+
+        NSLayoutConstraint.activate([
+            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        borderLayer.fillColor = NSColor.clear.cgColor
+        borderLayer.lineWidth = 2.5
+        borderLayer.lineDashPattern = [6, 4]
+        layer?.addSublayer(borderLayer)
+
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 26, weight: .semibold)
+        iconView.contentTintColor = .controlAccentColor
+
+        titleLabel.alignment = .center
+        titleLabel.maximumNumberOfLines = 3
+        titleLabel.lineBreakMode = .byWordWrapping
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .labelColor
+
+        stackView.orientation = .vertical
+        stackView.alignment = .centerX
+        stackView.spacing = 8
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+        stackView.addArrangedSubview(iconView)
+        stackView.addArrangedSubview(titleLabel)
+        addSubview(stackView)
+
+        NSLayoutConstraint.activate([
+            stackView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stackView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stackView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
+            stackView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
+        ])
+    }
+
+    override func layout() {
+        super.layout()
+        let insetRect = bounds.insetBy(dx: 3, dy: 3)
+        borderLayer.path = CGPath(roundedRect: insetRect, cornerWidth: 18, cornerHeight: 18, transform: nil)
+    }
+
+    func configure(edge: ScreenEdge, targetDeviceName: String, isHovered: Bool) {
+        self.edge = edge
+        self.targetName = targetDeviceName
+        self.isHovered = isHovered
+
+        stackView.orientation = (edge == .left || edge == .right) ? .vertical : .horizontal
+        iconView.image = NSImage(
+            systemSymbolName: isHovered ? "arrow.up.doc.fill" : "tray.and.arrow.up.fill",
+            accessibilityDescription: "局域网投送"
+        )
+        titleLabel.stringValue = isHovered
+            ? "松开传至\n\(targetDeviceName)"
+            : "拖至此处\n极速发送"
+
+        borderLayer.strokeColor = (isHovered ? NSColor.controlAccentColor : NSColor.secondaryLabelColor.withAlphaComponent(0.6)).cgColor
+        iconView.contentTintColor = isHovered ? .controlAccentColor : .labelColor
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = extractFileURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty else { return [] }
+        configure(edge: edge, targetDeviceName: targetName, isHovered: true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = extractFileURLs(from: sender.draggingPasteboard)
+        return urls.isEmpty ? [] : .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = extractFileURLs(from: sender.draggingPasteboard)
+        configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        guard !urls.isEmpty else { return false }
+        onDropURLs?(urls)
+        return true
+    }
+
+    private func extractFileURLs(from pb: NSPasteboard) -> [URL] {
+        (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+}

@@ -1,0 +1,853 @@
+pub mod clipboard;
+pub mod display;
+pub mod drop_overlay;
+pub mod gui;
+pub mod input_hook;
+pub mod input_inject;
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, SOCKADDR_IN, WSAStartup, WSADATA,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::crypto::{LocalIdentity, PeerPlatform, TrustedPeer, TrustedPeerStore};
+use crate::mdns::{MdnsDiscoveredPeer, MdnsService};
+use crate::peer::{NetworkSessionState, PeerNetworkManager, PeerObserver, DEFAULT_PORT};
+use crate::protocol::{entry_point, ScreenEdge, TransferPurpose, WireMessage};
+use crate::transfer::{
+    FileTransferEngine, TransferEventSink, TransferProgressRecord, TransferStatus,
+};
+use crate::win32::clipboard::{ClipboardBridge, ClipboardPayload};
+use crate::win32::display::DisplayGeometry;
+use crate::win32::input_hook::{InputCapture, InputCaptureObserver};
+use crate::win32::input_inject::{InputInjector, InputInjectorObserver};
+
+pub const WM_APP_STATE_CHANGED: u32 = WM_APP + 10;
+pub const WM_APP_EDGE_DROP_SHOW: u32 = WM_APP + 11;
+pub const WM_APP_EDGE_DROP_HIDE: u32 = WM_APP + 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvmRole {
+    Idle,
+    ControllingPeer(String),
+    ControlledByPeer(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppSettings {
+    edge_towards_peer: ScreenEdge,
+    edge_drop_enabled: bool,
+    clipboard_sync_enabled: bool,
+    smart_modifier_mapping: bool,
+    drop_dir: String,
+}
+
+pub struct UiSnapshot {
+    pub local_device_name: String,
+    pub local_ips: Vec<Ipv4Addr>,
+    pub listening_port: Option<u16>,
+    pub discovered_peers: Vec<MdnsDiscoveredPeer>,
+    pub trusted_peers: Vec<TrustedPeer>,
+    pub session_state: NetworkSessionState,
+    pub kvm_role: KvmRole,
+    pub edge_towards_peer: ScreenEdge,
+    pub edge_drop_enabled: bool,
+    pub clipboard_sync_enabled: bool,
+    pub smart_modifier_mapping: bool,
+    pub drop_dir: PathBuf,
+    pub transfers: Vec<TransferProgressRecord>,
+    pub last_notice: Option<String>,
+}
+
+struct CoordinatorInner {
+    listening_port: Option<u16>,
+    discovered_peers: Vec<MdnsDiscoveredPeer>,
+    session_state: NetworkSessionState,
+    kvm_role: KvmRole,
+    connected_peer_name: String,
+    edge_towards_peer: ScreenEdge,
+    edge_drop_enabled: bool,
+    clipboard_sync_enabled: bool,
+    smart_modifier_mapping: bool,
+    drop_dir: PathBuf,
+    transfers: Vec<TransferProgressRecord>,
+    last_notice: Option<String>,
+    did_initiate_conn: bool,
+    is_applying_remote_edge: bool,
+    ui_hwnd: usize,
+}
+
+pub struct WinCoordinator {
+    config_dir: PathBuf,
+    local_device_name: String,
+    pub display: Arc<DisplayGeometry>,
+    clipboard: ClipboardBridge,
+    trusted_store: Arc<TrustedPeerStore>,
+    network: Arc<PeerNetworkManager>,
+    transfer: Arc<FileTransferEngine>,
+    capture: Arc<InputCapture>,
+    injector: Arc<InputInjector>,
+    mdns: Arc<MdnsService>,
+    inner: Mutex<CoordinatorInner>,
+    shutting_down: AtomicBool,
+}
+
+struct BridgeAdapter {
+    coord: std::sync::Weak<WinCoordinator>,
+}
+
+impl PeerObserver for BridgeAdapter {
+    fn on_listening_port(&self, port: Option<u16>) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_listening_port(port);
+        }
+    }
+    fn on_session_state(&self, state: NetworkSessionState) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_session_state(state);
+        }
+    }
+    fn on_message(&self, msg: WireMessage) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_wire_message(msg);
+        }
+    }
+}
+
+impl TransferEventSink for BridgeAdapter {
+    fn on_progress(&self, record: TransferProgressRecord) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_transfer_progress(record);
+        }
+    }
+    fn on_receive_completed(&self, purpose: TransferPurpose, saved_paths: Vec<PathBuf>) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_receive_completed(purpose, saved_paths);
+        }
+    }
+    fn notify_bulk_ready(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.network.notify_bulk_available();
+        }
+    }
+}
+
+impl InputCaptureObserver for BridgeAdapter {
+    fn on_cross_to_remote(&self, normalized_offset: f64) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_cross_to_remote(normalized_offset);
+        }
+    }
+    fn on_emergency_return(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.force_return_local_control(Some("已通过紧急热键 Ctrl+Alt+Esc 切回本机控制".into()));
+        }
+    }
+    fn on_remote_hid(&self, msg: WireMessage) {
+        if let Some(c) = self.coord.upgrade() {
+            c.network.send(msg);
+        }
+    }
+    fn on_edge_drag_hover(&self, near_edge: bool) {
+        if let Some(c) = self.coord.upgrade() {
+            c.post_edge_overlay(near_edge);
+        }
+    }
+    fn on_end_file_drag(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.post_edge_overlay(false);
+        }
+    }
+}
+
+impl InputInjectorObserver for BridgeAdapter {
+    fn on_cross_return_edge(&self, normalized_offset: f64) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_injector_return_edge(normalized_offset);
+        }
+    }
+}
+
+impl WinCoordinator {
+    pub fn create() -> Result<Arc<Self>, String> {
+        init_winsock();
+        display::init_per_monitor_dpi();
+
+        let appdata = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let config_dir = appdata.join("MagicKVM");
+        fs::create_dir_all(&config_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+
+        let host_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Windows-PC".to_string());
+
+        let identity = LocalIdentity::load_or_create(&config_dir, host_name.clone(), PeerPlatform::Windows)?;
+        let trusted_store = Arc::new(TrustedPeerStore::new(&config_dir)?);
+
+        let default_downloads = default_downloads_dir();
+        let settings = load_settings(&config_dir, &default_downloads);
+        let drop_dir = PathBuf::from(&settings.drop_dir);
+        let cache_root = config_dir.join("ClipboardCache");
+
+        let display = Arc::new(DisplayGeometry::new());
+        let local_ips = enumerate_local_ipv4();
+
+        let coord = Arc::new_cyclic(|weak| {
+            let adapter = Arc::new(BridgeAdapter {
+                coord: weak.clone(),
+            });
+            let observer_peer: Arc<dyn PeerObserver> = adapter.clone();
+            let sink_transfer: Arc<dyn TransferEventSink> = adapter.clone();
+            let obs_capture: Arc<dyn InputCaptureObserver> = adapter.clone();
+            let obs_injector: Arc<dyn InputInjectorObserver> = adapter.clone();
+
+            let network = PeerNetworkManager::new(
+                identity.clone(),
+                Arc::clone(&trusted_store),
+                observer_peer,
+            );
+            let transfer = Arc::new(FileTransferEngine::new(
+                drop_dir.clone(),
+                cache_root,
+                sink_transfer,
+            ));
+
+            let transfer_for_prod = Arc::clone(&transfer);
+            network.set_bulk_producer(Arc::new(move || transfer_for_prod.next_outgoing_message()));
+
+            let capture = InputCapture::start(Arc::clone(&display), obs_capture);
+            capture.set_edge_towards_peer(settings.edge_towards_peer);
+            capture.set_edge_drop_enabled(settings.edge_drop_enabled);
+
+            let injector = Arc::new(InputInjector::new(Arc::clone(&display), obs_injector));
+            injector.set_smart_modifier_mapping(settings.smart_modifier_mapping);
+
+            let weak_mdns = weak.clone();
+            let mdns = MdnsService::start(
+                identity.device_id.clone(),
+                identity.device_name.clone(),
+                PeerPlatform::Windows,
+                local_ips,
+                move |peers| {
+                    if let Some(c) = weak_mdns.upgrade() {
+                        c.handle_discovered_peers(peers);
+                    }
+                },
+            );
+
+            WinCoordinator {
+                config_dir,
+                local_device_name: host_name,
+                display,
+                clipboard: ClipboardBridge::new(),
+                trusted_store,
+                network,
+                transfer,
+                capture,
+                injector,
+                mdns,
+                inner: Mutex::new(CoordinatorInner {
+                    listening_port: None,
+                    discovered_peers: Vec::new(),
+                    session_state: NetworkSessionState::Idle,
+                    kvm_role: KvmRole::Idle,
+                    connected_peer_name: "对端设备".into(),
+                    edge_towards_peer: settings.edge_towards_peer,
+                    edge_drop_enabled: settings.edge_drop_enabled,
+                    clipboard_sync_enabled: settings.clipboard_sync_enabled,
+                    smart_modifier_mapping: settings.smart_modifier_mapping,
+                    drop_dir,
+                    transfers: Vec::new(),
+                    last_notice: None,
+                    did_initiate_conn: false,
+                    is_applying_remote_edge: false,
+                    ui_hwnd: 0,
+                }),
+                shutting_down: AtomicBool::new(false),
+            }
+        });
+
+        coord.network.start_listener(DEFAULT_PORT);
+        Ok(coord)
+    }
+
+    pub fn set_ui_hwnd(&self, hwnd: HWND) {
+        self.inner.lock().unwrap().ui_hwnd = hwnd as usize;
+    }
+
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.capture.stop();
+        self.injector.end_remote_session();
+        self.mdns.stop();
+        self.network.disconnect();
+    }
+
+    pub fn snapshot(&self) -> UiSnapshot {
+        let st = self.inner.lock().unwrap();
+        UiSnapshot {
+            local_device_name: self.local_device_name.clone(),
+            local_ips: enumerate_local_ipv4(),
+            listening_port: st.listening_port,
+            discovered_peers: st.discovered_peers.clone(),
+            trusted_peers: self.trusted_store.all_peers(),
+            session_state: st.session_state.clone(),
+            kvm_role: st.kvm_role.clone(),
+            edge_towards_peer: st.edge_towards_peer,
+            edge_drop_enabled: st.edge_drop_enabled,
+            clipboard_sync_enabled: st.clipboard_sync_enabled,
+            smart_modifier_mapping: st.smart_modifier_mapping,
+            drop_dir: st.drop_dir.clone(),
+            transfers: st.transfers.clone(),
+            last_notice: st.last_notice.clone(),
+        }
+    }
+
+    pub fn refresh_network_discovery(&self) {
+        let port = self.inner.lock().unwrap().listening_port;
+        self.mdns.set_listening_port(port, enumerate_local_ipv4());
+        self.notify_ui();
+    }
+
+    pub fn connect_discovered(&self, index: usize) {
+        let target = {
+            let mut st = self.inner.lock().unwrap();
+            let Some(peer) = st.discovered_peers.get(index).cloned() else {
+                return;
+            };
+            st.did_initiate_conn = true;
+            st.last_notice = None;
+            peer
+        };
+        self.network.connect_addr(target.addr, target.device_name);
+    }
+
+    pub fn connect_manual(&self, host: &str, port_str: &str) {
+        let port = port_str.trim().parse::<u16>().unwrap_or(DEFAULT_PORT);
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.did_initiate_conn = true;
+            st.last_notice = None;
+        }
+        self.network.connect_host_port(host, port);
+    }
+
+    pub fn disconnect(&self) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.did_initiate_conn = false;
+        }
+        self.reset_kvm_and_transfers("连接已手动断开");
+        self.network.disconnect();
+    }
+
+    pub fn respond_to_pairing(&self, accepted: bool) {
+        self.network.respond_to_pairing(accepted);
+    }
+
+    pub fn remove_trusted_peer(&self, device_id: &str) {
+        if let Err(e) = self.trusted_store.remove(device_id) {
+            self.inner.lock().unwrap().last_notice = Some(format!("移除信任失败: {e}"));
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_edge_towards_peer(&self, edge: ScreenEdge) {
+        let should_send = {
+            let mut st = self.inner.lock().unwrap();
+            st.edge_towards_peer = edge;
+            save_settings_locked(&self.config_dir, &st);
+            matches!(st.session_state, NetworkSessionState::Connected { .. }) && !st.is_applying_remote_edge
+        };
+        self.capture.set_edge_towards_peer(edge);
+        if should_send {
+            self.network.send(WireMessage::PeerEdgeConfig {
+                edge_towards_peer: edge,
+            });
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_edge_drop_enabled(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.edge_drop_enabled = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.capture.set_edge_drop_enabled(enabled);
+        if !enabled {
+            self.post_edge_overlay(false);
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_clipboard_sync_enabled(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.clipboard_sync_enabled = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_smart_modifier_mapping(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.smart_modifier_mapping = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.injector.set_smart_modifier_mapping(enabled);
+        self.notify_ui();
+    }
+
+    pub fn set_drop_directory(&self, dir: PathBuf) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.drop_dir = dir.clone();
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.transfer.update_drop_dir(dir);
+        self.notify_ui();
+    }
+
+    pub fn send_files(&self, paths: Vec<PathBuf>) {
+        let is_connected = matches!(
+            self.inner.lock().unwrap().session_state,
+            NetworkSessionState::Connected { .. }
+        );
+        if !is_connected {
+            self.inner.lock().unwrap().last_notice = Some("尚未连接对端设备，无法发送文件".into());
+            self.notify_ui();
+            return;
+        }
+        if let Err(e) = self.transfer.enqueue_send(&paths, TransferPurpose::DropZone) {
+            self.inner.lock().unwrap().last_notice = Some(format!("发起传输失败: {e}"));
+            self.notify_ui();
+        }
+    }
+
+    pub fn sync_clipboard_now(&self) {
+        let is_connected = matches!(
+            self.inner.lock().unwrap().session_state,
+            NetworkSessionState::Connected { .. }
+        );
+        if !is_connected {
+            self.inner.lock().unwrap().last_notice = Some("尚未连接对端设备".into());
+            self.notify_ui();
+            return;
+        }
+        self.push_clipboard_if_changed();
+    }
+
+    pub fn clear_completed_transfers(&self) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.transfers
+                .retain(|r| r.status == TransferStatus::InProgress);
+        }
+        self.notify_ui();
+    }
+
+    pub fn force_return_local_control(&self, notice: Option<String>) {
+        let prev_role = {
+            let mut st = self.inner.lock().unwrap();
+            let role = st.kvm_role.clone();
+            st.kvm_role = KvmRole::Idle;
+            if let Some(n) = notice {
+                st.last_notice = Some(n);
+            }
+            role
+        };
+        match prev_role {
+            KvmRole::ControllingPeer(_) => {
+                self.capture.set_controlling_remote(false, None);
+                self.network.send(WireMessage::LeaveRemote { normalized_pos: 0.5 });
+            }
+            KvmRole::ControlledByPeer(_) => {
+                self.injector.end_remote_session();
+            }
+            KvmRole::Idle => {}
+        }
+        self.notify_ui();
+    }
+
+    // MARK: - 内部回调处理
+
+    fn handle_listening_port(&self, port: Option<u16>) {
+        self.inner.lock().unwrap().listening_port = port;
+        self.mdns.set_listening_port(port, enumerate_local_ipv4());
+        self.notify_ui();
+    }
+
+    fn handle_discovered_peers(&self, peers: Vec<MdnsDiscoveredPeer>) {
+        self.inner.lock().unwrap().discovered_peers = peers;
+        self.notify_ui();
+    }
+
+    fn handle_session_state(&self, state: NetworkSessionState) {
+        let mut send_edge: Option<ScreenEdge> = None;
+        let mut reset_reason: Option<String> = None;
+        let mut connected_platform: Option<PeerPlatform> = None;
+        let mut connected_flag = false;
+
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.session_state = state.clone();
+            match &state {
+                NetworkSessionState::Connected {
+                    remote_name,
+                    remote_platform,
+                    ..
+                } => {
+                    st.connected_peer_name = remote_name.clone();
+                    st.last_notice = None;
+                    connected_platform = Some(*remote_platform);
+                    connected_flag = true;
+                    if st.did_initiate_conn {
+                        send_edge = Some(st.edge_towards_peer);
+                    }
+                    st.did_initiate_conn = false;
+                }
+                NetworkSessionState::Idle => {
+                    st.did_initiate_conn = false;
+                    reset_reason = Some("对端已断开连接".into());
+                }
+                NetworkSessionState::Error(msg) => {
+                    st.did_initiate_conn = false;
+                    reset_reason = Some(msg.clone());
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(plat) = connected_platform {
+            self.injector.set_remote_platform(plat);
+        }
+        if connected_flag {
+            self.capture.set_connected(true);
+            self.clipboard.mark_current_handled();
+        }
+        if let Some(edge) = send_edge {
+            self.network.send(WireMessage::PeerEdgeConfig {
+                edge_towards_peer: edge,
+            });
+        }
+        if let Some(reason) = reset_reason {
+            self.reset_kvm_and_transfers(&reason);
+        }
+        self.notify_ui();
+    }
+
+    fn handle_wire_message(&self, msg: WireMessage) {
+        match msg {
+            WireMessage::PeerEdgeConfig { edge_towards_peer } => {
+                let opp = edge_towards_peer.opposite();
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.is_applying_remote_edge = true;
+                    st.edge_towards_peer = opp;
+                    save_settings_locked(&self.config_dir, &st);
+                    st.is_applying_remote_edge = false;
+                }
+                self.capture.set_edge_towards_peer(opp);
+                self.notify_ui();
+            }
+            WireMessage::EnterRemote {
+                return_edge,
+                normalized_pos,
+            } => {
+                self.capture.set_controlling_remote(false, None);
+                self.post_edge_overlay(false);
+                self.injector.begin_remote_session(return_edge, normalized_pos);
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    let name = st.connected_peer_name.clone();
+                    st.kvm_role = KvmRole::ControlledByPeer(name);
+                }
+                self.notify_ui();
+            }
+            WireMessage::LeaveRemote { normalized_pos } => {
+                let (prev_role, edge) = {
+                    let mut st = self.inner.lock().unwrap();
+                    let prev = st.kvm_role.clone();
+                    st.kvm_role = KvmRole::Idle;
+                    (prev, st.edge_towards_peer)
+                };
+                match prev_role {
+                    KvmRole::ControllingPeer(_) => {
+                        let bounds = self.display.virtual_bounds();
+                        let pt = entry_point(edge, normalized_pos, bounds, 4.0);
+                        self.capture.set_controlling_remote(false, Some(pt));
+                    }
+                    KvmRole::ControlledByPeer(_) => {
+                        self.injector.end_remote_session();
+                    }
+                    KvmRole::Idle => {}
+                }
+                self.notify_ui();
+            }
+            WireMessage::HidMouseMove { .. }
+            | WireMessage::HidMouseButton { .. }
+            | WireMessage::HidScroll { .. }
+            | WireMessage::HidKey { .. }
+            | WireMessage::HidFlagsChanged { .. } => {
+                self.injector.handle(&msg);
+            }
+            WireMessage::ClipboardText(text) => {
+                if self.inner.lock().unwrap().clipboard_sync_enabled {
+                    self.clipboard.apply_remote_text(&text);
+                }
+            }
+            WireMessage::ClipboardImagePNG(png_data) => {
+                if self.inner.lock().unwrap().clipboard_sync_enabled {
+                    self.clipboard.apply_remote_image_png(&png_data);
+                }
+            }
+            WireMessage::TransferManifest(_)
+            | WireMessage::TransferChunk { .. }
+            | WireMessage::TransferItemFinish { .. }
+            | WireMessage::TransferBatchComplete { .. }
+            | WireMessage::TransferError { .. } => {
+                self.transfer.handle_incoming_message(msg);
+            }
+            WireMessage::HandshakeHello(_) | WireMessage::PairingDecision { .. } => {}
+        }
+    }
+
+    fn handle_cross_to_remote(&self, normalized_offset: f64) {
+        let (is_conn, return_edge, peer_name) = {
+            let st = self.inner.lock().unwrap();
+            (
+                matches!(st.session_state, NetworkSessionState::Connected { .. }),
+                st.edge_towards_peer.opposite(),
+                st.connected_peer_name.clone(),
+            )
+        };
+        if !is_conn {
+            return;
+        }
+        self.push_clipboard_if_changed();
+        self.capture.set_controlling_remote(true, None);
+        self.inner.lock().unwrap().kvm_role = KvmRole::ControllingPeer(peer_name);
+        self.network.send(WireMessage::EnterRemote {
+            return_edge,
+            normalized_pos: normalized_offset,
+        });
+        self.notify_ui();
+    }
+
+    fn handle_injector_return_edge(&self, normalized_offset: f64) {
+        self.push_clipboard_if_changed();
+        self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+        self.network.send(WireMessage::LeaveRemote {
+            normalized_pos: normalized_offset,
+        });
+        self.notify_ui();
+    }
+
+    fn push_clipboard_if_changed(&self) {
+        if !self.inner.lock().unwrap().clipboard_sync_enabled {
+            return;
+        }
+        if let Some(payload) = self.clipboard.read_changes_if_needed() {
+            match payload {
+                ClipboardPayload::Text(text) => {
+                    self.network.send(WireMessage::ClipboardText(text));
+                }
+                ClipboardPayload::ImagePNG(png) => {
+                    self.network.send(WireMessage::ClipboardImagePNG(png));
+                }
+                ClipboardPayload::Files(paths) => {
+                    let _ = self.transfer.enqueue_send(&paths, TransferPurpose::ClipboardSync);
+                }
+            }
+        }
+    }
+
+    fn handle_transfer_progress(&self, rec: TransferProgressRecord) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(existing) = st.transfers.iter_mut().find(|r| r.id == rec.id) {
+                *existing = rec;
+            } else {
+                st.transfers.insert(0, rec);
+            }
+        }
+        self.notify_ui();
+    }
+
+    fn handle_receive_completed(&self, purpose: TransferPurpose, saved_paths: Vec<PathBuf>) {
+        let clip_enabled = self.inner.lock().unwrap().clipboard_sync_enabled;
+        match purpose {
+            TransferPurpose::DropZone => {
+                if clip_enabled {
+                    self.clipboard.apply_remote_files(&saved_paths);
+                }
+                let names: Vec<String> = saved_paths
+                    .iter()
+                    .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                    .collect();
+                self.inner.lock().unwrap().last_notice = Some(format!(
+                    "已接收并写入剪贴板（可直接 Ctrl+V 粘贴）：{}",
+                    names.join("、")
+                ));
+            }
+            TransferPurpose::ClipboardSync => {
+                self.clipboard.apply_remote_files(&saved_paths);
+                self.inner.lock().unwrap().last_notice =
+                    Some("已同步剪贴板文件（可直接 Ctrl+V 粘贴）".into());
+            }
+        }
+        self.notify_ui();
+    }
+
+    fn reset_kvm_and_transfers(&self, reason: &str) {
+        self.capture.set_connected(false);
+        self.capture.set_controlling_remote(false, None);
+        self.injector.end_remote_session();
+        self.post_edge_overlay(false);
+        self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+        self.transfer.cancel_all_active(reason);
+    }
+
+    fn post_edge_overlay(&self, show: bool) {
+        let hwnd = self.inner.lock().unwrap().ui_hwnd as HWND;
+        if !hwnd.is_null() && !self.shutting_down.load(Ordering::SeqCst) {
+            let msg = if show {
+                WM_APP_EDGE_DROP_SHOW
+            } else {
+                WM_APP_EDGE_DROP_HIDE
+            };
+            unsafe {
+                let _ = PostMessageW(hwnd, msg, 0, 0);
+            }
+        }
+    }
+
+    fn notify_ui(&self) {
+        let hwnd = self.inner.lock().unwrap().ui_hwnd as HWND;
+        if !hwnd.is_null() && !self.shutting_down.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_STATE_CHANGED, 0, 0);
+            }
+        }
+    }
+}
+
+pub fn run_app() {
+    gui::run_gui();
+}
+
+fn default_downloads_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(home).join("Downloads");
+    }
+    std::env::temp_dir()
+}
+
+fn load_settings(dir: &PathBuf, default_downloads: &PathBuf) -> AppSettings {
+    let file = dir.join("settings.json");
+    if let Ok(raw) = fs::read_to_string(&file) {
+        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            return parsed;
+        }
+    }
+    AppSettings {
+        edge_towards_peer: ScreenEdge::Left,
+        edge_drop_enabled: true,
+        clipboard_sync_enabled: true,
+        smart_modifier_mapping: true,
+        drop_dir: default_downloads.to_string_lossy().into_owned(),
+    }
+}
+
+fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
+    let settings = AppSettings {
+        edge_towards_peer: st.edge_towards_peer,
+        edge_drop_enabled: st.edge_drop_enabled,
+        clipboard_sync_enabled: st.clipboard_sync_enabled,
+        smart_modifier_mapping: st.smart_modifier_mapping,
+        drop_dir: st.drop_dir.to_string_lossy().into_owned(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&settings) {
+        let _ = fs::write(dir.join("settings.json"), json);
+    }
+}
+
+fn init_winsock() {
+    unsafe {
+        let mut data: WSADATA = std::mem::zeroed();
+        let _ = WSAStartup(0x0202, &mut data);
+    }
+}
+
+pub fn enumerate_local_ipv4() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size = 16 * 1024u32;
+        let mut buf = vec![0u8; size as usize];
+        let ret = GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        );
+        if ret == 111 {
+            // ERROR_BUFFER_OVERFLOW
+            buf.resize(size as usize, 0);
+            if GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            ) != 0
+            {
+                return out;
+            }
+        } else if ret != 0 {
+            return out;
+        }
+
+        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !ptr.is_null() {
+            let adapter = &*ptr;
+            // OperStatus == IfOperStatusUp (1)
+            if adapter.OperStatus == 1 {
+                let mut ua = adapter.FirstUnicastAddress;
+                while !ua.is_null() {
+                    let addr = (*ua).Address.lpSockaddr;
+                    if !addr.is_null() && (*addr).sa_family == AF_INET as u16 {
+                        let sin = &*(addr as *const SOCKADDR_IN);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                        let oct = ip.octets();
+                        if !ip.is_loopback() && !(oct[0] == 169 && oct[1] == 254) && !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                    ua = (*ua).Next;
+                }
+            }
+            ptr = adapter.Next;
+        }
+    }
+    out
+}

@@ -1,0 +1,172 @@
+import AppKit
+import Combine
+import MagicKVMCore
+import SwiftUI
+
+@main
+struct MagicKVMMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = MagicKVMAppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        app.run()
+    }
+}
+
+@MainActor
+final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
+    private let coordinator = AppCoordinator()
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var mainWindow: NSWindow?
+    private var cancellables: Set<AnyCancellable> = []
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupStatusBar()
+        setupMainMenu()
+        showMainWindow()
+        bindStatusIcon()
+        coordinator.startServices()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator.stopServices()
+    }
+
+    private func setupStatusBar() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.image = NSImage(
+                systemSymbolName: "keyboard.badge.ellipsis",
+                accessibilityDescription: "MagicKVM"
+            )
+            button.action = #selector(togglePopover(_:))
+            button.target = self
+        }
+        self.statusItem = item
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = NSHostingController(
+            rootView: StatusMenuView(
+                coordinator: coordinator,
+                onOpenMainWindow: { [weak self] in
+                    self?.popover?.performClose(nil)
+                    self?.showMainWindow()
+                },
+                onQuit: {
+                    NSApp.terminate(nil)
+                }
+            )
+        )
+        self.popover = pop
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "打开主控制台",
+            action: #selector(openConsoleFromMenu),
+            keyEquivalent: "0"
+        )
+        appMenu.addItem(.separator())
+        appMenu.addItem(
+            withTitle: "退出 MagicKVM",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appMenu
+
+        // 支持标准 Edit 菜单（使 Cmd+C / Cmd+V 在 IP 输入框内可用）
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func bindStatusIcon() {
+        Publishers.CombineLatest(coordinator.$sessionState, coordinator.$kvmRole)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] state, role in
+                self?.updateStatusBarIcon(state: state, role: role)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateStatusBarIcon(state: NetworkSessionState, role: KVMControlRole) {
+        let symbolName: String
+        switch role {
+        case .controllingPeer:
+            symbolName = "cursorarrow.motionlines"
+        case .controlledByPeer:
+            symbolName = "display.and.arrow.down"
+        case .idle:
+            switch state {
+            case .connected:
+                symbolName = "link.circle.fill"
+            case .awaitingPairing, .connecting:
+                symbolName = "lock.rotation"
+            case .error:
+                symbolName = "exclamationmark.triangle"
+            case .idle:
+                symbolName = "keyboard.badge.ellipsis"
+            }
+        }
+        statusItem?.button?.image = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: "MagicKVM"
+        )
+    }
+
+    @objc private func openConsoleFromMenu() {
+        showMainWindow()
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem?.button, let popover else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    private func showMainWindow() {
+        if mainWindow == nil {
+            let contentView = MainView(coordinator: coordinator)
+            let hosting = NSHostingController(rootView: contentView)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "MagicKVM — 局域网键鼠共享与文件直传"
+            window.contentViewController = hosting
+            window.isReleasedWhenClosed = false
+            window.center()
+            self.mainWindow = window
+        }
+        mainWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}

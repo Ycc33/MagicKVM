@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "==> 1. 构建 Universal Binary (arm64 + x86_64)..."
+swift build -c release --arch arm64 --arch x86_64
+
+BIN_PATH="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/MagicKVM"
+if [[ ! -f "$BIN_PATH" ]]; then
+    echo "错误：未找到构建产物 $BIN_PATH" >&2
+    exit 1
+fi
+
+APP_DIR="$ROOT_DIR/dist/MagicKVM.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RES_DIR="$CONTENTS_DIR/Resources"
+
+echo "==> 2. 组装 .app 包结构..."
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RES_DIR"
+
+cp "$BIN_PATH" "$MACOS_DIR/MagicKVM"
+chmod +x "$MACOS_DIR/MagicKVM"
+cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
+printf "APPL????" > "$CONTENTS_DIR/PkgInfo"
+
+echo "==> 3. 装配高清应用图标 AppIcon.icns..."
+if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
+elif [[ -f "$ROOT_DIR/Resources/AppIcon.png" ]]; then
+    swift "$ROOT_DIR/Scripts/generate_icons.swift" "$ROOT_DIR/Resources/AppIcon.png"
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
+else
+    echo "错误：未找到 Resources/AppIcon.icns 或 Resources/AppIcon.png" >&2
+    exit 1
+fi
+
+echo "==> 4. Ad-hoc 签名与校验..."
+codesign --force --deep --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+plutil -lint "$CONTENTS_DIR/Info.plist"
+lipo -archs "$MACOS_DIR/MagicKVM"
+
+echo "✅ 打包完成：$APP_DIR"
