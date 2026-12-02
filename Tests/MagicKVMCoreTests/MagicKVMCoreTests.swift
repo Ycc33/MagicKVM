@@ -685,4 +685,111 @@ final class MagicKVMCoreTests: XCTestCase {
         listener.cancel()
         clientMgr.stop()
     }
+
+    func testScreenshotWindowFilterExcludesDockAndSystemOverlays() {
+        let screenSize = CGSize(width: 2560, height: 1440)
+
+        // 实测中文 macOS 下的菜单栏、全屏透明“程序坞”覆盖层与桌面 Finder 背景应全部排除
+        XCTAssertFalse(
+            ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: 24,
+                alpha: 1.0,
+                ownerName: "Window Server",
+                title: "Menubar",
+                localRect: CGRect(x: 0, y: 1410, width: 2560, height: 30),
+                screenSize: screenSize
+            )
+        )
+        XCTAssertFalse(
+            ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: 20,
+                alpha: 1.0,
+                ownerName: "程序坞",
+                title: "",
+                localRect: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+                screenSize: screenSize
+            )
+        )
+        XCTAssertFalse(
+            ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: 0,
+                alpha: 1.0,
+                ownerName: "访达",
+                title: "",
+                localRect: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+                screenSize: screenSize
+            )
+        )
+        XCTAssertFalse(
+            ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: -2147483624,
+                alpha: 1.0,
+                ownerName: "Wallpaper",
+                title: "",
+                localRect: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+                screenSize: screenSize
+            )
+        )
+
+        // layer == 0 的真实应用窗口必须保留，包括带全屏状态的普通应用窗（有标题时）
+        XCTAssertTrue(
+            ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: 0,
+                alpha: 1.0,
+                ownerName: "Antigravity",
+                title: "",
+                localRect: CGRect(x: 571, y: 146, width: 1885, height: 1245),
+                screenSize: screenSize
+            )
+        )
+        XCTAssertTrue(
+            ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: 0,
+                alpha: 1.0,
+                ownerName: "Google Chrome",
+                title: "",
+                localRect: CGRect(x: 139, y: 160, width: 2070, height: 1089),
+                screenSize: screenSize
+            )
+        )
+        XCTAssertTrue(
+            ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: 0,
+                alpha: 1.0,
+                ownerName: "访达",
+                title: "下载",
+                localRect: CGRect(x: 200, y: 200, width: 960, height: 640),
+                screenSize: screenSize
+            )
+        )
+    }
+
+    func testSnapLineEndEightDirectionsAndSquareConstraint() {
+        let start = CGPoint(x: 100, y: 100)
+
+        // 接近 0° -> 纯水平向右
+        let hRight = ScreenshotGeometry.snapLineEnd(from: start, to: CGPoint(x: 240, y: 112))
+        XCTAssertEqual(hRight.x, 240, accuracy: 0.001)
+        XCTAssertEqual(hRight.y, 100, accuracy: 0.001)
+
+        // 接近 90° -> 纯垂直向上
+        let vUp = ScreenshotGeometry.snapLineEnd(from: start, to: CGPoint(x: 92, y: 250))
+        XCTAssertEqual(vUp.x, 100, accuracy: 0.001)
+        XCTAssertEqual(vUp.y, 250, accuracy: 0.001)
+
+        // 接近 45° -> 严格等距 dx == dy
+        let diag45 = ScreenshotGeometry.snapLineEnd(from: start, to: CGPoint(x: 210, y: 190))
+        XCTAssertEqual(diag45.x - start.x, diag45.y - start.y, accuracy: 0.001)
+        XCTAssertEqual(diag45.x, 200, accuracy: 0.001)
+
+        // 接近 -135° -> 严格 dx == dy < 0
+        let diagNeg135 = ScreenshotGeometry.snapLineEnd(from: start, to: CGPoint(x: 10, y: 30))
+        XCTAssertEqual(diagNeg135.x - start.x, diagNeg135.y - start.y, accuracy: 0.001)
+        XCTAssertLessThan(diagNeg135.x, start.x)
+
+        // Shift 矩形/圆形正方形约束（第三象限：dx=-40, dy=-90 -> side=90 -> (10, 10)）
+        let sq = ScreenshotGeometry.constrainSquareEnd(from: start, to: CGPoint(x: 60, y: 10))
+        XCTAssertEqual(sq.x, 10, accuracy: 0.001)
+        XCTAssertEqual(sq.y, 10, accuracy: 0.001)
+    }
 }

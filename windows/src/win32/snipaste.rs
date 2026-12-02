@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TrackPopupMenu, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
     IDC_CROSS, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
     SWP_NOMOVE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_BORDER, WS_CHILD,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, HTCAPTION,
 };
@@ -60,7 +60,7 @@ const WIDTH_PRESETS: [(i32, &str); 3] = [(2, "细"), (4, "中"), (8, "粗")];
 enum WinAnnotation {
     Rect { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
     Ellipse { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
-    Arrow { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
+    Arrow { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32, has_arrowhead: bool },
     Pen { pts: Vec<(i32, i32)>, color: u32, width: i32 },
     Highlighter { pts: Vec<(i32, i32)>, color: u32, width: i32 },
     Mosaic { pts: Vec<(i32, i32)>, radius: i32 },
@@ -96,6 +96,7 @@ struct ToolbarButtonRect {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolbarAction {
     Tool(WinTool),
+    ArrowHead(bool),
     Color(usize),
     Width(usize),
     Undo,
@@ -121,6 +122,7 @@ struct SnipOverlayState {
     hover_x: i32,
     hover_y: i32,
     active_tool: WinTool,
+    arrow_has_head: bool,
     color_idx: usize,
     width_idx: usize,
     annotations: Vec<WinAnnotation>,
@@ -195,6 +197,7 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         hover_x: init_hx,
         hover_y: init_hy,
         active_tool: WinTool::Select,
+        arrow_has_head: true,
         color_idx: 0,
         width_idx: 1,
         annotations: Vec::new(),
@@ -418,11 +421,12 @@ unsafe extern "system" fn snip_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
             let need_repaint = {
                 let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
                 let mut guard = cell.lock().unwrap();
                 if let Some((_, st)) = guard.as_mut() {
-                    on_snip_mouse_move(st, x, y);
+                    on_snip_mouse_move(st, x, y, shift);
                     true
                 } else {
                     false
@@ -515,6 +519,27 @@ unsafe extern "system" fn snip_wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam as u16;
+            if vk == 0x10 {
+                // VK_SHIFT 按下时实时重算正在绘制的直线/正方形约束
+                let need_repaint = {
+                    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                    let mut guard = cell.lock().unwrap();
+                    if let Some((_, st)) = guard.as_mut() {
+                        if matches!(st.drag_mode, DragMode::Drawing) {
+                            update_draft_annotation(st, st.hover_x, st.hover_y, true);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if need_repaint {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                return 0;
+            }
             let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
             let action = match vk {
                 0x1B => Some(ToolbarAction::Cancel), // Esc
@@ -551,12 +576,35 @@ unsafe extern "system" fn snip_wnd_proc(
             handle_overlay_action(hwnd, action);
             0
         }
+        WM_KEYUP => {
+            let vk = wparam as u16;
+            if vk == 0x10 {
+                let need_repaint = {
+                    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                    let mut guard = cell.lock().unwrap();
+                    if let Some((_, st)) = guard.as_mut() {
+                        if matches!(st.drag_mode, DragMode::Drawing) {
+                            update_draft_annotation(st, st.hover_x, st.hover_y, false);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if need_repaint {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_DESTROY => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-fn on_snip_mouse_move(st: &mut SnipOverlayState, raw_x: i32, raw_y: i32) {
+fn on_snip_mouse_move(st: &mut SnipOverlayState, raw_x: i32, raw_y: i32, shift: bool) {
     let x = raw_x.clamp(0, st.w - 1);
     let y = raw_y.clamp(0, st.h - 1);
     st.hover_x = x;
@@ -600,7 +648,7 @@ fn on_snip_mouse_move(st: &mut SnipOverlayState, raw_x: i32, raw_y: i32) {
         }
         DragMode::Drawing => {
             st.draft_pts.push((x, y));
-            update_draft_annotation(st, x, y);
+            update_draft_annotation(st, x, y, shift);
         }
         DragMode::Erasing => {
             erase_annotation_at(st, x, y);
@@ -689,7 +737,8 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
     st.draft_x0 = x;
     st.draft_y0 = y;
     st.draft_pts = vec![(x, y)];
-    update_draft_annotation(st, x, y);
+    let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
+    update_draft_annotation(st, x, y, shift);
     SetCapture(hwnd);
     let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
     None
@@ -747,6 +796,17 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
             let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
             if let Some((_, st)) = cell.lock().unwrap().as_mut() {
                 st.active_tool = if st.active_tool == t { WinTool::Select } else { t };
+                if let Some(sel) = st.selection {
+                    rebuild_toolbar_layout(st, sel);
+                }
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ToolbarAction::ArrowHead(has_head) => {
+            let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+            if let Some((_, st)) = cell.lock().unwrap().as_mut() {
+                st.arrow_has_head = has_head;
+                st.active_tool = WinTool::Arrow;
                 if let Some(sel) = st.selection {
                     rebuild_toolbar_layout(st, sel);
                 }
@@ -1130,10 +1190,11 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
     let top = ty + 5;
     let bottom = ty + 31;
 
+    let arrow_lbl = if st.arrow_has_head { "↗" } else { "╱" };
     let tools = [
         (WinTool::Rect, "框"),
         (WinTool::Ellipse, "圆"),
-        (WinTool::Arrow, "↗"),
+        (WinTool::Arrow, arrow_lbl),
         (WinTool::Pen, "✎"),
         (WinTool::Highlighter, "荧光"),
         (WinTool::Mosaic, "▒"),
@@ -1181,9 +1242,10 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
         cur_x += bw + 3;
     }
 
-    // 二级属性悬浮条（选中标注工具时紧贴主栏展开）
+    // 二级属性悬浮条（选中标注工具时紧贴主栏展开；箭头工具前置「箭头 / 直线」子模式切换）
     if !matches!(st.active_tool, WinTool::Select | WinTool::Eraser) {
-        let sec_w = 278;
+        let is_arrow = st.active_tool == WinTool::Arrow;
+        let sec_w = if is_arrow { 386 } else { 278 };
         let sec_h = 34;
         let sx = tx.clamp(6, (st.w - sec_w - 6).max(6));
         let mut sy = if above { ty - sec_h - 5 } else { ty + main_h + 5 };
@@ -1196,6 +1258,18 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
         st.secondary_rect = Some(RECT { left: sx, top: sy, right: sx + sec_w, bottom: sy + sec_h });
 
         let mut scx = sx + 8;
+        if is_arrow {
+            for (has_head, lbl) in [(true, "↗箭头"), (false, "╱直线")] {
+                let bw = 48;
+                st.toolbar_items.push(ToolbarButtonRect {
+                    rect: RECT { left: scx, top: sy + 5, right: scx + bw, bottom: sy + 29 },
+                    label: lbl.into(),
+                    action: ToolbarAction::ArrowHead(has_head),
+                });
+                scx += bw + 3;
+            }
+            scx += 6;
+        }
         for (idx, (_, lbl)) in WIDTH_PRESETS.iter().enumerate() {
             let bw = 24;
             st.toolbar_items.push(ToolbarButtonRect {
@@ -1252,6 +1326,7 @@ unsafe fn draw_toolbar(hdc: HDC, st: &SnipOverlayState) {
             _ => {
                 let is_active = match item.action {
                     ToolbarAction::Tool(t) => st.active_tool == t,
+                    ToolbarAction::ArrowHead(h) => st.arrow_has_head == h,
                     ToolbarAction::Width(i) => st.width_idx == i,
                     _ => false,
                 };
@@ -1339,25 +1414,83 @@ unsafe fn commit_text_edit(st: &mut SnipOverlayState) {
 
 // MARK: - GDI 矢量与马赛克绘制与导出 PNG
 
-fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32) {
+fn snap_line_end(x1: i32, y1: i32, x2: i32, y2: i32) -> (i32, i32) {
+    let dx = (x2 - x1) as f64;
+    let dy = (y2 - y1) as f64;
+    let dist = dx.hypot(dy);
+    if dist < 1.0 {
+        return (x2, y2);
+    }
+    let sector = ((dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round() as i32).rem_euclid(8);
+    match sector {
+        0 | 4 => (x2, y1),
+        2 | 6 => (x1, y2),
+        _ => {
+            let sx = if sector == 1 || sector == 7 { 1.0 } else { -1.0 };
+            let sy = if sector == 1 || sector == 3 { 1.0 } else { -1.0 };
+            let proj = ((dx * sx + dy * sy) * 0.5).max(0.0).round() as i32;
+            (x1 + (sx as i32) * proj, y1 + (sy as i32) * proj)
+        }
+    }
+}
+
+fn constrain_square_end(x1: i32, y1: i32, x2: i32, y2: i32) -> (i32, i32) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let side = dx.abs().max(dy.abs());
+    let sx = if dx >= 0 { 1 } else { -1 };
+    let sy = if dy >= 0 { 1 } else { -1 };
+    (x1 + sx * side, y1 + sy * side)
+}
+
+fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32, shift: bool) {
     let color = COLOR_PRESETS[st.color_idx].0;
     let width = WIDTH_PRESETS[st.width_idx].0;
     st.draft = match st.active_tool {
-        WinTool::Rect => Some(WinAnnotation::Rect {
-            x1: st.draft_x0, y1: st.draft_y0, x2: x, y2: y, color, width,
-        }),
-        WinTool::Ellipse => Some(WinAnnotation::Ellipse {
-            x1: st.draft_x0, y1: st.draft_y0, x2: x, y2: y, color, width,
-        }),
-        WinTool::Arrow => Some(WinAnnotation::Arrow {
-            x1: st.draft_x0, y1: st.draft_y0, x2: x, y2: y, color, width,
-        }),
-        WinTool::Pen => Some(WinAnnotation::Pen {
-            pts: st.draft_pts.clone(), color, width,
-        }),
-        WinTool::Highlighter => Some(WinAnnotation::Highlighter {
-            pts: st.draft_pts.clone(), color, width: (width * 3).max(10),
-        }),
+        WinTool::Rect => {
+            let (ex, ey) = if shift { constrain_square_end(st.draft_x0, st.draft_y0, x, y) } else { (x, y) };
+            Some(WinAnnotation::Rect {
+                x1: st.draft_x0, y1: st.draft_y0, x2: ex, y2: ey, color, width,
+            })
+        }
+        WinTool::Ellipse => {
+            let (ex, ey) = if shift { constrain_square_end(st.draft_x0, st.draft_y0, x, y) } else { (x, y) };
+            Some(WinAnnotation::Ellipse {
+                x1: st.draft_x0, y1: st.draft_y0, x2: ex, y2: ey, color, width,
+            })
+        }
+        WinTool::Arrow => {
+            let (ex, ey) = if shift { snap_line_end(st.draft_x0, st.draft_y0, x, y) } else { (x, y) };
+            Some(WinAnnotation::Arrow {
+                x1: st.draft_x0,
+                y1: st.draft_y0,
+                x2: ex,
+                y2: ey,
+                color,
+                width,
+                has_arrowhead: st.arrow_has_head,
+            })
+        }
+        WinTool::Pen => {
+            let pts = if shift {
+                vec![(st.draft_x0, st.draft_y0), snap_line_end(st.draft_x0, st.draft_y0, x, y)]
+            } else {
+                st.draft_pts.clone()
+            };
+            Some(WinAnnotation::Pen { pts, color, width })
+        }
+        WinTool::Highlighter => {
+            let pts = if shift {
+                vec![(st.draft_x0, st.draft_y0), snap_line_end(st.draft_x0, st.draft_y0, x, y)]
+            } else {
+                st.draft_pts.clone()
+            };
+            Some(WinAnnotation::Highlighter {
+                pts,
+                color,
+                width: (width * 3).max(10),
+            })
+        }
         WinTool::Mosaic => Some(WinAnnotation::Mosaic {
             pts: st.draft_pts.clone(), radius: width * 4 + 4,
         }),
@@ -1441,7 +1574,7 @@ unsafe fn draw_annotation_gdi(
             SelectObject(hdc, op);
             let _ = DeleteObject(pen as _);
         }
-        WinAnnotation::Arrow { x1, y1, x2, y2, color, width } => {
+        WinAnnotation::Arrow { x1, y1, x2, y2, color, width, has_arrowhead } => {
             let sx = (*x1 - ox) as f64;
             let sy = (*y1 - oy) as f64;
             let ex = (*x2 - ox) as f64;
@@ -1450,14 +1583,21 @@ unsafe fn draw_annotation_gdi(
             if len < 2.0 {
                 return;
             }
+            let pen = CreatePen(PS_SOLID as i32, *width, *color);
+            let op = SelectObject(hdc, pen as _);
+            if !*has_arrowhead {
+                MoveToEx(hdc, sx.round() as i32, sy.round() as i32, std::ptr::null_mut());
+                LineTo(hdc, ex.round() as i32, ey.round() as i32);
+                SelectObject(hdc, op);
+                let _ = DeleteObject(pen as _);
+                return;
+            }
             let ang = (ey - sy).atan2(ex - sx);
             let head_len = (len * 0.45).min((*width as f64 * 4.5).max(14.0));
             let head_w = head_len * 0.72;
             let shaft_x = (ex - ang.cos() * head_len * 0.72).round() as i32;
             let shaft_y = (ey - ang.sin() * head_len * 0.72).round() as i32;
 
-            let pen = CreatePen(PS_SOLID as i32, *width, *color);
-            let op = SelectObject(hdc, pen as _);
             MoveToEx(hdc, sx.round() as i32, sy.round() as i32, std::ptr::null_mut());
             LineTo(hdc, shaft_x, shaft_y);
 
@@ -1731,6 +1871,27 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam as u16;
+            if vk == 0x10 {
+                // VK_SHIFT 按下时实时重算正在绘制的直线/正方形约束
+                let need_repaint = {
+                    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                    let mut guard = cell.lock().unwrap();
+                    if let Some((_, st)) = guard.as_mut() {
+                        if matches!(st.drag_mode, DragMode::Drawing) {
+                            update_draft_annotation(st, st.hover_x, st.hover_y, true);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if need_repaint {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                return 0;
+            }
             let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
             if vk == 0x1B {
                 let _ = DestroyWindow(hwnd);
@@ -2134,9 +2295,24 @@ unsafe extern "system" fn enum_visible_win_proc(hwnd: HWND, lparam: LPARAM) -> B
         return 1;
     }
     let ex_style = GetWindowLongPtrW(hwnd, -20); // GWL_EXSTYLE
-    if (ex_style & 0x0000_0020) != 0 {
-        // 跳过 WS_EX_TRANSPARENT 穿透悬浮层
+    if (ex_style & 0x0000_0020) != 0 || (ex_style & 0x0000_0080) != 0 {
+        // 跳过 WS_EX_TRANSPARENT 穿透悬浮层与 WS_EX_TOOLWINDOW 辅助工具窗
         return 1;
+    }
+    let title_len = GetWindowTextLengthW(hwnd);
+    if title_len <= 0 {
+        return 1;
+    }
+    let mut title_buf = vec![0u16; (title_len as usize) + 1];
+    let read_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+    if read_len > 0 {
+        let title = String::from_utf16_lossy(&title_buf[..read_len as usize]);
+        if matches!(
+            title.as_str(),
+            "Program Manager" | "Windows Input Experience" | "Microsoft Text Input Application"
+        ) {
+            return 1;
+        }
     }
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     if GetWindowRect(hwnd, &mut r) == 0 {

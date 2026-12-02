@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import MagicKVMCore
 
 public enum SnipActionResult {
     case copy(image: NSImage, pngData: Data)
@@ -207,8 +208,10 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var activeTool: AnnotationTool = .select
     private var lastShapeTool: AnnotationTool = .rect
     private var activeShapeFilled: Bool = false
+    private var activeArrowHasHead: Bool = true
     private var activeColor: AnnotationColorPreset = AnnotationColorPreset.presets[0]
     private var activeLineWidth: CGFloat = 4.0
+    private var lastDraftRawPoint: CGPoint = .zero
 
     // 光标放大镜位置与智能窗口自动捕获状态
     private var hoverPoint: CGPoint?
@@ -230,6 +233,8 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
     private var shapeModeButtons: [SnipToolbarIconButton] = []
     private var shapeDividerView: NSView?
+    private var arrowModeButtons: [SnipToolbarIconButton] = []
+    private var arrowDividerView: NSView?
     private var colorButtons: [NSButton] = []
     private var widthButtons: [SnipToolbarIconButton] = []
 
@@ -339,6 +344,17 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         default:
             super.keyDown(with: event)
         }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        if case .drawingAnnotation = dragMode {
+            updateDraftAnnotation(
+                currentPoint: lastDraftRawPoint,
+                shiftPressed: event.modifierFlags.contains(.shift)
+            )
+            needsDisplay = true
+        }
+        super.flagsChanged(with: event)
     }
 
     private func nudgeSelection(keyCode: UInt16, step: CGFloat, resize: Bool) {
@@ -494,8 +510,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         dragMode = .drawingAnnotation
         draftOrigin = pt
+        lastDraftRawPoint = pt
         draftPoints = [pt]
-        updateDraftAnnotation(currentPoint: pt)
+        updateDraftAnnotation(currentPoint: pt, shiftPressed: event.modifierFlags.contains(.shift))
         needsDisplay = true
     }
 
@@ -503,6 +520,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let rawPt = clampToBounds(convert(event.locationInWindow, from: nil))
         let pt = alignPoint(rawPt)
         hoverPoint = pt
+        let shiftPressed = event.modifierFlags.contains(.shift)
 
         switch dragMode {
         case .none:
@@ -532,8 +550,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             selectionRect = AnnotationRenderer.alignRectToPixelGrid(rawResized, scale: captured.backingScaleFactor)
             needsDisplay = true
         case .drawingAnnotation:
+            lastDraftRawPoint = pt
             draftPoints.append(pt)
-            updateDraftAnnotation(currentPoint: pt)
+            updateDraftAnnotation(currentPoint: pt, shiftPressed: shiftPressed)
             needsDisplay = true
         case .erasing:
             eraseAnnotations(at: rawPt)
@@ -840,9 +859,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         row.addArrangedSubview(shBtn)
 
         let drawTools: [(AnnotationTool, String)] = [
-            (.arrow, "箭头"),
-            (.pen, "画笔"),
-            (.highlighter, "荧光记号笔"),
+            (.arrow, "箭头 / 直线（按住 Shift 锁定水平/垂直/45°）"),
+            (.pen, "画笔（按住 Shift 画直线）"),
+            (.highlighter, "荧光记号笔（按住 Shift 画直线）"),
             (.mosaic, "像素马赛克"),
             (.text, "文字"),
             (.eraser, "橡皮擦（点击或擦除已有标注）")
@@ -926,6 +945,21 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let sDiv = makeSeparator()
         self.shapeDividerView = sDiv
         row.addArrangedSubview(sDiv)
+
+        // 箭头 / 无箭头直线子开关
+        let arrowVariants: [(String, String, Int)] = [
+            ("arrow.up.right", "带箭头", 0),
+            ("line.diagonal", "无箭头直线", 1)
+        ]
+        for (sym, tip, tag) in arrowVariants {
+            let btn = makeIconButton(symbol: sym, tip: tip, action: #selector(onSelectArrowVariant(_:)), width: 24, height: 22)
+            btn.tag = tag
+            arrowModeButtons.append(btn)
+            row.addArrangedSubview(btn)
+        }
+        let aDiv = makeSeparator()
+        self.arrowDividerView = aDiv
+        row.addArrangedSubview(aDiv)
 
         // 3 档粗细圆点
         let dotSizes: [(CGFloat, String)] = [(6, "细"), (10, "中"), (15, "粗")]
@@ -1062,6 +1096,15 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         for (tool, btn) in toolButtons {
             btn.isActiveTool = (tool == activeTool)
         }
+        if let arrowBtn = toolButtons[.arrow] {
+            let arrowSymbol = activeArrowHasHead ? "arrow.up.right" : "line.diagonal"
+            let arrowTip = activeArrowHasHead
+                ? "带箭头（可在下方切换无箭头直线，按住 Shift 锁定水平/垂直/45°）"
+                : "无箭头直线（可在下方切换带箭头，按住 Shift 锁定水平/垂直/45°）"
+            arrowBtn.image = NSImage(systemSymbolName: arrowSymbol, accessibilityDescription: arrowTip)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+            arrowBtn.toolTip = arrowTip
+        }
 
         for (idx, btn) in shapeModeButtons.enumerated() {
             btn.isHidden = !isShapeActive
@@ -1072,6 +1115,13 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             btn.isActiveTool = matchRect || matchEllipse || matchRectFill || matchEllipseFill
         }
         shapeDividerView?.isHidden = !isShapeActive
+
+        let isArrowActive = (activeTool == .arrow)
+        for (idx, btn) in arrowModeButtons.enumerated() {
+            btn.isHidden = !isArrowActive
+            btn.isActiveTool = (idx == 0 ? activeArrowHasHead : !activeArrowHasHead)
+        }
+        arrowDividerView?.isHidden = !isArrowActive
 
         for (idx, btn) in colorButtons.enumerated() {
             let selected = AnnotationColorPreset.presets[idx] == activeColor
@@ -1121,6 +1171,15 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         default:
             break
         }
+        refreshToolbarState()
+        if let sel = selectionRect {
+            layoutToolbars(around: sel)
+        }
+    }
+
+    @objc private func onSelectArrowVariant(_ sender: NSButton) {
+        activeTool = .arrow
+        activeArrowHasHead = (sender.tag == 0)
         refreshToolbarState()
         if let sel = selectionRect {
             layoutToolbars(around: sel)
@@ -1282,30 +1341,51 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private func updateDraftAnnotation(currentPoint: CGPoint) {
+    private func updateDraftAnnotation(currentPoint: CGPoint, shiftPressed: Bool) {
         switch activeTool {
         case .rect:
+            let endPt = shiftPressed
+                ? alignPoint(ScreenshotGeometry.constrainSquareEnd(from: draftOrigin, to: currentPoint))
+                : currentPoint
             draftAnnotation = .rect(
                 origin: draftOrigin,
-                end: currentPoint,
+                end: endPt,
                 color: activeColor,
                 lineWidth: activeLineWidth,
                 isFilled: activeShapeFilled
             )
         case .ellipse:
+            let endPt = shiftPressed
+                ? alignPoint(ScreenshotGeometry.constrainSquareEnd(from: draftOrigin, to: currentPoint))
+                : currentPoint
             draftAnnotation = .ellipse(
                 origin: draftOrigin,
-                end: currentPoint,
+                end: endPt,
                 color: activeColor,
                 lineWidth: activeLineWidth,
                 isFilled: activeShapeFilled
             )
         case .arrow:
-            draftAnnotation = .arrow(start: draftOrigin, end: currentPoint, color: activeColor, lineWidth: activeLineWidth)
+            let endPt = shiftPressed
+                ? alignPoint(ScreenshotGeometry.snapLineEnd(from: draftOrigin, to: currentPoint))
+                : currentPoint
+            draftAnnotation = .arrow(
+                start: draftOrigin,
+                end: endPt,
+                color: activeColor,
+                lineWidth: activeLineWidth,
+                hasArrowhead: activeArrowHasHead
+            )
         case .pen:
-            draftAnnotation = .pen(points: draftPoints, color: activeColor, lineWidth: activeLineWidth)
+            let pts: [CGPoint] = shiftPressed
+                ? [draftOrigin, alignPoint(ScreenshotGeometry.snapLineEnd(from: draftOrigin, to: currentPoint))]
+                : draftPoints
+            draftAnnotation = .pen(points: pts, color: activeColor, lineWidth: activeLineWidth)
         case .highlighter:
-            draftAnnotation = .highlighter(points: draftPoints, color: activeColor, lineWidth: activeLineWidth)
+            let pts: [CGPoint] = shiftPressed
+                ? [draftOrigin, alignPoint(ScreenshotGeometry.snapLineEnd(from: draftOrigin, to: currentPoint))]
+                : draftPoints
+            draftAnnotation = .highlighter(points: pts, color: activeColor, lineWidth: activeLineWidth)
         case .mosaic:
             draftAnnotation = .mosaic(points: draftPoints, brushRadius: max(10, activeLineWidth * 3.0))
         case .select, .text, .eraser:

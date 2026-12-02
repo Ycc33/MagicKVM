@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CoreVideo
 import Foundation
+import MagicKVMCore
 import ScreenCaptureKit
 
 public struct DetectedWindowRect: Sendable, Equatable {
@@ -144,7 +145,6 @@ public enum ScreenCapturer {
             ?? NSScreen.main?.frame.height
             ?? CGDisplayBounds(CGMainDisplayID()).height
         let screenFrame = screen.frame
-        let ignoredOwners: Set<String> = ["Window Server", "Wallpaper", "WindowManager"]
 
         var results: [DetectedWindowRect] = []
         for info in rawList {
@@ -153,17 +153,8 @@ public enum ScreenCapturer {
                 continue
             }
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            if layer < 0 || layer > 25 {
-                continue
-            }
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            if alpha <= 0.01 {
-                continue
-            }
             let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
-            if owner.isEmpty || ignoredOwners.contains(owner) {
-                continue
-            }
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let qRect = CGRect(dictionaryRepresentation: boundsDict),
                   qRect.width >= 24,
@@ -189,10 +180,20 @@ public enum ScreenCapturer {
                 width: clipped.width,
                 height: clipped.height
             )
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            guard ScreenshotGeometry.shouldIncludeApplicationWindow(
+                layer: layer,
+                alpha: alpha,
+                ownerName: owner,
+                title: title,
+                localRect: localRect,
+                screenSize: screenFrame.size
+            ) else {
+                continue
+            }
             if results.last?.rect == localRect {
                 continue
             }
-            let title = (info[kCGWindowName as String] as? String) ?? ""
             results.append(DetectedWindowRect(rect: localRect, ownerName: owner, title: title))
         }
         return results

@@ -76,7 +76,7 @@ public struct AnnotationColorPreset: Equatable, Sendable {
 public enum AnnotationItem: Equatable, Sendable {
     case rect(origin: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat, isFilled: Bool)
     case ellipse(origin: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat, isFilled: Bool)
-    case arrow(start: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat)
+    case arrow(start: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat, hasArrowhead: Bool)
     case pen(points: [CGPoint], color: AnnotationColorPreset, lineWidth: CGFloat)
     case highlighter(points: [CGPoint], color: AnnotationColorPreset, lineWidth: CGFloat)
     case mosaic(points: [CGPoint], brushRadius: CGFloat)
@@ -123,7 +123,7 @@ public enum AnnotationRenderer {
             let margin = (tolerance + lineWidth * 0.5) / min(rx, ry)
             return abs(dist - 1.0) <= margin
 
-        case .arrow(let start, let end, _, let lineWidth):
+        case .arrow(let start, let end, _, let lineWidth, _):
             return distanceFromPoint(point, toSegmentStart: start, end: end) <= tolerance + lineWidth
 
         case .pen(let points, _, let lineWidth):
@@ -329,8 +329,8 @@ public enum AnnotationRenderer {
                 ctx.strokeEllipse(in: r)
             }
 
-        case .arrow(let start, let end, let color, let width):
-            drawArrow(from: start, to: end, color: color.cgColor, lineWidth: width, in: ctx)
+        case .arrow(let start, let end, let color, let width, let hasArrowhead):
+            drawArrow(from: start, to: end, color: color.cgColor, lineWidth: width, hasArrowhead: hasArrowhead, in: ctx)
 
         case .pen(let points, let color, let width):
             guard points.count >= 2 else { return }
@@ -392,11 +392,29 @@ public enum AnnotationRenderer {
         )
     }
 
-    private static func drawArrow(from start: CGPoint, to end: CGPoint, color: CGColor, lineWidth: CGFloat, in ctx: CGContext) {
+    private static func drawArrow(
+        from start: CGPoint,
+        to end: CGPoint,
+        color: CGColor,
+        lineWidth: CGFloat,
+        hasArrowhead: Bool,
+        in ctx: CGContext
+    ) {
         let dx = end.x - start.x
         let dy = end.y - start.y
         let len = hypot(dx, dy)
         guard len >= 2 else { return }
+
+        if !hasArrowhead {
+            ctx.setStrokeColor(color)
+            ctx.setLineWidth(lineWidth)
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.move(to: start)
+            ctx.addLine(to: end)
+            ctx.strokePath()
+            return
+        }
 
         let angle = atan2(dy, dx)
         let headLen = min(len * 0.45, max(14.0, lineWidth * 4.5))
