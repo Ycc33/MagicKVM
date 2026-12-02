@@ -1,0 +1,123 @@
+import MagicKVMCore
+import SwiftUI
+
+public struct StatusMenuView: View {
+    @ObservedObject var coordinator: AppCoordinator
+    let onOpenMainWindow: () -> Void
+    let onQuit: () -> Void
+
+    public init(
+        coordinator: AppCoordinator,
+        onOpenMainWindow: @escaping () -> Void,
+        onQuit: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.onOpenMainWindow = onOpenMainWindow
+        self.onQuit = onQuit
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: "keyboard.badge.ellipsis")
+                    .foregroundStyle(Color.accentColor)
+                Text("MagicKVM")
+                    .font(.headline)
+                Spacer()
+                Text(connectionLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            if !coordinator.hasAccessibilityPermission {
+                Button("授权辅助功能权限…") {
+                    coordinator.requestAccessibilityPermission()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            if coordinator.kvmRole != .idle {
+                Button("切回本机控制 (⌃⌥Esc)") {
+                    coordinator.forceReturnLocalControl()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+            }
+
+            if case .connected(_, let peerName, let remotePlatform, _) = coordinator.sessionState {
+                Text("对端设备：\(peerName) (\(remotePlatform.displayName)) · 方位 \(coordinator.edgeTowardsPeer.displayName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Button("发送文件…") {
+                        coordinator.pickAndSendFiles()
+                    }
+                    Button("同步剪贴板") {
+                        coordinator.syncClipboardNow()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("断开连接") {
+                    coordinator.disconnect()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else if !coordinator.discoveredPeers.isEmpty {
+                Text("局域网发现的 Mac")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(coordinator.discoveredPeers) { peer in
+                    HStack {
+                        Text(peer.deviceName)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("连接") {
+                            coordinator.connect(to: peer)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } else {
+                Text("正在等待局域网设备连接…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            HStack {
+                Button("打开主控制台") {
+                    onOpenMainWindow()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("退出") {
+                    onQuit()
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.red)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private var connectionLabel: String {
+        switch coordinator.sessionState {
+        case .idle: return "未连接"
+        case .connecting: return "连接中"
+        case .awaitingPairing: return "待配对"
+        case .connected: return "已连接"
+        case .error: return "异常"
+        }
+    }
+}

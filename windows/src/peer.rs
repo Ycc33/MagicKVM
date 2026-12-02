@@ -1,0 +1,810 @@
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+use crate::crypto::{HandshakeHello, LocalIdentity, PeerPlatform, SessionCrypto, TrustedPeer, TrustedPeerStore};
+use crate::protocol::{decode_wire_message, encode_wire_message, FrameChannel, FrameCodec, WireMessage};
+
+pub const DEFAULT_PORT: u16 = 52525;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkSessionState {
+    Idle,
+    Connecting { target_name: String },
+    AwaitingPairing {
+        remote_device_id: String,
+        remote_name: String,
+        remote_platform: PeerPlatform,
+        remote_public_key: String,
+        pairing_code: String,
+        local_accepted: bool,
+        remote_accepted: bool,
+    },
+    Connected {
+        remote_device_id: String,
+        remote_name: String,
+        remote_platform: PeerPlatform,
+        remote_public_key: String,
+    },
+    Error(String),
+}
+
+pub trait PeerObserver: Send + Sync {
+    fn on_listening_port(&self, port: Option<u16>);
+    fn on_session_state(&self, state: NetworkSessionState);
+    fn on_message(&self, msg: WireMessage);
+}
+
+struct SendQueueState {
+    high_priority: VecDeque<WireMessage>,
+    closed: bool,
+    handshake_completed: bool,
+}
+
+pub struct PeerConnection {
+    stream: TcpStream,
+    crypto: Mutex<SessionCrypto>,
+    send_state: Mutex<SendQueueState>,
+    send_cv: Condvar,
+    bulk_producer: Arc<dyn Fn() -> Option<WireMessage> + Send + Sync>,
+    closed: AtomicBool,
+}
+
+impl PeerConnection {
+    pub fn start(
+        stream: TcpStream,
+        local_identity: LocalIdentity,
+        trusted_store: Arc<TrustedPeerStore>,
+        bulk_producer: Arc<dyn Fn() -> Option<WireMessage> + Send + Sync>,
+        on_handshake: impl FnOnce(HandshakeHello, String, bool) + Send + 'static,
+        on_message: impl Fn(WireMessage) + Send + Sync + 'static,
+        on_closed: impl FnOnce(Option<String>) + Send + 'static,
+    ) -> Result<Arc<Self>, String> {
+        stream
+            .set_nodelay(true)
+            .map_err(|e| format!("设置 TCP_NODELAY 失败: {e}"))?;
+        let read_stream = stream
+            .try_clone()
+            .map_err(|e| format!("克隆 TCP 句柄失败: {e}"))?;
+
+        let crypto = SessionCrypto::new(local_identity);
+        let local_hello = crypto.make_local_hello();
+
+        let conn = Arc::new(Self {
+            stream,
+            crypto: Mutex::new(crypto),
+            send_state: Mutex::new(SendQueueState {
+                high_priority: VecDeque::from([WireMessage::HandshakeHello(local_hello)]),
+                closed: false,
+                handshake_completed: false,
+            }),
+            send_cv: Condvar::new(),
+            bulk_producer,
+            closed: AtomicBool::new(false),
+        });
+
+        // 写线程：阻塞在 Condvar，合并高优 HID 位移并单次批量加密写
+        let writer_conn = Arc::clone(&conn);
+        thread::Builder::new()
+            .name("magickvm-peer-writer".into())
+            .spawn(move || {
+                writer_conn.writer_loop();
+            })
+            .map_err(|e| format!("启动写线程失败: {e}"))?;
+
+        // 读线程：阻塞在 TcpStream::read，拆包解密并回调上层
+        let reader_conn = Arc::clone(&conn);
+        thread::Builder::new()
+            .name("magickvm-peer-reader".into())
+            .spawn(move || {
+                reader_conn.reader_loop(read_stream, trusted_store, on_handshake, on_message, on_closed);
+            })
+            .map_err(|e| format!("启动读线程失败: {e}"))?;
+
+        Ok(conn)
+    }
+
+    pub fn send(&self, msg: WireMessage) {
+        let mut st = self.send_state.lock().unwrap();
+        if st.closed {
+            return;
+        }
+        if let Some(last) = st.high_priority.back_mut() {
+            match (last, &msg) {
+                (
+                    WireMessage::HidMouseMove {
+                        dx: ldx,
+                        dy: ldy,
+                        button_mask: lmask,
+                    },
+                    WireMessage::HidMouseMove {
+                        dx,
+                        dy,
+                        button_mask,
+                    },
+                ) if *lmask == *button_mask => {
+                    *ldx += dx;
+                    *ldy += dy;
+                    self.send_cv.notify_one();
+                    return;
+                }
+                (
+                    WireMessage::HidScroll {
+                        dx: ldx,
+                        dy: ldy,
+                        is_continuous: lcont,
+                        flags: lflags,
+                    },
+                    WireMessage::HidScroll {
+                        dx,
+                        dy,
+                        is_continuous,
+                        flags,
+                    },
+                ) if *lcont == *is_continuous && *lflags == *flags => {
+                    *ldx += dx;
+                    *ldy += dy;
+                    self.send_cv.notify_one();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        st.high_priority.push_back(msg);
+        self.send_cv.notify_one();
+    }
+
+    pub fn notify_bulk_available(&self) {
+        self.send_cv.notify_one();
+    }
+
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut st = self.send_state.lock().unwrap();
+            st.closed = true;
+            st.high_priority.clear();
+        }
+        self.send_cv.notify_all();
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn writer_loop(&self) {
+        let mut write_stream = match self.stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => {
+                self.close();
+                return;
+            }
+        };
+
+        loop {
+            let messages: Vec<WireMessage>;
+            {
+                let mut st = self.send_state.lock().unwrap();
+                loop {
+                    if st.closed {
+                        return;
+                    }
+                    if !st.high_priority.is_empty() {
+                        messages = st.high_priority.drain(..).collect();
+                        break;
+                    }
+                    if st.handshake_completed {
+                        // 释放锁再去拉取大文件块，防止死锁
+                        drop(st);
+                        if let Some(bulk_msg) = (self.bulk_producer)() {
+                            messages = vec![bulk_msg];
+                            break;
+                        }
+                        st = self.send_state.lock().unwrap();
+                        if st.closed || !st.high_priority.is_empty() {
+                            continue;
+                        }
+                    }
+                    st = self.send_cv.wait(st).unwrap();
+                }
+            }
+
+            let mut batch_bytes = Vec::new();
+            for msg in messages {
+                let encoded = match encode_wire_message(&msg) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.close();
+                        return;
+                    }
+                };
+                let ch = msg.channel();
+                let payload = if ch == FrameChannel::Handshake {
+                    encoded
+                } else {
+                    let crypto = self.crypto.lock().unwrap();
+                    match crypto.encrypt(&encoded) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            self.close();
+                            return;
+                        }
+                    }
+                };
+                match FrameCodec::pack(ch, &payload) {
+                    Ok(frame) => batch_bytes.extend_from_slice(&frame),
+                    Err(_) => {
+                        self.close();
+                        return;
+                    }
+                }
+            }
+
+            if !batch_bytes.is_empty() && write_stream.write_all(&batch_bytes).is_err() {
+                self.close();
+                return;
+            }
+        }
+    }
+
+    fn reader_loop(
+        &self,
+        mut read_stream: TcpStream,
+        trusted_store: Arc<TrustedPeerStore>,
+        on_handshake: impl FnOnce(HandshakeHello, String, bool),
+        on_message: impl Fn(WireMessage),
+        on_closed: impl FnOnce(Option<String>),
+    ) {
+        let mut codec = FrameCodec::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut handshake_cb = Some(on_handshake);
+        let mut handshake_done = false;
+        let mut exit_err: Option<String> = None;
+
+        loop {
+            match read_stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let frames = match codec.append(&buf[..n]) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            exit_err = Some(format!("协议拆包失败: {e}"));
+                            break;
+                        }
+                    };
+                    for frame in frames {
+                        if frame.channel == FrameChannel::Handshake {
+                            if handshake_done {
+                                exit_err = Some("收到重复明文握手帧".into());
+                                break;
+                            }
+                            let msg = match decode_wire_message(&frame.payload) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    exit_err = Some(format!("解析握手帧失败: {e}"));
+                                    break;
+                                }
+                            };
+                            let WireMessage::HandshakeHello(remote_hello) = msg else {
+                                exit_err = Some("非法握手载荷".into());
+                                break;
+                            };
+                            let code = {
+                                let mut crypto = self.crypto.lock().unwrap();
+                                match crypto.process_remote_hello(remote_hello.clone()) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        exit_err = Some(format!("密钥协商失败: {e}"));
+                                        break;
+                                    }
+                                }
+                            };
+                            handshake_done = true;
+                            {
+                                let mut st = self.send_state.lock().unwrap();
+                                st.handshake_completed = true;
+                            }
+                            self.send_cv.notify_one();
+
+                            let auto_trusted = trusted_store.is_trusted(
+                                &remote_hello.device_id,
+                                &remote_hello.identity_public_key_base64,
+                            );
+                            if let Some(cb) = handshake_cb.take() {
+                                cb(remote_hello, code, auto_trusted);
+                            }
+                        } else {
+                            if !handshake_done {
+                                exit_err = Some("未完成握手即收到加密帧".into());
+                                break;
+                            }
+                            let plaintext = {
+                                let crypto = self.crypto.lock().unwrap();
+                                match crypto.decrypt(&frame.payload) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        exit_err = Some(format!("解密失败: {e}"));
+                                        break;
+                                    }
+                                }
+                            };
+                            match decode_wire_message(&plaintext) {
+                                Ok(msg) => on_message(msg),
+                                Err(e) => {
+                                    exit_err = Some(format!("消息解码失败: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if exit_err.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if !self.closed.load(Ordering::SeqCst) {
+                        exit_err = Some(format!("连接读取异常: {e}"));
+                    }
+                    break;
+                }
+            }
+        }
+
+        self.close();
+        on_closed(exit_err);
+    }
+}
+
+struct ManagerInner {
+    active_conn: Option<Arc<PeerConnection>>,
+    session_state: NetworkSessionState,
+    bulk_producer: Option<Arc<dyn Fn() -> Option<WireMessage> + Send + Sync>>,
+    listener_stop: Option<Arc<AtomicBool>>,
+    listening_port: Option<u16>,
+}
+
+pub struct PeerNetworkManager {
+    pub local_identity: LocalIdentity,
+    pub trusted_store: Arc<TrustedPeerStore>,
+    observer: Arc<dyn PeerObserver>,
+    inner: Mutex<ManagerInner>,
+}
+
+impl PeerNetworkManager {
+    pub fn new(
+        local_identity: LocalIdentity,
+        trusted_store: Arc<TrustedPeerStore>,
+        observer: Arc<dyn PeerObserver>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            local_identity,
+            trusted_store,
+            observer,
+            inner: Mutex::new(ManagerInner {
+                active_conn: None,
+                session_state: NetworkSessionState::Idle,
+                bulk_producer: None,
+                listener_stop: None,
+                listening_port: None,
+            }),
+        })
+    }
+
+    pub fn set_bulk_producer(&self, producer: Arc<dyn Fn() -> Option<WireMessage> + Send + Sync>) {
+        let mut st = self.inner.lock().unwrap();
+        st.bulk_producer = Some(producer);
+    }
+
+    pub fn notify_bulk_available(&self) {
+        let conn = {
+            let st = self.inner.lock().unwrap();
+            st.active_conn.clone()
+        };
+        if let Some(c) = conn {
+            c.notify_bulk_available();
+        }
+    }
+
+    pub fn start_listener(self: &Arc<Self>, preferred_port: u16) {
+        let listener = TcpListener::bind(("0.0.0.0", preferred_port))
+            .or_else(|_| TcpListener::bind(("0.0.0.0", 0)));
+        match listener {
+            Ok(l) => {
+                let port = l.local_addr().map(|a| a.port()).ok();
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.listener_stop = Some(Arc::clone(&stop_flag));
+                    st.listening_port = port;
+                }
+                self.observer.on_listening_port(port);
+                let mgr = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("magickvm-tcp-accept".into())
+                    .spawn(move || {
+                        for incoming in l.incoming() {
+                            if stop_flag.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if let Ok(stream) = incoming {
+                                let has_active = {
+                                    let st = mgr.inner.lock().unwrap();
+                                    st.active_conn.is_some()
+                                };
+                                if has_active {
+                                    drop(stream);
+                                    continue;
+                                }
+                                let peer_label = stream
+                                    .peer_addr()
+                                    .map(|a| a.to_string())
+                                    .unwrap_or_else(|_| "局域网来访设备".into());
+                                mgr.attach_stream(stream, peer_label);
+                            }
+                        }
+                    });
+            }
+            Err(e) => {
+                self.set_state(NetworkSessionState::Error(format!("监听端口启动失败: {e}")));
+                self.observer.on_listening_port(None);
+            }
+        }
+    }
+
+    pub fn connect_addr(self: &Arc<Self>, addr: SocketAddr, target_name: String) {
+        self.set_state(NetworkSessionState::Connecting {
+            target_name: target_name.clone(),
+        });
+        let mgr = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("magickvm-tcp-connect".into())
+            .spawn(move || match TcpStream::connect(addr) {
+                Ok(stream) => mgr.attach_stream(stream, target_name),
+                Err(e) => mgr.set_state(NetworkSessionState::Error(format!("连接失败: {e}"))),
+            });
+    }
+
+    pub fn connect_host_port(self: &Arc<Self>, host: &str, port: u16) {
+        let host = host.trim().to_string();
+        if host.is_empty() {
+            self.set_state(NetworkSessionState::Error("IP 地址不能为空".into()));
+            return;
+        }
+        let target_name = format!("{host}:{port}");
+        self.set_state(NetworkSessionState::Connecting {
+            target_name: target_name.clone(),
+        });
+        let mgr = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("magickvm-tcp-connect".into())
+            .spawn(move || match TcpStream::connect((host.as_str(), port)) {
+                Ok(stream) => mgr.attach_stream(stream, target_name),
+                Err(e) => mgr.set_state(NetworkSessionState::Error(format!("连接失败: {e}"))),
+            });
+    }
+
+    pub fn disconnect(&self) {
+        let old = {
+            let mut st = self.inner.lock().unwrap();
+            st.session_state = NetworkSessionState::Idle;
+            st.active_conn.take()
+        };
+        if let Some(c) = old {
+            c.close();
+        }
+        self.observer.on_session_state(NetworkSessionState::Idle);
+    }
+
+    pub fn respond_to_pairing(&self, accepted: bool) {
+        enum Action {
+            None,
+            Reject { conn: Arc<PeerConnection>, remote_name: String },
+            Accept { conn: Arc<PeerConnection>, next_state: NetworkSessionState },
+            TrustAndConnect {
+                conn: Arc<PeerConnection>,
+                peer: TrustedPeer,
+                platform: PeerPlatform,
+            },
+        }
+
+        let action = {
+            let mut st = self.inner.lock().unwrap();
+            let Some(conn) = st.active_conn.clone() else {
+                return;
+            };
+            match st.session_state.clone() {
+                NetworkSessionState::AwaitingPairing {
+                    remote_device_id,
+                    remote_name,
+                    remote_platform,
+                    remote_public_key,
+                    pairing_code,
+                    remote_accepted,
+                    ..
+                } => {
+                    if !accepted {
+                        st.active_conn = None;
+                        Action::Reject { conn, remote_name }
+                    } else if remote_accepted {
+                        Action::TrustAndConnect {
+                            conn,
+                            peer: TrustedPeer {
+                                device_id: remote_device_id,
+                                device_name: remote_name,
+                                identity_public_key_base64: remote_public_key,
+                                added_at: 0.0,
+                                last_seen_at: 0.0,
+                            },
+                            platform: remote_platform,
+                        }
+                    } else {
+                        let next_state = NetworkSessionState::AwaitingPairing {
+                            remote_device_id,
+                            remote_name,
+                            remote_platform,
+                            remote_public_key,
+                            pairing_code,
+                            local_accepted: true,
+                            remote_accepted: false,
+                        };
+                        st.session_state = next_state.clone();
+                        Action::Accept { conn, next_state }
+                    }
+                }
+                _ => Action::None,
+            }
+        };
+
+        match action {
+            Action::None => {}
+            Action::Reject { conn, remote_name } => {
+                conn.send(WireMessage::PairingDecision { accepted: false });
+                conn.close();
+                self.set_state(NetworkSessionState::Error(format!("已拒绝与 {remote_name} 配对")));
+            }
+            Action::Accept { conn, next_state } => {
+                conn.send(WireMessage::PairingDecision { accepted: true });
+                self.observer.on_session_state(next_state);
+            }
+            Action::TrustAndConnect { conn, peer, platform } => {
+                conn.send(WireMessage::PairingDecision { accepted: true });
+                self.finalize_trust(peer, platform);
+            }
+        }
+    }
+
+    pub fn send(&self, msg: WireMessage) {
+        let conn = {
+            let st = self.inner.lock().unwrap();
+            if matches!(st.session_state, NetworkSessionState::Connected { .. }) {
+                st.active_conn.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(c) = conn {
+            c.send(msg);
+        }
+    }
+
+    fn attach_stream(self: &Arc<Self>, stream: TcpStream, target_name: String) {
+        let bulk_producer = {
+            let st = self.inner.lock().unwrap();
+            st.bulk_producer
+                .clone()
+                .unwrap_or_else(|| Arc::new(|| None))
+        };
+        self.set_state(NetworkSessionState::Connecting { target_name });
+
+        let mgr_hs = Arc::clone(self);
+        let mgr_msg = Arc::clone(self);
+        let mgr_close = Arc::clone(self);
+
+        let conn_holder: Arc<Mutex<Option<Arc<PeerConnection>>>> = Arc::new(Mutex::new(None));
+        let holder_hs = Arc::clone(&conn_holder);
+        let holder_close = Arc::clone(&conn_holder);
+
+        let conn_res = PeerConnection::start(
+            stream,
+            self.local_identity.clone(),
+            Arc::clone(&self.trusted_store),
+            bulk_producer,
+            move |remote_hello, pairing_code, auto_trusted| {
+                let my_ptr = holder_hs.lock().unwrap().as_ref().map(|c| Arc::as_ptr(c) as usize);
+                mgr_hs.on_handshake_done(my_ptr, remote_hello, pairing_code, auto_trusted);
+            },
+            move |msg| {
+                mgr_msg.on_peer_message(msg);
+            },
+            move |err| {
+                let my_ptr = holder_close.lock().unwrap().as_ref().map(|c| Arc::as_ptr(c) as usize);
+                mgr_close.on_peer_closed(my_ptr, err);
+            },
+        );
+
+        match conn_res {
+            Ok(conn) => {
+                *conn_holder.lock().unwrap() = Some(Arc::clone(&conn));
+                let old = {
+                    let mut st = self.inner.lock().unwrap();
+                    st.active_conn.replace(conn)
+                };
+                if let Some(old_conn) = old {
+                    old_conn.close();
+                }
+            }
+            Err(e) => {
+                self.set_state(NetworkSessionState::Error(e));
+            }
+        }
+    }
+
+    fn on_handshake_done(
+        &self,
+        conn_ptr: Option<usize>,
+        hello: HandshakeHello,
+        pairing_code: String,
+        auto_trusted: bool,
+    ) {
+        let conn_to_send = {
+            let mut st = self.inner.lock().unwrap();
+            let active_ptr = st.active_conn.as_ref().map(|c| Arc::as_ptr(c) as usize);
+            if conn_ptr != active_ptr {
+                return;
+            }
+            let next = NetworkSessionState::AwaitingPairing {
+                remote_device_id: hello.device_id,
+                remote_name: hello.device_name,
+                remote_platform: hello.platform,
+                remote_public_key: hello.identity_public_key_base64,
+                pairing_code,
+                local_accepted: auto_trusted,
+                remote_accepted: false,
+            };
+            st.session_state = next.clone();
+            (if auto_trusted { st.active_conn.clone() } else { None }, next)
+        };
+
+        if let Some(c) = conn_to_send.0 {
+            c.send(WireMessage::PairingDecision { accepted: true });
+        }
+        self.observer.on_session_state(conn_to_send.1);
+    }
+
+    fn on_peer_message(&self, msg: WireMessage) {
+        if let WireMessage::PairingDecision { accepted } = msg {
+            self.handle_remote_pairing_decision(accepted);
+            return;
+        }
+        let is_connected = {
+            let st = self.inner.lock().unwrap();
+            matches!(st.session_state, NetworkSessionState::Connected { .. })
+        };
+        if is_connected {
+            self.observer.on_message(msg);
+        }
+    }
+
+    fn handle_remote_pairing_decision(&self, accepted: bool) {
+        enum Outcome {
+            None,
+            Rejected(Option<Arc<PeerConnection>>),
+            State(NetworkSessionState),
+            Finalize(TrustedPeer, PeerPlatform),
+        }
+
+        let outcome = {
+            let mut st = self.inner.lock().unwrap();
+            match st.session_state.clone() {
+                NetworkSessionState::AwaitingPairing {
+                    remote_device_id,
+                    remote_name,
+                    remote_platform,
+                    remote_public_key,
+                    pairing_code,
+                    local_accepted,
+                    ..
+                } => {
+                    if !accepted {
+                        let old = st.active_conn.take();
+                        st.session_state = NetworkSessionState::Error("对端拒绝了配对请求".into());
+                        Outcome::Rejected(old)
+                    } else if local_accepted {
+                        Outcome::Finalize(
+                            TrustedPeer {
+                                device_id: remote_device_id,
+                                device_name: remote_name,
+                                identity_public_key_base64: remote_public_key,
+                                added_at: 0.0,
+                                last_seen_at: 0.0,
+                            },
+                            remote_platform,
+                        )
+                    } else {
+                        let next = NetworkSessionState::AwaitingPairing {
+                            remote_device_id,
+                            remote_name,
+                            remote_platform,
+                            remote_public_key,
+                            pairing_code,
+                            local_accepted: false,
+                            remote_accepted: true,
+                        };
+                        st.session_state = next.clone();
+                        Outcome::State(next)
+                    }
+                }
+                _ => Outcome::None,
+            }
+        };
+
+        match outcome {
+            Outcome::None => {}
+            Outcome::Rejected(old) => {
+                if let Some(c) = old {
+                    c.close();
+                }
+                self.observer
+                    .on_session_state(NetworkSessionState::Error("对端拒绝了配对请求".into()));
+            }
+            Outcome::State(s) => self.observer.on_session_state(s),
+            Outcome::Finalize(peer, platform) => self.finalize_trust(peer, platform),
+        }
+    }
+
+    fn finalize_trust(&self, peer: TrustedPeer, platform: PeerPlatform) {
+        match self.trusted_store.trust(peer.clone()) {
+            Ok(()) => {
+                self.set_state(NetworkSessionState::Connected {
+                    remote_device_id: peer.device_id,
+                    remote_name: peer.device_name,
+                    remote_platform: platform,
+                    remote_public_key: peer.identity_public_key_base64,
+                });
+            }
+            Err(e) => {
+                let old = {
+                    let mut st = self.inner.lock().unwrap();
+                    st.active_conn.take()
+                };
+                if let Some(c) = old {
+                    c.close();
+                }
+                self.set_state(NetworkSessionState::Error(format!("保存信任设备失败: {e}")));
+            }
+        }
+    }
+
+    fn on_peer_closed(&self, conn_ptr: Option<usize>, err: Option<String>) {
+        let next = {
+            let mut st = self.inner.lock().unwrap();
+            let active_ptr = st.active_conn.as_ref().map(|c| Arc::as_ptr(c) as usize);
+            if conn_ptr != active_ptr {
+                return;
+            }
+            st.active_conn = None;
+            if let Some(err_msg) = err {
+                st.session_state = NetworkSessionState::Error(err_msg.clone());
+                Some(NetworkSessionState::Error(err_msg))
+            } else if matches!(st.session_state, NetworkSessionState::Error(_)) {
+                None
+            } else {
+                st.session_state = NetworkSessionState::Idle;
+                Some(NetworkSessionState::Idle)
+            }
+        };
+        if let Some(s) = next {
+            self.observer.on_session_state(s);
+        }
+    }
+
+    fn set_state(&self, state: NetworkSessionState) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.session_state = state.clone();
+        }
+        self.observer.on_session_state(state);
+    }
+}
