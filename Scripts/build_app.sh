@@ -44,16 +44,33 @@ dot_clean -m "$APP_DIR" 2>/dev/null || true
 xattr -cr "$APP_DIR" 2>/dev/null || true
 
 DEFAULT_CERT_SHA1="BC8ED1A600916A454CD61156524D532627C4FA56"
+VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+pick_identity() {
+    local pattern="$1"
+    local matches
+    matches="$(printf '%s\n' "$VALID_IDENTITIES" | awk -v pat="$pattern" '$0 ~ pat && $2 ~ /^[0-9A-F]{40}$/ { print $2 }' | LC_ALL=C sort || true)"
+    printf '%s\n' "$matches" | sed -n '1p'
+}
+
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
-if [[ -z "$SIGN_IDENTITY" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -q "$DEFAULT_CERT_SHA1"; then
+if [[ -z "$SIGN_IDENTITY" ]] && printf '%s\n' "$VALID_IDENTITIES" | grep -q "$DEFAULT_CERT_SHA1"; then
     SIGN_IDENTITY="$DEFAULT_CERT_SHA1"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    for cert_pattern in '"Developer ID Application:' '"Apple Development:' '"Mac Developer:' '"MagicKVM Local Signer"'; do
+        SIGN_IDENTITY="$(pick_identity "$cert_pattern")"
+        if [[ -n "$SIGN_IDENTITY" ]]; then
+            break
+        fi
+    done
 fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
     echo "使用固定开发者证书签名: $SIGN_IDENTITY"
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
 else
-    echo "提示：未检测到指定开发者证书，回退为 Ad-hoc 签名"
+    echo "提示：未检测到有效代码签名证书，回退为 Ad-hoc 签名（每次重编译 cdhash 会变化，可能需重新授予辅助功能/屏幕录制权限）"
     codesign --force --deep --sign - "$APP_DIR"
 fi
 
