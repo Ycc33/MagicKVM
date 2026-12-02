@@ -195,17 +195,23 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
 
     private func showMainWindow() {
         if mainWindow == nil {
+            let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            let targetW = min(980, max(880, visible.width - 40))
+            let targetH = min(800, max(640, visible.height - 48))
+            let targetSize = NSSize(width: targetW, height: targetH)
+
             let contentView = MainView(coordinator: coordinator)
             let hosting = NSHostingController(rootView: contentView)
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+                contentRect: NSRect(origin: .zero, size: targetSize),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
-            window.minSize = NSSize(width: 860, height: 600)
+            window.minSize = NSSize(width: 880, height: 620)
             window.title = "MagicKVM — 多设备跨屏控制 · 截图标注 · 文件直传"
             window.contentViewController = hosting
+            window.setContentSize(targetSize)
             window.isReleasedWhenClosed = false
             window.center()
             self.mainWindow = window

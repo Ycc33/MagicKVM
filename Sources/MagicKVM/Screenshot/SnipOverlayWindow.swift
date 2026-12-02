@@ -210,8 +210,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var activeColor: AnnotationColorPreset = AnnotationColorPreset.presets[0]
     private var activeLineWidth: CGFloat = 4.0
 
-    // 光标放大镜位置
+    // 光标放大镜位置与智能窗口自动捕获状态
     private var hoverPoint: CGPoint?
+    private var hoveredWindow: DetectedWindowRect?
+    private var pendingWindowCandidate: CGRect?
+    private var pendingClickAnchor: CGPoint = .zero
     private var activeTextField: NSTextField?
     private var activeTextPosition: CGPoint = .zero
 
@@ -251,10 +254,21 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             self.hoverPoint = initialPt
         }
         super.init(frame: NSRect(origin: .zero, size: captured.screenFrame.size))
+        if let hp = self.hoverPoint {
+            self.hoveredWindow = hitWindow(at: hp)
+        }
         wantsLayer = true
         layer?.isOpaque = false
         layer?.backgroundColor = NSColor.clear.cgColor
         setupToolbars()
+    }
+
+    private func hitWindow(at point: CGPoint) -> DetectedWindowRect? {
+        guard bounds.contains(point) else { return nil }
+        if let matched = captured.detectedWindows.first(where: { $0.rect.contains(point) }) {
+            return matched
+        }
+        return DetectedWindowRect(rect: bounds, ownerName: "全屏桌面", title: "")
     }
 
     override var isOpaque: Bool { false }
@@ -346,7 +360,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     // MARK: - 鼠标交互
 
     override func mouseMoved(with event: NSEvent) {
-        hoverPoint = convert(event.locationInWindow, from: nil)
+        let pt = convert(event.locationInWindow, from: nil)
+        hoverPoint = pt
+        if selectionRect == nil {
+            hoveredWindow = hitWindow(at: pt)
+        }
         updateCursorForHover()
         needsDisplay = true
     }
@@ -388,13 +406,24 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             window?.makeFirstResponder(self)
             return
         }
-        // Snipaste 经典右键：处于标注工具时先退回选区模式，否则取消截图
+        // 右键逐级返回：标注工具 -> 清除当前选区恢复自动窗口捕获 -> 取消退出截图
         if activeTool != .select {
             activeTool = .select
             refreshToolbarState()
             if let sel = selectionRect {
                 layoutToolbars(around: sel)
             }
+            updateCursorForHover()
+            needsDisplay = true
+        } else if selectionRect != nil {
+            selectionRect = nil
+            annotations.removeAll()
+            undoHistory.removeAll()
+            redoHistory.removeAll()
+            draftAnnotation = nil
+            pendingWindowCandidate = nil
+            hideToolbars()
+            hoveredWindow = hoverPoint.flatMap { hitWindow(at: $0) }
             updateCursorForHover()
             needsDisplay = true
         } else {
@@ -418,22 +447,26 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         guard let sel = selectionRect else {
             hideToolbars()
+            pendingWindowCandidate = hitWindow(at: rawPt)?.rect
+            pendingClickAnchor = rawPt
             dragMode = .creatingSelection(anchor: pt)
-            selectionRect = CGRect(origin: pt, size: .zero)
             needsDisplay = true
             return
         }
 
         if let handleIdx = hitTestHandle(at: rawPt, selection: sel) {
             hideToolbars()
+            pendingWindowCandidate = nil
             dragMode = .resizingHandle(index: handleIdx)
             return
         }
 
         if !sel.contains(rawPt) && annotations.isEmpty && activeTool == .select {
             hideToolbars()
+            selectionRect = nil
+            pendingWindowCandidate = hitWindow(at: rawPt)?.rect
+            pendingClickAnchor = rawPt
             dragMode = .creatingSelection(anchor: pt)
-            selectionRect = CGRect(origin: pt, size: .zero)
             needsDisplay = true
             return
         }
@@ -475,6 +508,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         case .none:
             break
         case .creatingSelection(let anchor):
+            if pendingWindowCandidate != nil {
+                if hypot(rawPt.x - pendingClickAnchor.x, rawPt.y - pendingClickAnchor.y) < 4.0 {
+                    return
+                }
+                pendingWindowCandidate = nil
+            }
             let rawSel = AnnotationRenderer.normalizedRect(from: anchor, to: pt)
             selectionRect = AnnotationRenderer.alignRectToPixelGrid(rawSel, scale: captured.backingScaleFactor)
             needsDisplay = true
@@ -503,7 +542,22 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
     override func mouseUp(with event: NSEvent) {
         switch dragMode {
-        case .creatingSelection, .movingSelection, .resizingHandle:
+        case .creatingSelection:
+            if let cand = pendingWindowCandidate {
+                pendingWindowCandidate = nil
+                let aligned = AnnotationRenderer.alignRectToPixelGrid(cand, scale: captured.backingScaleFactor)
+                if aligned.width >= 6, aligned.height >= 6 {
+                    selectionRect = aligned
+                    hoveredWindow = nil
+                    layoutToolbars(around: aligned)
+                }
+            } else if let sel = selectionRect, sel.width >= 6, sel.height >= 6 {
+                layoutToolbars(around: sel)
+            } else {
+                selectionRect = nil
+                hideToolbars()
+            }
+        case .movingSelection, .resizingHandle:
             if let sel = selectionRect, sel.width >= 6, sel.height >= 6 {
                 layoutToolbars(around: sel)
             } else {
@@ -553,13 +607,23 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // 1. 暗色遮罩（选区内部保持完全透明，直接透出底层 GPU 1:1 冻结画面）
+        // 1. 暗色遮罩（选区或悬停自动捕获窗口内部保持完全透明，直接透出底层 GPU 1:1 冻结画面）
+        let punchRect: CGRect? = {
+            if let sel = selectionRect, sel.width > 0, sel.height > 0 {
+                return sel
+            }
+            if let hw = hoveredWindow, hw.rect.width > 0, hw.rect.height > 0 {
+                return hw.rect
+            }
+            return nil
+        }()
+
         ctx.saveGState()
         ctx.setFillColor(NSColor.black.withAlphaComponent(0.48).cgColor)
-        if let sel = selectionRect, sel.width > 0, sel.height > 0 {
+        if let hole = punchRect {
             let path = CGMutablePath()
             path.addRect(bounds)
-            path.addRect(sel)
+            path.addRect(hole)
             ctx.addPath(path)
             ctx.fillPath(using: .evenOdd)
         } else {
@@ -568,6 +632,17 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
 
         guard let sel = selectionRect, sel.width > 0, sel.height > 0 else {
+            if let hw = hoveredWindow, hw.rect.width > 0, hw.rect.height > 0 {
+                let snipBlue = NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 1.0).cgColor
+                ctx.saveGState()
+                ctx.setStrokeColor(snipBlue)
+                ctx.setLineWidth(2.0)
+                ctx.stroke(hw.rect)
+                ctx.restoreGState()
+                let ptW = Int(hw.rect.width.rounded())
+                let ptH = Int(hw.rect.height.rounded())
+                drawSizeBadge(text: "\(hw.ownerName) · \(ptW) × \(ptH) pt", near: hw.rect, in: ctx)
+            }
             if let hp = hoverPoint {
                 drawCrosshair(at: hp, in: ctx)
                 drawMagnifier(at: hp, in: ctx)

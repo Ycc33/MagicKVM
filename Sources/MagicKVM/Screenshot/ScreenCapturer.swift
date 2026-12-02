@@ -4,10 +4,35 @@ import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
+public struct DetectedWindowRect: Sendable, Equatable {
+    public let rect: CGRect
+    public let ownerName: String
+    public let title: String
+
+    public init(rect: CGRect, ownerName: String, title: String) {
+        self.rect = rect
+        self.ownerName = ownerName
+        self.title = title
+    }
+}
+
 public struct CapturedScreen: Sendable {
     public let screenFrame: CGRect
     public let backingScaleFactor: CGFloat
     public let cgImage: CGImage
+    public let detectedWindows: [DetectedWindowRect]
+
+    public init(
+        screenFrame: CGRect,
+        backingScaleFactor: CGFloat,
+        cgImage: CGImage,
+        detectedWindows: [DetectedWindowRect] = []
+    ) {
+        self.screenFrame = screenFrame
+        self.backingScaleFactor = backingScaleFactor
+        self.cgImage = cgImage
+        self.detectedWindows = detectedWindows
+    }
 }
 
 public enum ScreenCaptureError: Error, LocalizedError {
@@ -93,13 +118,83 @@ public enum ScreenCapturer {
         }
 
         do {
+            let detectedWindows = detectVisibleWindows(on: screen, excludingWindowNumbers: excludingWindowNumbers)
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             let actualScale = screenFrame.width > 0
                 ? max(1.0, CGFloat(image.width) / screenFrame.width)
                 : scale
-            return CapturedScreen(screenFrame: screenFrame, backingScaleFactor: actualScale, cgImage: image)
+            return CapturedScreen(
+                screenFrame: screenFrame,
+                backingScaleFactor: actualScale,
+                cgImage: image,
+                detectedWindows: detectedWindows
+            )
         } catch {
             throw ScreenCaptureError.captureFailed(error.localizedDescription)
         }
+    }
+
+    /// 采集当前屏幕上按 Z-Order 由前至后排列的可见窗口矩形，并转换为截图覆盖层局部坐标
+    private static func detectVisibleWindows(on screen: NSScreen, excludingWindowNumbers: Set<Int>) -> [DetectedWindowRect] {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.main?.frame.height
+            ?? CGDisplayBounds(CGMainDisplayID()).height
+        let screenFrame = screen.frame
+        let ignoredOwners: Set<String> = ["Window Server", "Wallpaper", "WindowManager"]
+
+        var results: [DetectedWindowRect] = []
+        for info in rawList {
+            if let winNum = (info[kCGWindowNumber as String] as? NSNumber)?.intValue,
+               excludingWindowNumbers.contains(winNum) {
+                continue
+            }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer < 0 || layer > 25 {
+                continue
+            }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            if alpha <= 0.01 {
+                continue
+            }
+            let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            if owner.isEmpty || ignoredOwners.contains(owner) {
+                continue
+            }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let qRect = CGRect(dictionaryRepresentation: boundsDict),
+                  qRect.width >= 24,
+                  qRect.height >= 24
+            else {
+                continue
+            }
+
+            let appKitGlobal = CGRect(
+                x: qRect.origin.x,
+                y: primaryHeight - qRect.maxY,
+                width: qRect.width,
+                height: qRect.height
+            )
+            let clipped = appKitGlobal.intersection(screenFrame)
+            guard !clipped.isNull, clipped.width >= 24, clipped.height >= 24 else {
+                continue
+            }
+
+            let localRect = CGRect(
+                x: clipped.origin.x - screenFrame.origin.x,
+                y: clipped.origin.y - screenFrame.origin.y,
+                width: clipped.width,
+                height: clipped.height
+            )
+            if results.last?.rect == localRect {
+                continue
+            }
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            results.append(DetectedWindowRect(rect: localRect, ownerName: owner, title: title))
+        }
+        return results
     }
 }

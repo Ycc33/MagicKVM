@@ -33,7 +33,7 @@ public struct MainView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 headerBanner
                 if !coordinator.hasAccessibilityPermission {
                     accessibilityWarningCard
@@ -79,13 +79,13 @@ public struct MainView: View {
                 }
             }
             .padding(.horizontal, 18)
-            .padding(.top, 16)
-            .padding(.bottom, 10)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
 
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                     switch selectedTab {
                     case .layoutAndPeers:
                         DeskflowGridView(coordinator: coordinator)
@@ -97,10 +97,11 @@ public struct MainView: View {
                         securityAndTrustTabView
                     }
                 }
-                .padding(18)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
             }
         }
-        .frame(minWidth: 860, minHeight: 600)
+        .frame(minWidth: 880, minHeight: 620)
     }
 
     // MARK: - 顶部全局状态与告警横幅
@@ -155,7 +156,7 @@ public struct MainView: View {
                 .buttonStyle(.bordered)
             }
         }
-        .padding(12)
+        .padding(10)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
