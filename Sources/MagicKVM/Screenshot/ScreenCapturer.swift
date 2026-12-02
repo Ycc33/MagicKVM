@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
@@ -26,7 +27,7 @@ public enum ScreenCaptureError: Error, LocalizedError {
     }
 }
 
-/// 基于 ScreenCaptureKit 的高清抓屏器，直接排除主控制台窗口，无需隐藏延时
+/// 基于 ScreenCaptureKit 的 1:1 物理像素无损抓屏器（32-bit BGRA 无色度抽样 + 排除控制台窗口）
 @MainActor
 public enum ScreenCapturer {
     public static func hasScreenCapturePermission() -> Bool {
@@ -58,7 +59,15 @@ public enum ScreenCapturer {
 
         let displayID = CGDirectDisplayID(screenNumber.uint32Value)
         let screenFrame = screen.frame
-        let scale = max(1.0, screen.backingScaleFactor)
+
+        // 通过显示模式读取真实物理像素比例，保证 HiDPI / 外接屏 1:1 像素对齐
+        let scale: CGFloat
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0, mode.pixelWidth > 0 {
+            let modeScale = CGFloat(mode.pixelWidth) / max(1.0, screenFrame.width)
+            scale = max(1.0, modeScale)
+        } else {
+            scale = max(1.0, screen.backingScaleFactor)
+        }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
@@ -70,14 +79,25 @@ public enum ScreenCapturer {
         }
         let filter = SCContentFilter(display: scDisplay, excludingWindows: excludedSCWindows)
         let config = SCStreamConfiguration()
-        config.width = Int((CGFloat(scDisplay.width) * scale).rounded())
-        config.height = Int((CGFloat(scDisplay.height) * scale).rounded())
-        config.showsCursor = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.captureResolution = .best
         config.scalesToFit = false
+        config.showsCursor = false
+
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.pixelWidth > 0, mode.pixelHeight > 0 {
+            config.width = mode.pixelWidth
+            config.height = mode.pixelHeight
+        } else {
+            config.width = Int((CGFloat(scDisplay.width) * scale).rounded())
+            config.height = Int((CGFloat(scDisplay.height) * scale).rounded())
+        }
 
         do {
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            return CapturedScreen(screenFrame: screenFrame, backingScaleFactor: scale, cgImage: image)
+            let actualScale = screenFrame.width > 0
+                ? max(1.0, CGFloat(image.width) / screenFrame.width)
+                : scale
+            return CapturedScreen(screenFrame: screenFrame, backingScaleFactor: actualScale, cgImage: image)
         } catch {
             throw ScreenCaptureError.captureFailed(error.localizedDescription)
         }

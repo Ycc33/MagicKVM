@@ -49,6 +49,34 @@ impl ScreenEdge {
             Self::Bottom => "下方",
         }
     }
+
+    pub fn bit_mask(self) -> u8 {
+        match self {
+            Self::Left => 1 << 0,
+            Self::Right => 1 << 1,
+            Self::Top => 1 << 2,
+            Self::Bottom => 1 << 3,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Top => 2,
+            Self::Bottom => 3,
+        }
+    }
+
+    pub fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Left),
+            1 => Some(Self::Right),
+            2 => Some(Self::Top),
+            3 => Some(Self::Bottom),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -262,6 +290,15 @@ pub enum WireMessage {
         png_data: Vec<u8>,
         auto_pin: bool,
     },
+    EnterRemoteMulti {
+        return_edge: ScreenEdge,
+        exit_edges_mask: u8,
+        normalized_pos: f64,
+    },
+    LeaveRemoteEdge {
+        exit_edge: ScreenEdge,
+        normalized_pos: f64,
+    },
     TransferManifest(TransferManifest),
     TransferChunk {
         batch_id: String,
@@ -352,6 +389,8 @@ const TAG_HID_FLAGS_CHANGED: u8 = 0x14;
 const TAG_TRANSFER_CHUNK: u8 = 0x20;
 const TAG_CLIPBOARD_IMAGE_PNG: u8 = 0x30;
 const TAG_SHARED_SCREENSHOT: u8 = 0x31;
+const TAG_ENTER_REMOTE_MULTI: u8 = 0x32;
+const TAG_LEAVE_REMOTE_EDGE: u8 = 0x33;
 
 pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, String> {
     match msg {
@@ -445,6 +484,28 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, String> {
             out.push(if *auto_pin { 1 } else { 0 });
             out.extend_from_slice(&(png_data.len() as u32).to_be_bytes());
             out.extend_from_slice(png_data);
+            Ok(out)
+        }
+        WireMessage::EnterRemoteMulti {
+            return_edge,
+            exit_edges_mask,
+            normalized_pos,
+        } => {
+            let mut out = Vec::with_capacity(11);
+            out.push(TAG_ENTER_REMOTE_MULTI);
+            out.push(return_edge.to_u8());
+            out.push(*exit_edges_mask);
+            out.extend_from_slice(&normalized_pos.to_be_bytes());
+            Ok(out)
+        }
+        WireMessage::LeaveRemoteEdge {
+            exit_edge,
+            normalized_pos,
+        } => {
+            let mut out = Vec::with_capacity(10);
+            out.push(TAG_LEAVE_REMOTE_EDGE);
+            out.push(exit_edge.to_u8());
+            out.extend_from_slice(&normalized_pos.to_be_bytes());
             Ok(out)
         }
         WireMessage::HandshakeHello(hello) => encode_json(&JsonEnvelope::HandshakeHello {
@@ -628,6 +689,26 @@ pub fn decode_wire_message(data: &[u8]) -> Result<WireMessage, String> {
             let len = r.read_u32()? as usize;
             let png_data = r.read_bytes(len)?.to_vec();
             Ok(WireMessage::SharedScreenshot { png_data, auto_pin })
+        }
+        TAG_ENTER_REMOTE_MULTI => {
+            let code = r.read_u8()?;
+            let return_edge = ScreenEdge::from_u8(code).ok_or_else(|| "非法边缘码".to_string())?;
+            let exit_edges_mask = r.read_u8()?;
+            let normalized_pos = r.read_f64()?;
+            Ok(WireMessage::EnterRemoteMulti {
+                return_edge,
+                exit_edges_mask,
+                normalized_pos,
+            })
+        }
+        TAG_LEAVE_REMOTE_EDGE => {
+            let code = r.read_u8()?;
+            let exit_edge = ScreenEdge::from_u8(code).ok_or_else(|| "非法边缘码".to_string())?;
+            let normalized_pos = r.read_f64()?;
+            Ok(WireMessage::LeaveRemoteEdge {
+                exit_edge,
+                normalized_pos,
+            })
         }
         other => Err(format!("未知协议消息标识: {other}")),
     }

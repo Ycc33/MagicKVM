@@ -18,6 +18,7 @@ pub const INJECTED_EVENT_MAGIC: usize = 0x4D4B564D;
 
 pub trait InputInjectorObserver: Send + Sync {
     fn on_cross_return_edge(&self, normalized_offset: f64);
+    fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64);
 }
 
 struct InjectorState {
@@ -25,6 +26,8 @@ struct InjectorState {
     remote_platform: PeerPlatform,
     smart_modifier_mapping: bool,
     return_edge: ScreenEdge,
+    exit_edges_mask: u8,
+    is_multi_protocol: bool,
     cursor_x: f64,
     cursor_y: f64,
     wheel_rem_x: f64,
@@ -49,6 +52,8 @@ impl InputInjector {
                 remote_platform: PeerPlatform::Macos,
                 smart_modifier_mapping: true,
                 return_edge: ScreenEdge::Left,
+                exit_edges_mask: ScreenEdge::Left.bit_mask(),
+                is_multi_protocol: false,
                 cursor_x: 0.0,
                 cursor_y: 0.0,
                 wheel_rem_x: 0.0,
@@ -68,14 +73,40 @@ impl InputInjector {
     }
 
     pub fn begin_remote_session(&self, return_edge: ScreenEdge, normalized_offset: f64) {
+        self.begin_remote_session_ex(return_edge, return_edge.bit_mask(), false, normalized_offset);
+    }
+
+    pub fn begin_remote_session_multi(
+        &self,
+        return_edge: ScreenEdge,
+        exit_edges_mask: u8,
+        normalized_offset: f64,
+    ) {
+        self.begin_remote_session_ex(
+            return_edge,
+            exit_edges_mask | return_edge.bit_mask(),
+            true,
+            normalized_offset,
+        );
+    }
+
+    fn begin_remote_session_ex(
+        &self,
+        return_edge: ScreenEdge,
+        exit_edges_mask: u8,
+        is_multi_protocol: bool,
+        normalized_offset: f64,
+    ) {
         let bounds = self.display.virtual_bounds();
-        let (sx, sy) = entry_point(return_edge, normalized_offset, bounds, 4.0);
+        let (sx, sy) = entry_point(return_edge, normalized_offset, bounds, 12.0);
         let (cx, cy) = self.display.clamp_to_virtual(sx, sy);
 
         {
             let mut st = self.state.lock().unwrap();
             st.is_receiving = true;
             st.return_edge = return_edge;
+            st.exit_edges_mask = exit_edges_mask;
+            st.is_multi_protocol = is_multi_protocol;
             st.cursor_x = cx;
             st.cursor_y = cy;
             st.wheel_rem_x = 0.0;
@@ -129,10 +160,24 @@ impl InputInjector {
             let cand_y = st.cursor_y + dy;
             let bounds = self.display.virtual_bounds();
             if st.pressed_buttons.is_empty() {
-                if let Some(norm) =
-                    check_edge_crossing(cand_x, cand_y, dx, dy, bounds, st.return_edge, 1.0)
-                {
-                    (cand_x, cand_y, Some(norm))
+                let mut crossed_res: Option<(ScreenEdge, bool, f64)> = None;
+                for edge in [
+                    ScreenEdge::Left,
+                    ScreenEdge::Right,
+                    ScreenEdge::Top,
+                    ScreenEdge::Bottom,
+                ] {
+                    if (st.exit_edges_mask & edge.bit_mask()) != 0 {
+                        if let Some(norm) =
+                            check_edge_crossing(cand_x, cand_y, dx, dy, bounds, edge, 1.0)
+                        {
+                            crossed_res = Some((edge, st.is_multi_protocol, norm));
+                            break;
+                        }
+                    }
+                }
+                if let Some(res) = crossed_res {
+                    (cand_x, cand_y, Some(res))
                 } else {
                     let (cx, cy) = self.display.clamp_to_virtual(cand_x, cand_y);
                     st.cursor_x = cx;
@@ -147,9 +192,13 @@ impl InputInjector {
             }
         };
 
-        if let Some(norm) = crossed {
+        if let Some((exit_edge, is_multi, norm)) = crossed {
             self.end_remote_session();
-            self.observer.on_cross_return_edge(norm);
+            if is_multi {
+                self.observer.on_cross_exit_edge(exit_edge, norm);
+            } else {
+                self.observer.on_cross_return_edge(norm);
+            }
             return;
         }
 

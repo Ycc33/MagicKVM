@@ -5,7 +5,7 @@ import MagicKVMCore
 
 @MainActor
 public protocol InputInjectorDelegate: AnyObject {
-    func inputInjector(_ injector: InputInjector, didCrossReturnEdge normalizedOffset: Double)
+    func inputInjector(_ injector: InputInjector, didCrossExitEdge edge: ScreenEdge, isMultiProtocol: Bool, normalizedOffset: Double)
 }
 
 /// 在被控端独立 .userInteractive 队列上高速还原远端键鼠事件：
@@ -47,6 +47,8 @@ public final class InputInjector: @unchecked Sendable {
 
     // 以下状态仅在 queue 上读写
     private var returnEdge: ScreenEdge = .left
+    private var exitEdgesMask: UInt8 = ScreenEdge.left.bitMask
+    private var isMultiProtocol: Bool = false
     private var cursorPoint: CGPoint = .zero
     private var pressedButtons: Set<UInt8> = []
     private var pressedKeys: Set<UInt16> = []
@@ -61,7 +63,12 @@ public final class InputInjector: @unchecked Sendable {
         DisplayGeometry.configureZeroEventSuppression(extraSource: source)
     }
 
-    public func beginRemoteSession(returnEdge: ScreenEdge, normalizedOffset: Double) {
+    public func beginRemoteSession(
+        returnEdge: ScreenEdge,
+        exitEdgesMask: UInt8? = nil,
+        isMultiProtocol: Bool = false,
+        normalizedOffset: Double
+    ) {
         moveLock.withLock {
             pendingDX = 0
             pendingDY = 0
@@ -73,6 +80,8 @@ public final class InputInjector: @unchecked Sendable {
 
         queue.async { [self] in
             self.returnEdge = returnEdge
+            self.exitEdgesMask = (exitEdgesMask ?? returnEdge.bitMask) | returnEdge.bitMask
+            self.isMultiProtocol = isMultiProtocol
             let bounds = self.displayGeometry.unionDisplayBounds
             let startPoint = ScreenGeometry.entryPoint(
                 on: returnEdge,
@@ -205,29 +214,41 @@ public final class InputInjector: @unchecked Sendable {
         let candidate = CGPoint(x: cursorPoint.x + dx, y: cursorPoint.y + dy)
         let unionBounds = displayGeometry.unionDisplayBounds
 
-        // 仅当未按住鼠标拖拽时才允许穿越返回边缘切回控制端
-        if pressedButtons.isEmpty,
-           let normalized = ScreenGeometry.checkEdgeCrossing(
-               point: candidate,
-               delta: CGVector(dx: dx, dy: dy),
-               bounds: unionBounds,
-               activeEdge: returnEdge,
-               tolerance: 1.0
-           ) {
-            stateLock.withLock {
-                _isReceivingRemoteControl = false
+        // 仅当未按住鼠标拖拽时才允许穿越置位边缘切出（返回控制端或接力下一台设备）
+        if pressedButtons.isEmpty {
+            var hitEdge: ScreenEdge?
+            var hitNormalized: Double = 0.5
+            for edge in ScreenEdge.allCases where (exitEdgesMask & edge.bitMask) != 0 {
+                if let normalized = ScreenGeometry.checkEdgeCrossing(
+                    point: candidate,
+                    delta: CGVector(dx: dx, dy: dy),
+                    bounds: unionBounds,
+                    activeEdge: edge,
+                    tolerance: 1.0
+                ) {
+                    hitEdge = edge
+                    hitNormalized = normalized
+                    break
+                }
             }
-            moveLock.withLock {
-                pendingDX = 0
-                pendingDY = 0
-                isMoveScheduled = false
+            if let crossed = hitEdge {
+                let multiFlag = self.isMultiProtocol
+                stateLock.withLock {
+                    _isReceivingRemoteControl = false
+                }
+                moveLock.withLock {
+                    pendingDX = 0
+                    pendingDY = 0
+                    isMoveScheduled = false
+                }
+                releaseAllHeldInputsOnQueue()
+                let normVal = hitNormalized
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.delegate?.inputInjector(self, didCrossExitEdge: crossed, isMultiProtocol: multiFlag, normalizedOffset: normVal)
+                }
+                return
             }
-            releaseAllHeldInputsOnQueue()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.delegate?.inputInjector(self, didCrossReturnEdge: normalized)
-            }
-            return
         }
 
         cursorPoint = displayGeometry.clampToActiveDisplays(candidate)

@@ -97,4 +97,27 @@ fn test_rust_keymap_and_geometry() {
     let enc = encode_wire_message(&shot).unwrap();
     assert_eq!(enc[0], 0x31);
     assert_eq!(decode_wire_message(&enc).unwrap(), shot);
+
+    // 协议 v2 多端路由帧编解码测试 (Tag 0x32 / 0x33 & ScreenEdge bit_mask)
+    let mask = ScreenEdge::Left.bit_mask() | ScreenEdge::Right.bit_mask() | ScreenEdge::Bottom.bit_mask();
+    assert_eq!(mask, 0b1011);
+
+    let enter_multi = WireMessage::EnterRemoteMulti {
+        return_edge: ScreenEdge::Left,
+        exit_edges_mask: mask,
+        normalized_pos: 0.625,
+    };
+    let enc_enter = encode_wire_message(&enter_multi).unwrap();
+    assert_eq!(enc_enter[0], 0x32);
+    assert_eq!(enc_enter.len(), 11);
+    assert_eq!(decode_wire_message(&enc_enter).unwrap(), enter_multi);
+
+    let leave_edge = WireMessage::LeaveRemoteEdge {
+        exit_edge: ScreenEdge::Right,
+        normalized_pos: 0.25,
+    };
+    let enc_leave = encode_wire_message(&leave_edge).unwrap();
+    assert_eq!(enc_leave[0], 0x33);
+    assert_eq!(enc_leave.len(), 10);
+    assert_eq!(decode_wire_message(&enc_leave).unwrap(), leave_edge);
 }

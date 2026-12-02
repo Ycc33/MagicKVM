@@ -62,10 +62,11 @@ public struct StatusMenuView: View {
                 .tint(.orange)
             }
 
-            if case .connected(_, let peerName, let remotePlatform, _) = coordinator.sessionState {
-                Text("对端设备：\(peerName) (\(remotePlatform.displayName)) · 方位 \(coordinator.edgeTowardsPeer.displayName)")
+            if !coordinator.connectedPeers.isEmpty {
+                Text("已连接 \(coordinator.connectedPeers.count) 台设备：\(coordinator.connectedPeers.map(\.deviceName).joined(separator: "、"))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
 
                 HStack {
                     Button("发送文件…") {
@@ -78,7 +79,7 @@ public struct StatusMenuView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button("断开连接") {
+                Button("全部断开连接") {
                     coordinator.disconnect()
                 }
                 .buttonStyle(.bordered)

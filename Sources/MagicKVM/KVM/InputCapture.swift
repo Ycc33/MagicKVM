@@ -6,11 +6,11 @@ import MagicKVMCore
 
 @MainActor
 public protocol InputCaptureDelegate: AnyObject {
-    func inputCaptureDidCrossToRemote(normalizedOffset: Double)
+    func inputCaptureDidCrossToRemote(edge: ScreenEdge, normalizedOffset: Double)
     func inputCaptureDidTriggerEmergencyReturn()
     func inputCaptureDidTriggerScreenshot()
     func inputCapture(_ capture: InputCapture, didSendRemoteHID message: WireMessage)
-    func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover isNearEdge: Bool)
+    func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, isNearEdge: Bool)
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
 }
 
@@ -66,7 +66,24 @@ public final class InputCapture: @unchecked Sendable {
 
     public var edgeTowardsPeer: ScreenEdge {
         get { stateLock.withLock { _edgeTowardsPeer } }
-        set { stateLock.withLock { _edgeTowardsPeer = newValue } }
+        set {
+            stateLock.withLock {
+                _edgeTowardsPeer = newValue
+                if _activeLocalEdgesMask == 0 {
+                    _activeLocalEdgesMask = newValue.bitMask
+                }
+            }
+        }
+    }
+
+    public var activeLocalEdgesMask: UInt8 {
+        get { stateLock.withLock { _activeLocalEdgesMask } }
+        set { stateLock.withLock { _activeLocalEdgesMask = newValue } }
+    }
+
+    public var edgeTolerance: CGFloat {
+        get { stateLock.withLock { _edgeTolerance } }
+        set { stateLock.withLock { _edgeTolerance = max(0.5, min(12.0, newValue)) } }
     }
 
     public var isEdgeDropEnabled: Bool {
@@ -77,6 +94,11 @@ public final class InputCapture: @unchecked Sendable {
     public var isF1ScreenshotEnabled: Bool {
         get { stateLock.withLock { _isF1ScreenshotEnabled } }
         set { stateLock.withLock { _isF1ScreenshotEnabled = newValue } }
+    }
+
+    public var isCmdShiftAScreenshotEnabled: Bool {
+        get { stateLock.withLock { _isCmdShiftAScreenshotEnabled } }
+        set { stateLock.withLock { _isCmdShiftAScreenshotEnabled = newValue } }
     }
 
     public var isControllingRemote: Bool {
@@ -96,8 +118,11 @@ public final class InputCapture: @unchecked Sendable {
     private var _isControllingRemote: Bool = false
     private var _isBeingControlledByRemote: Bool = false
     private var _edgeTowardsPeer: ScreenEdge = .right
+    private var _activeLocalEdgesMask: UInt8 = ScreenEdge.right.bitMask
+    private var _edgeTolerance: CGFloat = 1.5
     private var _isEdgeDropEnabled: Bool = true
     private var _isF1ScreenshotEnabled: Bool = false
+    private var _isCmdShiftAScreenshotEnabled: Bool = false
     private var _parkPoint: CGPoint = .zero
     private var _remoteButtonMask: UInt8 = 0
     private var _onDirectHIDSend: (@Sendable (WireMessage) -> Void)?
@@ -119,7 +144,7 @@ public final class InputCapture: @unchecked Sendable {
     // 拖拽监测状态（仅主线程读写）
     private var lastDragChangeCount: Int = -1
     private var isDraggingLocalFiles: Bool = false
-    private var isDropPanelShowing: Bool = false
+    private var activeDropEdge: ScreenEdge?
 
     public init(displayGeometry: DisplayGeometry) {
         self.displayGeometry = displayGeometry
@@ -470,17 +495,23 @@ public final class InputCapture: @unchecked Sendable {
         if type == .keyDown {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            let f1Enabled = stateLock.withLock { _isF1ScreenshotEnabled }
+            let (f1Enabled, cmdShiftEnabled) = stateLock.withLock { (_isF1ScreenshotEnabled, _isCmdShiftAScreenshotEnabled) }
             let isCtrlOptA = keyCode == 0
                 && flags.contains(.maskControl)
                 && flags.contains(.maskAlternate)
                 && !flags.contains(.maskCommand)
+            let isCmdShiftA = cmdShiftEnabled
+                && keyCode == 0
+                && flags.contains(.maskCommand)
+                && flags.contains(.maskShift)
+                && !flags.contains(.maskControl)
+                && !flags.contains(.maskAlternate)
             let isPlainF1 = f1Enabled
                 && keyCode == 122
                 && !flags.contains(.maskControl)
                 && !flags.contains(.maskAlternate)
                 && !flags.contains(.maskCommand)
-            if isCtrlOptA || isPlainF1 {
+            if isCtrlOptA || isCmdShiftA || isPlainF1 {
                 Task { @MainActor [weak self] in
                     self?.delegate?.inputCaptureDidTriggerScreenshot()
                 }
@@ -488,8 +519,8 @@ public final class InputCapture: @unchecked Sendable {
             }
         }
 
-        let (connected, dropEnabled, edge) = stateLock.withLock {
-            (_isConnected, _isEdgeDropEnabled, _edgeTowardsPeer)
+        let (connected, dropEnabled, edgesMask, tol) = stateLock.withLock {
+            (_isConnected, _isEdgeDropEnabled, _activeLocalEdgesMask, _edgeTolerance)
         }
         guard connected else { return Unmanaged.passUnretained(event) }
 
@@ -507,7 +538,7 @@ public final class InputCapture: @unchecked Sendable {
             if dropEnabled {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if self.isDraggingLocalFiles || self.isDropPanelShowing {
+                    if self.isDraggingLocalFiles || self.activeDropEdge != nil {
                         self.resetDragState()
                         self.delegate?.inputCaptureDidEndFileDrag(self)
                     }
@@ -516,17 +547,27 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved:
+            guard edgesMask != 0 else { return Unmanaged.passUnretained(event) }
             let loc = event.location
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
             let bounds = displayGeometry.unionDisplayBounds
-            if let normalized = ScreenGeometry.checkEdgeCrossing(
-                point: loc,
-                delta: CGVector(dx: dx, dy: dy),
-                bounds: bounds,
-                activeEdge: edge,
-                tolerance: 1.5
-            ) {
+            var crossedEdge: ScreenEdge?
+            var crossedNormalized: Double = 0.5
+            for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
+                if let normalized = ScreenGeometry.checkEdgeCrossing(
+                    point: loc,
+                    delta: CGVector(dx: dx, dy: dy),
+                    bounds: bounds,
+                    activeEdge: edge,
+                    tolerance: tol
+                ) {
+                    crossedEdge = edge
+                    crossedNormalized = normalized
+                    break
+                }
+            }
+            if let hitEdge = crossedEdge {
                 let mainBounds = displayGeometry.mainDisplayBounds
                 let parkPt = Self.computeParkPoint(in: mainBounds)
                 let entered = stateLock.withLock { () -> Bool in
@@ -542,8 +583,9 @@ public final class InputCapture: @unchecked Sendable {
                     DisplayGeometry.configureZeroEventSuppression()
                     CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
                     CGWarpMouseCursorPosition(parkPt)
+                    let normVal = crossedNormalized
                     Task { @MainActor [weak self] in
-                        self?.delegate?.inputCaptureDidCrossToRemote(normalizedOffset: normalized)
+                        self?.delegate?.inputCaptureDidCrossToRemote(edge: hitEdge, normalizedOffset: normVal)
                     }
                     return nil
                 }
@@ -709,25 +751,29 @@ public final class InputCapture: @unchecked Sendable {
         guard isDraggingLocalFiles else { return }
 
         let bounds = displayGeometry.unionDisplayBounds
-        if !isDropPanelShowing {
-            if ScreenGeometry.isNearEdge(
+        let edgesMask = activeLocalEdgesMask
+        if let active = activeDropEdge {
+            if (edgesMask & active.bitMask) == 0 || !ScreenGeometry.isNearEdge(
                 point: point,
                 bounds: bounds,
-                edge: edgeTowardsPeer,
-                threshold: Self.edgeShowThreshold
-            ) {
-                isDropPanelShowing = true
-                delegate?.inputCapture(self, didUpdateEdgeDragHover: true)
-            }
-        } else {
-            if !ScreenGeometry.isNearEdge(
-                point: point,
-                bounds: bounds,
-                edge: edgeTowardsPeer,
+                edge: active,
                 threshold: Self.edgeHideThreshold
             ) {
-                isDropPanelShowing = false
-                delegate?.inputCapture(self, didUpdateEdgeDragHover: false)
+                activeDropEdge = nil
+                delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, isNearEdge: false)
+            }
+        } else {
+            for candidateEdge in ScreenEdge.allCases where (edgesMask & candidateEdge.bitMask) != 0 {
+                if ScreenGeometry.isNearEdge(
+                    point: point,
+                    bounds: bounds,
+                    edge: candidateEdge,
+                    threshold: Self.edgeShowThreshold
+                ) {
+                    activeDropEdge = candidateEdge
+                    delegate?.inputCapture(self, didUpdateEdgeDragHover: candidateEdge, isNearEdge: true)
+                    break
+                }
             }
         }
     }
@@ -735,9 +781,9 @@ public final class InputCapture: @unchecked Sendable {
     @MainActor
     private func resetDragState() {
         isDraggingLocalFiles = false
-        if isDropPanelShowing {
-            isDropPanelShowing = false
-            delegate?.inputCapture(self, didUpdateEdgeDragHover: false)
+        if activeDropEdge != nil {
+            activeDropEdge = nil
+            delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, isNearEdge: false)
         }
     }
 

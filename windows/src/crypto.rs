@@ -250,7 +250,7 @@ impl SessionCrypto {
         );
         let sig = self.local_identity.signing_key.sign(&transcript);
         HandshakeHello {
-            protocol_version: 1,
+            protocol_version: 2,
             device_id: self.local_identity.device_id.clone(),
             device_name: self.local_identity.device_name.clone(),
             platform: self.local_identity.platform,
