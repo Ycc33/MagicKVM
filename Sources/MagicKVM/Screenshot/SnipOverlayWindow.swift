@@ -11,15 +11,41 @@ public enum SnipActionResult {
     case cancelled
 }
 
-/// Snipaste 风格全屏冻屏框选与标注覆盖面板（.nonactivatingPanel 确保结束截图绝不唤起后台主窗口）
+/// 全屏冻屏框选与标注覆盖面板（.nonactivatingPanel 确保结束截图绝不唤起后台主窗口，GPU 静态底图 + .none 动画彻底消除闪屏抖动）
 @MainActor
 public final class SnipOverlayWindow: NSPanel {
+    private let captured: CapturedScreen
+    private let backdropView: NSView
     private let canvasView: SnipCanvasView
     private var completion: ((SnipActionResult) -> Void)?
 
     public init(captured: CapturedScreen, canShareToPeer: Bool, onComplete: @escaping (SnipActionResult) -> Void) {
+        self.captured = captured
         self.completion = onComplete
-        self.canvasView = SnipCanvasView(captured: captured, canShareToPeer: canShareToPeer)
+
+        let localBounds = NSRect(origin: .zero, size: captured.screenFrame.size)
+        let rootView = NSView(frame: localBounds)
+        rootView.wantsLayer = true
+
+        let backdrop = NSView(frame: localBounds)
+        backdrop.wantsLayer = true
+        backdrop.layer = CALayer()
+        backdrop.layer?.contents = captured.cgImage
+        backdrop.layer?.contentsScale = captured.backingScaleFactor
+        backdrop.layer?.contentsGravity = .resize
+        backdrop.layer?.magnificationFilter = .nearest
+        backdrop.layer?.minificationFilter = .nearest
+        backdrop.layer?.isOpaque = true
+        backdrop.autoresizingMask = [.width, .height]
+        self.backdropView = backdrop
+
+        let canvas = SnipCanvasView(captured: captured, canShareToPeer: canShareToPeer)
+        canvas.frame = localBounds
+        canvas.autoresizingMask = [.width, .height]
+        self.canvasView = canvas
+
+        rootView.addSubview(backdrop)
+        rootView.addSubview(canvas)
 
         super.init(
             contentRect: captured.screenFrame,
@@ -28,17 +54,18 @@ public final class SnipOverlayWindow: NSPanel {
             defer: false
         )
 
-        isFloatingPanel = true
+        isFloatingPanel = false
+        animationBehavior = .none
         becomesKeyOnlyIfNeeded = false
-        isOpaque = true
-        backgroundColor = .black
+        isOpaque = false
+        backgroundColor = .clear
         level = .screenSaver
         hasShadow = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         acceptsMouseMovedEvents = true
         hidesOnDeactivate = false
 
-        contentView = canvasView
+        contentView = rootView
         canvasView.onFinish = { [weak self] result in
             guard let self else { return }
             let cb = self.completion
@@ -52,6 +79,9 @@ public final class SnipOverlayWindow: NSPanel {
     public override var canBecomeMain: Bool { false }
 
     public func present() {
+        setFrame(captured.screenFrame, display: true)
+        contentView?.layoutSubtreeIfNeeded()
+        display()
         orderFrontRegardless()
         makeKey()
         makeFirstResponder(canvasView)
@@ -67,7 +97,7 @@ private enum DragMode {
     case erasing
 }
 
-/// 带悬停亮底的 Snipaste 风格紧凑图标按钮
+/// 带悬停亮底的紧凑图标按钮
 private final class SnipToolbarIconButton: NSButton {
     var isActiveTool: Bool = false {
         didSet { updateHighlight() }
@@ -180,10 +210,22 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     init(captured: CapturedScreen, canShareToPeer: Bool) {
         self.captured = captured
         self.canShareToPeer = canShareToPeer
+        let mouseLoc = NSEvent.mouseLocation
+        let initialPt = CGPoint(
+            x: mouseLoc.x - captured.screenFrame.origin.x,
+            y: mouseLoc.y - captured.screenFrame.origin.y
+        )
+        if CGRect(origin: .zero, size: captured.screenFrame.size).contains(initialPt) {
+            self.hoverPoint = initialPt
+        }
         super.init(frame: NSRect(origin: .zero, size: captured.screenFrame.size))
         wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
         setupToolbars()
     }
+
+    override var isOpaque: Bool { false }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -474,18 +516,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         mutate()
     }
 
-    // MARK: - 绘制画面
+    // MARK: - 绘制画面（静态冻结图由底层 GPU CALayer 承载，此处仅重绘透明遮罩、选区、标注与放大镜）
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // 1. 1:1 像素对齐无插值绘制冻结截图
-        ctx.saveGState()
-        ctx.interpolationQuality = .none
-        ctx.draw(captured.cgImage, in: bounds)
-        ctx.restoreGState()
-
-        // 2. 暗色遮罩（选区内部保持原亮）
+        // 1. 暗色遮罩（选区内部保持完全透明，直接透出底层 GPU 1:1 冻结画面）
         ctx.saveGState()
         ctx.setFillColor(NSColor.black.withAlphaComponent(0.48).cgColor)
         if let sel = selectionRect, sel.width > 0, sel.height > 0 {

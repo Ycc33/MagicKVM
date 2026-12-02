@@ -569,8 +569,8 @@ public final class AppCoordinator: ObservableObject {
         ScreenCapturer.requestScreenCapturePermission()
     }
 
-    public func beginScreenshotCapture() {
-        let excluded = excludedCaptureWindowNumbersProvider?() ?? []
+    public func beginScreenshotCapture(excludeAppWindows: Bool = false) {
+        let excluded = excludeAppWindows ? (excludedCaptureWindowNumbersProvider?() ?? []) : []
         screenshotManager.beginCapture(excludingWindowNumbers: excluded)
     }
 

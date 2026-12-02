@@ -306,7 +306,7 @@ unsafe fn build_controls(
 
     // ========== Tab 1: 截图标注与保存 ==========
     let mut tab1: Vec<HWND> = Vec::new();
-    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "Snipaste 风格高清截图标注与桌面贴图", 18, 94, 916, 230, BS_GROUPBOX as u32, 0, font_bold));
+    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "1:1 高清截图标注与桌面贴图", 18, 94, 916, 230, BS_GROUPBOX as u32, 0, font_bold));
     tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "立即区域截图 (Ctrl+Alt+A)", 38, 128, 200, 34, BS_PUSHBUTTON as u32, ID_BTN_SNIP, font_bold));
     let btn_close_pins = create_ctrl(hwnd, hmod, "BUTTON", "关闭全部贴图 (0)", 254, 128, 160, 34, BS_PUSHBUTTON as u32, ID_BTN_CLOSE_PINS, font);
     tab1.push(btn_close_pins);

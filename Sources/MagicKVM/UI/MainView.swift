@@ -136,7 +136,7 @@ public struct MainView: View {
             Spacer()
 
             Button("立即截图 (⌃⌥A)") {
-                coordinator.beginScreenshotCapture()
+                coordinator.beginScreenshotCapture(excludeAppWindows: true)
             }
             .buttonStyle(.bordered)
 
@@ -197,7 +197,7 @@ public struct MainView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("截图需要「屏幕录制」权限")
                     .font(.headline)
-                Text("使用 Snipaste 风格无损区域截图、标注与局域网贴图共享前，请允许屏幕录制权限。")
+                Text("使用高清无损区域截图、标注与局域网贴图共享前，请允许屏幕录制权限。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -298,11 +298,11 @@ public struct MainView: View {
             GroupBox {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Label("Snipaste 风格 1:1 高清截图标注与局域网共享", systemImage: "camera.viewfinder")
+                        Label("1:1 高清截图标注与局域网共享", systemImage: "camera.viewfinder")
                             .font(.headline)
                         Spacer()
                         Button("立即区域截图 (⌃⌥A)") {
-                            coordinator.beginScreenshotCapture()
+                            coordinator.beginScreenshotCapture(excludeAppWindows: true)
                         }
                         .buttonStyle(.borderedProminent)
 
