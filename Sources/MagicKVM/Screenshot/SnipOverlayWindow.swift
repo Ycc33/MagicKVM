@@ -79,6 +79,14 @@ public final class SnipOverlayWindow: NSPanel {
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { false }
 
+    public override func sendEvent(_ event: NSEvent) {
+        // 输入文字或处于文字工具时，拦截全局滚轮事件优先调节字号，避免被 NSTextField / NSTextView 吞掉
+        if event.type == .scrollWheel, canvasView.handleScrollWheelIfNeeded(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
+
     public func present() {
         setFrame(captured.screenFrame, display: true)
         contentView?.layoutSubtreeIfNeeded()
@@ -211,6 +219,8 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var activeArrowHasHead: Bool = true
     private var activeColor: AnnotationColorPreset = AnnotationColorPreset.presets[0]
     private var activeLineWidth: CGFloat = 4.0
+    private var activeTextFontSize: CGFloat = 18.0
+    private var pendingScrollDeltaY: CGFloat = 0
     private var lastDraftRawPoint: CGPoint = .zero
 
     // 光标放大镜位置与智能窗口自动捕获状态
@@ -220,6 +230,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var pendingClickAnchor: CGPoint = .zero
     private var activeTextField: NSTextField?
     private var activeTextPosition: CGPoint = .zero
+    private var activeTextClickPoint: CGPoint = .zero
 
     // 主图标栏 + 二级属性栏
     private let toolbarContainer = NSView()
@@ -235,6 +246,8 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var shapeDividerView: NSView?
     private var arrowModeButtons: [SnipToolbarIconButton] = []
     private var arrowDividerView: NSView?
+    private var textSizeLabel: NSTextField?
+    private var textSizeDividerView: NSView?
     private var colorButtons: [NSButton] = []
     private var widthButtons: [SnipToolbarIconButton] = []
 
@@ -966,6 +979,23 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         self.arrowDividerView = aDiv
         row.addArrangedSubview(aDiv)
 
+        // 文字字号指示标签（仅选中文字工具时显示，提示滚轮实时缩放字号）
+        let sizeBadge = NSTextField(labelWithString: "18 pt")
+        sizeBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        sizeBadge.textColor = .white
+        sizeBadge.alignment = .center
+        sizeBadge.wantsLayer = true
+        sizeBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        sizeBadge.layer?.cornerRadius = 4
+        sizeBadge.toolTip = "滚动鼠标滚轮实时调节文字大小（12–96 pt）"
+        sizeBadge.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        self.textSizeLabel = sizeBadge
+        row.addArrangedSubview(sizeBadge)
+
+        let tDiv = makeSeparator()
+        self.textSizeDividerView = tDiv
+        row.addArrangedSubview(tDiv)
+
         // 3 档粗细圆点
         let dotSizes: [(CGFloat, String)] = [(6, "细"), (10, "中"), (15, "粗")]
         for (idx, pair) in dotSizes.enumerated() {
@@ -1162,6 +1192,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         }
         arrowDividerView?.isHidden = !isArrowActive
 
+        let isTextActive = (activeTool == .text)
+        textSizeLabel?.isHidden = !isTextActive
+        textSizeDividerView?.isHidden = !isTextActive
+        textSizeLabel?.stringValue = "\(Int(activeTextFontSize.rounded())) pt"
+
         for (idx, btn) in colorButtons.enumerated() {
             let selected = AnnotationColorPreset.presets[idx] == activeColor
             btn.layer?.borderWidth = selected ? 2.0 : 1.0
@@ -1239,6 +1274,16 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     @objc private func onSelectColor(_ sender: NSButton) {
         guard sender.tag >= 0, sender.tag < AnnotationColorPreset.presets.count else { return }
         activeColor = AnnotationColorPreset.presets[sender.tag]
+        if let field = activeTextField {
+            field.textColor = activeColor.nsColor
+            if let tv = window?.fieldEditor(false, for: field) as? NSTextView {
+                tv.textColor = activeColor.nsColor
+                tv.insertionPointColor = activeColor.nsColor
+                var typing = tv.typingAttributes
+                typing[.foregroundColor] = activeColor.nsColor
+                tv.typingAttributes = typing
+            }
+        }
         refreshToolbarState()
     }
 
@@ -1246,6 +1291,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let widths: [CGFloat] = [2.0, 4.0, 7.5]
         guard sender.tag >= 0, sender.tag < widths.count else { return }
         activeLineWidth = widths[sender.tag]
+        if activeTool == .text || activeTextField != nil {
+            let textPresets: [CGFloat] = [16.0, 22.0, 32.0]
+            applyTextFontSize(textPresets[sender.tag])
+            return
+        }
         refreshToolbarState()
     }
 
@@ -1273,23 +1323,95 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    // MARK: - 文字批注输入
+    // MARK: - 文字批注输入与滚轮字号调节
+
+    func handleScrollWheelIfNeeded(_ event: NSEvent) -> Bool {
+        guard activeTool == .text || activeTextField != nil else {
+            return false
+        }
+        var steps = 0
+        if event.hasPreciseScrollingDeltas {
+            pendingScrollDeltaY += event.scrollingDeltaY
+            let threshold: CGFloat = 12.0
+            while pendingScrollDeltaY >= threshold {
+                steps += 1
+                pendingScrollDeltaY -= threshold
+            }
+            while pendingScrollDeltaY <= -threshold {
+                steps -= 1
+                pendingScrollDeltaY += threshold
+            }
+        } else {
+            let dy = event.scrollingDeltaY
+            if dy > 0 {
+                steps = max(1, Int(dy.rounded()))
+            } else if dy < 0 {
+                steps = min(-1, Int(dy.rounded()))
+            }
+        }
+        if steps != 0 {
+            let nextSize = ScreenshotGeometry.adjustedTextFontSize(current: activeTextFontSize, steps: steps)
+            applyTextFontSize(nextSize)
+        }
+        return true
+    }
+
+    private func applyTextFontSize(_ newSize: CGFloat) {
+        activeTextFontSize = newSize
+        if let field = activeTextField {
+            let font = NSFont.systemFont(ofSize: newSize, weight: .semibold)
+            field.font = font
+            if let tv = window?.fieldEditor(false, for: field) as? NSTextView {
+                tv.font = font
+                var typing = tv.typingAttributes
+                typing[.font] = font
+                typing[.foregroundColor] = activeColor.nsColor
+                tv.typingAttributes = typing
+            }
+            updateActiveTextFieldFrame()
+        }
+        refreshToolbarState()
+        if let sel = selectionRect {
+            layoutToolbars(around: sel)
+        }
+    }
+
+    private func updateActiveTextFieldFrame() {
+        guard let field = activeTextField else { return }
+        let fontSize = activeTextFontSize
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let sample = field.stringValue.isEmpty ? (field.placeholderString ?? "输入文字") : field.stringValue
+        let textW = (sample as NSString).size(withAttributes: [.font: font]).width
+        let h = max(30, ceil(fontSize * 1.45) + 10)
+        let x = min(max(4, activeTextClickPoint.x), max(4, bounds.width - 140))
+        let maxAvailW = max(140, bounds.width - x - 8)
+        let w = min(maxAvailW, max(240, ceil(textW + fontSize * 1.6 + 36)))
+        var y = activeTextClickPoint.y - h * 0.5
+        y = min(max(4, y), max(4, bounds.height - h - 4))
+        field.frame = NSRect(x: x, y: y, width: w, height: h)
+        activeTextPosition = CGPoint(x: x + 4, y: y + 4)
+    }
 
     private func beginTextInput(at point: CGPoint) {
         commitActiveTextField()
-        let fontSize = max(14, activeLineWidth * 3.8)
-        let field = NSTextField(frame: NSRect(x: point.x, y: point.y - 12, width: 220, height: 28))
+        activeTextClickPoint = point
+        let font = NSFont.systemFont(ofSize: activeTextFontSize, weight: .semibold)
+        let field = NSTextField(frame: NSRect(x: point.x, y: point.y - 16, width: 260, height: 32))
         field.isBordered = true
         field.bezelStyle = .roundedBezel
         field.backgroundColor = NSColor.black.withAlphaComponent(0.78)
         field.textColor = activeColor.nsColor
-        field.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-        field.placeholderString = "输入文字，回车确认"
+        field.font = font
+        field.placeholderString = "输入文字（滚轮调字号，回车确认）"
         field.delegate = self
         addSubview(field)
-        window?.makeFirstResponder(field)
         activeTextField = field
-        activeTextPosition = CGPoint(x: point.x, y: point.y - 8)
+        updateActiveTextFieldFrame()
+        window?.makeFirstResponder(field)
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        updateActiveTextFieldFrame()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -1309,7 +1431,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private func commitActiveTextField() {
         guard let field = activeTextField else { return }
         let text = field.stringValue.trimmingCharacters(in: .newlines)
-        let fontSize = field.font?.pointSize ?? 16
+        let fontSize = activeTextFontSize
         field.removeFromSuperview()
         activeTextField = nil
         window?.makeFirstResponder(self)

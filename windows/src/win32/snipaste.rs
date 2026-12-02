@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TrackPopupMenu, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
     IDC_CROSS, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
-    SWP_NOMOVE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
+    SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_BORDER, WS_CHILD,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, HTCAPTION,
@@ -97,6 +97,7 @@ struct ToolbarButtonRect {
 enum ToolbarAction {
     Tool(WinTool),
     ArrowHead(bool),
+    TextSizeBadge,
     Color(usize),
     Width(usize),
     Undo,
@@ -125,6 +126,7 @@ struct SnipOverlayState {
     arrow_has_head: bool,
     color_idx: usize,
     width_idx: usize,
+    text_font_px: i32,
     annotations: Vec<WinAnnotation>,
     undo_history: Vec<Vec<WinAnnotation>>,
     redo_history: Vec<Vec<WinAnnotation>>,
@@ -137,6 +139,7 @@ struct SnipOverlayState {
     toolbar_rect: RECT,
     secondary_rect: Option<RECT>,
     text_edit_hwnd: HWND,
+    text_edit_font: HGDIOBJ,
     text_anchor_x: i32,
     text_anchor_y: i32,
     callbacks: SnipCallbacks,
@@ -200,6 +203,7 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         arrow_has_head: true,
         color_idx: 0,
         width_idx: 1,
+        text_font_px: 20,
         annotations: Vec::new(),
         undo_history: Vec::new(),
         redo_history: Vec::new(),
@@ -212,6 +216,7 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         toolbar_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         secondary_rect: None,
         text_edit_hwnd: std::ptr::null_mut(),
+        text_edit_font: std::ptr::null_mut(),
         text_anchor_x: 0,
         text_anchor_y: 0,
         callbacks,
@@ -599,6 +604,34 @@ unsafe extern "system" fn snip_wnd_proc(
             }
             0
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            let step = if delta > 0 { 2 } else if delta < 0 { -2 } else { 0 };
+            if step != 0 {
+                let need_repaint = {
+                    let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                    let mut guard = cell.lock().unwrap();
+                    if let Some((_, st)) = guard.as_mut() {
+                        if st.active_tool == WinTool::Text || !st.text_edit_hwnd.is_null() {
+                            st.text_font_px = (st.text_font_px + step).clamp(12, 96);
+                            apply_text_edit_font_and_size(st);
+                            if let Some(sel) = st.selection {
+                                rebuild_toolbar_layout(st, sel);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if need_repaint {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_DESTROY => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -824,9 +857,18 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
             let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
             if let Some((_, st)) = cell.lock().unwrap().as_mut() {
                 st.width_idx = idx;
+                if st.active_tool == WinTool::Text || !st.text_edit_hwnd.is_null() {
+                    const TEXT_PRESETS: [i32; 3] = [16, 22, 32];
+                    st.text_font_px = TEXT_PRESETS[idx.min(2)];
+                    apply_text_edit_font_and_size(st);
+                    if let Some(sel) = st.selection {
+                        rebuild_toolbar_layout(st, sel);
+                    }
+                }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         }
+        ToolbarAction::TextSizeBadge => {}
         ToolbarAction::Undo => {
             let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
             if let Some((_, st)) = cell.lock().unwrap().as_mut() {
@@ -895,6 +937,10 @@ unsafe fn close_snip_overlay(hwnd: HWND) {
         if !st.text_edit_hwnd.is_null() {
             let _ = DestroyWindow(st.text_edit_hwnd);
             st.text_edit_hwnd = std::ptr::null_mut();
+        }
+        if !st.text_edit_font.is_null() {
+            let _ = DeleteObject(st.text_edit_font);
+            st.text_edit_font = std::ptr::null_mut();
         }
         let _ = DestroyWindow(h);
     } else {
@@ -1242,10 +1288,17 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
         cur_x += bw + 3;
     }
 
-    // 二级属性悬浮条（选中标注工具时紧贴主栏展开；箭头工具前置「箭头 / 直线」子模式切换）
+    // 二级属性悬浮条（选中标注工具时紧贴主栏展开；箭头工具前置「箭头 / 直线」，文字工具前置字号指示）
     if !matches!(st.active_tool, WinTool::Select | WinTool::Eraser) {
         let is_arrow = st.active_tool == WinTool::Arrow;
-        let sec_w = if is_arrow { 386 } else { 278 };
+        let is_text = st.active_tool == WinTool::Text;
+        let sec_w = if is_arrow {
+            386
+        } else if is_text {
+            336
+        } else {
+            278
+        };
         let sec_h = 34;
         let sx = tx.clamp(6, (st.w - sec_w - 6).max(6));
         let mut sy = if above { ty - sec_h - 5 } else { ty + main_h + 5 };
@@ -1269,6 +1322,14 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
                 scx += bw + 3;
             }
             scx += 6;
+        } else if is_text {
+            let bw = 50;
+            st.toolbar_items.push(ToolbarButtonRect {
+                rect: RECT { left: scx, top: sy + 5, right: scx + bw, bottom: sy + 29 },
+                label: format!("{}px", st.text_font_px),
+                action: ToolbarAction::TextSizeBadge,
+            });
+            scx += bw + 8;
         }
         for (idx, (_, lbl)) in WIDTH_PRESETS.iter().enumerate() {
             let bw = 24;
@@ -1357,30 +1418,56 @@ unsafe fn draw_toolbar(hdc: HDC, st: &SnipOverlayState) {
     }
 }
 
+unsafe fn apply_text_edit_font_and_size(st: &mut SnipOverlayState) {
+    let edit = st.text_edit_hwnd;
+    if edit.is_null() {
+        return;
+    }
+    let font = create_font(-st.text_font_px, 600);
+    SendMessageW(edit, 0x0030 /* WM_SETFONT */, font as WPARAM, 1);
+    if !st.text_edit_font.is_null() {
+        let _ = DeleteObject(st.text_edit_font);
+    }
+    st.text_edit_font = font as HGDIOBJ;
+
+    let box_h = (st.text_font_px + 14).max(28);
+    let box_w = (st.text_font_px * 10).clamp(200, (st.w - st.text_anchor_x - 8).max(160));
+    let _ = SetWindowPos(
+        edit,
+        0 as _,
+        0,
+        0,
+        box_w,
+        box_h,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
 unsafe fn begin_text_edit(parent: HWND, st: &mut SnipOverlayState, x: i32, y: i32) {
     let hmod = GetModuleHandleW(std::ptr::null());
     let cls = to_w("EDIT");
+    let box_h = (st.text_font_px + 14).max(28);
+    let box_w = (st.text_font_px * 10).clamp(200, (st.w - x - 8).max(160));
     let edit = CreateWindowExW(
         0,
         cls.as_ptr(),
         std::ptr::null(),
         WS_CHILD | WS_VISIBLE | WS_BORDER,
         x,
-        y - 12,
-        200,
-        28,
+        y - box_h / 2,
+        box_w,
+        box_h,
         parent,
         0 as _,
         hmod,
         std::ptr::null(),
     );
     if !edit.is_null() {
-        let font = create_font(-(WIDTH_PRESETS[st.width_idx].0 * 4 + 8), 600);
-        SendMessageW(edit, 0x0030 /* WM_SETFONT */, font as WPARAM, 1);
-        let _ = SetFocus(edit);
         st.text_edit_hwnd = edit;
         st.text_anchor_x = x;
-        st.text_anchor_y = y - 12;
+        st.text_anchor_y = y - box_h / 2;
+        apply_text_edit_font_and_size(st);
+        let _ = SetFocus(edit);
     }
 }
 
@@ -1396,7 +1483,7 @@ unsafe fn commit_text_edit(st: &mut SnipOverlayState) {
         let txt = String::from_utf16_lossy(&buf[..copied.max(0) as usize]).trim().to_string();
         if !txt.is_empty() {
             let color = COLOR_PRESETS[st.color_idx].0;
-            let font_px = WIDTH_PRESETS[st.width_idx].0 * 4 + 8;
+            let font_px = st.text_font_px;
             st.undo_history.push(st.annotations.clone());
             st.redo_history.clear();
             st.annotations.push(WinAnnotation::Text {
@@ -1410,6 +1497,10 @@ unsafe fn commit_text_edit(st: &mut SnipOverlayState) {
     }
     let _ = DestroyWindow(edit);
     st.text_edit_hwnd = std::ptr::null_mut();
+    if !st.text_edit_font.is_null() {
+        let _ = DeleteObject(st.text_edit_font);
+        st.text_edit_font = std::ptr::null_mut();
+    }
 }
 
 // MARK: - GDI 矢量与马赛克绘制与导出 PNG

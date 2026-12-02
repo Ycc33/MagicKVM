@@ -814,4 +814,19 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertTrue(dedup.shouldAcceptAndMark(imagePNG: img2))
         XCTAssertFalse(dedup.shouldAcceptAndMark(imagePNG: img2))
     }
+
+    func testAdjustedTextFontSizeBoundsAndSteps() {
+        XCTAssertEqual(ScreenshotGeometry.adjustedTextFontSize(current: 18, steps: 1), 20, accuracy: 0.001)
+        XCTAssertEqual(ScreenshotGeometry.adjustedTextFontSize(current: 18, steps: -2), 14, accuracy: 0.001)
+        XCTAssertEqual(
+            ScreenshotGeometry.adjustedTextFontSize(current: 14, steps: -10),
+            ScreenshotGeometry.minTextFontSize,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ScreenshotGeometry.adjustedTextFontSize(current: 92, steps: 10),
+            ScreenshotGeometry.maxTextFontSize,
+            accuracy: 0.001
+        )
+    }
 }

@@ -84,4 +84,14 @@ public enum ScreenshotGeometry {
         let sy: CGFloat = dy >= 0 ? 1.0 : -1.0
         return CGPoint(x: start.x + sx * side, y: start.y + sy * side)
     }
+
+    public static let minTextFontSize: CGFloat = 12.0
+    public static let maxTextFontSize: CGFloat = 96.0
+    public static let textFontStep: CGFloat = 2.0
+
+    /// 按滚轮步进调节标注文字字号（每步 ±2 pt，安全钳位在 12...96 pt）
+    public static func adjustedTextFontSize(current: CGFloat, steps: Int) -> CGFloat {
+        let next = (current + CGFloat(steps) * textFontStep).rounded()
+        return min(max(next, minTextFontSize), maxTextFontSize)
+    }
 }
