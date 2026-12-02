@@ -169,6 +169,29 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private let canShareToPeer: Bool
     private var trackingArea: NSTrackingArea?
 
+    // 一次性缓存像素数据与样式属性，避免每帧放大镜取色拷贝整屏图像与重建字体对象
+    private let cachedPixelData: CFData?
+    private let cachedPixelPtr: UnsafePointer<UInt8>?
+    private let cachedPixelLength: Int
+    private let cachedBytesPerRow: Int
+    private let cachedBytesPerPixel: Int
+    private let cachedIsLittleEndian: Bool
+
+    private static let sizeBadgeAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+        .foregroundColor: NSColor.white
+    ]
+
+    private static let magnifierTextAttributes: [NSAttributedString.Key: Any] = {
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        return [
+            .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: para
+        ]
+    }()
+
     // 选区与标注历史状态
     private var selectionRect: CGRect?
     private var dragMode: DragMode = .none
@@ -210,6 +233,15 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     init(captured: CapturedScreen, canShareToPeer: Bool) {
         self.captured = captured
         self.canShareToPeer = canShareToPeer
+        let img = captured.cgImage
+        let data = img.dataProvider?.data
+        self.cachedPixelData = data
+        self.cachedPixelPtr = data.flatMap { CFDataGetBytePtr($0) }
+        self.cachedPixelLength = data.map { CFDataGetLength($0) } ?? 0
+        self.cachedBytesPerRow = img.bytesPerRow
+        self.cachedBytesPerPixel = img.bitsPerPixel / 8
+        self.cachedIsLittleEndian = img.bitmapInfo.contains(.byteOrder32Little)
+
         let mouseLoc = NSEvent.mouseLocation
         let initialPt = CGPoint(
             x: mouseLoc.x - captured.screenFrame.origin.x,
@@ -605,11 +637,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func drawSizeBadge(text: String, near sel: CGRect, in ctx: CGContext) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor.white
-        ]
-        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let attrStr = NSAttributedString(string: text, attributes: Self.sizeBadgeAttributes)
         let textSize = attrStr.size()
         let badgeSize = CGSize(width: textSize.width + 16, height: 24)
         let badgeY = sel.maxY + 6 + badgeSize.height <= bounds.height ? sel.maxY + 6 : sel.maxY - badgeSize.height - 6
@@ -694,16 +722,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         let hex = sampledHexColor(atPixelX: pxX, pixelY: pxY) ?? "#000000"
         let text = "\(pxX), \(pxY)  \(hex)\n按 C 复制色值"
-        let para = NSMutableParagraphStyle()
-        para.alignment = .center
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
-            .foregroundColor: NSColor.white,
-            .paragraphStyle: para
-        ]
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        NSAttributedString(string: text, attributes: attrs).draw(in: CGRect(x: mx + 4, y: my + 6, width: magSize - 8, height: infoHeight - 10))
+        NSAttributedString(string: text, attributes: Self.magnifierTextAttributes).draw(in: CGRect(x: mx + 4, y: my + 6, width: magSize - 8, height: infoHeight - 10))
         NSGraphicsContext.restoreGraphicsState()
         ctx.restoreGState()
     }
@@ -1261,17 +1282,15 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func sampledHexColor(atPixelX x: Int, pixelY y: Int) -> String? {
+        guard let ptr = cachedPixelPtr, cachedBytesPerPixel >= 4 else { return nil }
         let img = captured.cgImage
         let cx = min(max(0, x), img.width - 1)
         let cy = min(max(0, y), img.height - 1)
-        guard let data = img.dataProvider?.data, let ptr = CFDataGetBytePtr(data) else { return nil }
-        let bpp = img.bitsPerPixel / 8
-        let offset = cy * img.bytesPerRow + cx * bpp
-        guard bpp >= 4, offset + 4 <= CFDataGetLength(data) else { return nil }
-        let isLittle = img.bitmapInfo.contains(.byteOrder32Little)
-        let r = isLittle ? ptr[offset + 2] : ptr[offset]
+        let offset = cy * cachedBytesPerRow + cx * cachedBytesPerPixel
+        guard offset + 4 <= cachedPixelLength else { return nil }
+        let r = cachedIsLittleEndian ? ptr[offset + 2] : ptr[offset]
         let g = ptr[offset + 1]
-        let b = isLittle ? ptr[offset] : ptr[offset + 2]
+        let b = cachedIsLittleEndian ? ptr[offset] : ptr[offset + 2]
         return String(format: "#%02X%02X%02X", r, g, b)
     }
 }
