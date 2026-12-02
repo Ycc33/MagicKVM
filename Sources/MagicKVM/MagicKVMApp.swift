@@ -24,6 +24,10 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
     private var localKeyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let iconImage = NSImage(contentsOf: iconURL) {
+            NSApp.applicationIconImage = iconImage
+        }
         coordinator.excludedCaptureWindowNumbersProvider = { [weak self] in
             var ids = Set<Int>()
             if let num = self?.mainWindow?.windowNumber, num > 0 { ids.insert(num) }
@@ -176,7 +180,7 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func triggerScreenshotFromMenu() {
-        coordinator.beginScreenshotCapture()
+        coordinator.beginScreenshotCapture(excludeAppWindows: true)
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {

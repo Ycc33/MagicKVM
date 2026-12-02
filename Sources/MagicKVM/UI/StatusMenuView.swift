@@ -40,7 +40,7 @@ public struct StatusMenuView: View {
 
             HStack {
                 Button("区域截图 (⌃⌥A)") {
-                    coordinator.beginScreenshotCapture()
+                    coordinator.beginScreenshotCapture(excludeAppWindows: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)

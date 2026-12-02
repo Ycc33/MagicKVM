@@ -453,12 +453,12 @@ public struct DeskflowGridView: View {
                 }
 
                 Toggle("同时启用 ⌘ + ⇧ + A 触发截图", isOn: $coordinator.isCmdShiftAScreenshotEnabled)
-                Toggle("同时启用 F1 一键快速截图（Snipaste 默认习惯）", isOn: $coordinator.isF1ScreenshotEnabled)
+                Toggle("同时启用 F1 一键快速截图", isOn: $coordinator.isF1ScreenshotEnabled)
 
                 Divider()
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Snipaste 截图窗口内部按键说明")
+                    Text("截图窗口内部按键说明")
                         .font(.subheadline.weight(.medium))
                     Text("• 方向键 ↑↓←→：1px 微调选区位置（Shift 10px，Option 调整尺寸）")
                     Text("• C：复制指针所在像素 #RRGGBB 色值   • 右键：退出当前工具 / 取消截图")
