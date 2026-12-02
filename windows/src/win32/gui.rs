@@ -76,6 +76,16 @@ const ID_BTN_SNIP: i32 = 123;
 const ID_BTN_CLOSE_PINS: i32 = 124;
 const ID_CHK_F1_SNIP: i32 = 125;
 const ID_CHK_AUTO_PIN_REMOTE: i32 = 126;
+const ID_CHK_AUTO_SAVE_SNIP: i32 = 127;
+const ID_CHK_ARCHIVE_SNIP: i32 = 128;
+const ID_BTN_OPEN_SHOT_DIR: i32 = 129;
+const ID_BTN_CHANGE_SHOT_DIR: i32 = 130;
+const ID_BTN_RESET_SHOT_DIR: i32 = 131;
+const ID_BTN_RESET_DROP_DIR: i32 = 132;
+const ID_TAB_0: i32 = 140;
+const ID_TAB_1: i32 = 141;
+const ID_TAB_2: i32 = 142;
+const ID_TAB_3: i32 = 143;
 const ID_LIST_DISCOVERED: i32 = 201;
 const ID_EDIT_IP: i32 = 202;
 const ID_EDIT_PORT: i32 = 203;
@@ -115,11 +125,17 @@ struct GuiState {
     chk_smart_keys: HWND,
     chk_f1_snip: HWND,
     chk_auto_pin_remote: HWND,
+    chk_auto_save_snip: HWND,
+    chk_archive_snip: HWND,
+    lbl_shot_dir: HWND,
     btn_close_pins: HWND,
     lbl_drop_dir: HWND,
     lbl_notice: HWND,
     progress_bar: HWND,
     list_transfers: HWND,
+    tab_btns: [HWND; 4],
+    tab_ctrls: [Vec<HWND>; 4],
+    active_tab: usize,
     last_snapshot_trusted_ids: Vec<String>,
     last_first_ip: Option<String>,
     f1_hotkey_registered: bool,
@@ -234,72 +250,106 @@ unsafe fn build_controls(
     coord: Arc<WinCoordinator>,
     overlay: EdgeDropOverlay,
 ) -> GuiState {
-    // 顶部状态栏
-    let lbl_status = create_ctrl(hwnd, hmod, "STATIC", "状态：等待连接", 20, 16, 620, 26, 0, 0, font_bold);
-    let btn_return_local = create_ctrl(hwnd, hmod, "BUTTON", "切回本机控制 (Ctrl+Alt+Esc)", 650, 12, 190, 32, BS_PUSHBUTTON as u32, ID_BTN_RETURN_LOCAL, font);
-    let btn_disconnect = create_ctrl(hwnd, hmod, "BUTTON", "断开连接", 850, 12, 85, 32, BS_PUSHBUTTON as u32, ID_BTN_DISCONNECT, font);
+    // 顶部状态栏 & 快速截图入口
+    let lbl_status = create_ctrl(hwnd, hmod, "STATIC", "状态：等待连接", 20, 16, 480, 26, 0, 0, font_bold);
+    let _ = create_ctrl(hwnd, hmod, "BUTTON", "立即截图 (Ctrl+Alt+A)", 510, 12, 164, 32, BS_PUSHBUTTON as u32, ID_BTN_SNIP, font);
+    let btn_return_local = create_ctrl(hwnd, hmod, "BUTTON", "切回本机 (Ctrl+Alt+Esc)", 682, 12, 174, 32, BS_PUSHBUTTON as u32, ID_BTN_RETURN_LOCAL, font);
+    let btn_disconnect = create_ctrl(hwnd, hmod, "BUTTON", "断开", 864, 12, 74, 32, BS_PUSHBUTTON as u32, ID_BTN_DISCONNECT, font);
 
-    // 左侧：本机信息与设备发现
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "本机网络与发现", 18, 54, 445, 320, BS_GROUPBOX as u32, 0, font_bold);
-    let lbl_local_info = create_ctrl(hwnd, hmod, "STATIC", "本机 IP 加载中…", 32, 82, 330, 44, 0, 0, font);
-    let btn_copy_ip = create_ctrl(hwnd, hmod, "BUTTON", "复制IP", 372, 82, 76, 28, BS_PUSHBUTTON as u32, ID_BTN_COPY_IP, font);
+    // 4 大分页切换栏
+    let tab_btn0 = create_ctrl(hwnd, hmod, "BUTTON", "● 设备与屏幕布局", 18, 52, 180, 30, BS_PUSHBUTTON as u32, ID_TAB_0, font_bold);
+    let tab_btn1 = create_ctrl(hwnd, hmod, "BUTTON", "截图标注与保存", 206, 52, 170, 30, BS_PUSHBUTTON as u32, ID_TAB_1, font);
+    let tab_btn2 = create_ctrl(hwnd, hmod, "BUTTON", "文件传输与存储", 384, 52, 170, 30, BS_PUSHBUTTON as u32, ID_TAB_2, font);
+    let tab_btn3 = create_ctrl(hwnd, hmod, "BUTTON", "安全与本机网络", 562, 52, 170, 30, BS_PUSHBUTTON as u32, ID_TAB_3, font);
 
-    let _ = create_ctrl(hwnd, hmod, "STATIC", "局域网自动发现的 Mac / Windows：", 32, 132, 290, 22, 0, 0, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "刷新发现", 372, 128, 76, 26, BS_PUSHBUTTON as u32, ID_BTN_REFRESH_NET, font);
-    let list_discovered = create_ctrl(hwnd, hmod, "LISTBOX", "", 32, 158, 330, 108, (LBS_NOTIFY as u32) | WS_BORDER | WS_VSCROLL, ID_LIST_DISCOVERED, font);
-    let btn_connect_peer = create_ctrl(hwnd, hmod, "BUTTON", "连接选中", 372, 158, 76, 32, BS_PUSHBUTTON as u32, ID_BTN_CONNECT_PEER, font);
+    // ========== Tab 0: 设备与屏幕布局 ==========
+    let mut tab0: Vec<HWND> = Vec::new();
+    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "局域网发现与快捷连接", 18, 94, 445, 290, BS_GROUPBOX as u32, 0, font_bold));
+    tab0.push(create_ctrl(hwnd, hmod, "STATIC", "局域网自动发现的 Mac / Windows：", 32, 122, 290, 22, 0, 0, font));
+    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "刷新发现", 372, 118, 76, 26, BS_PUSHBUTTON as u32, ID_BTN_REFRESH_NET, font));
+    let list_discovered = create_ctrl(hwnd, hmod, "LISTBOX", "", 32, 150, 330, 140, (LBS_NOTIFY as u32) | WS_BORDER | WS_VSCROLL, ID_LIST_DISCOVERED, font);
+    let btn_connect_peer = create_ctrl(hwnd, hmod, "BUTTON", "连接选中", 372, 150, 76, 32, BS_PUSHBUTTON as u32, ID_BTN_CONNECT_PEER, font);
+    tab0.push(list_discovered);
+    tab0.push(btn_connect_peer);
+    tab0.push(create_ctrl(hwnd, hmod, "STATIC", "手动 IP 直连：", 32, 302, 110, 24, 0, 0, font));
+    let edit_ip = create_ctrl(hwnd, hmod, "EDIT", "", 32, 330, 245, 28, WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT_IP, font);
+    let edit_port = create_ctrl(hwnd, hmod, "EDIT", "52525", 285, 330, 77, 28, WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT_PORT, font);
+    tab0.push(edit_ip);
+    tab0.push(edit_port);
+    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "直连", 372, 330, 76, 28, BS_PUSHBUTTON as u32, ID_BTN_CONNECT_MANUAL, font));
 
-    let _ = create_ctrl(hwnd, hmod, "STATIC", "手动 IP 直连：", 32, 278, 110, 24, 0, 0, font);
-    let edit_ip = create_ctrl(hwnd, hmod, "EDIT", "", 32, 304, 245, 28, WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT_IP, font);
-    let edit_port = create_ctrl(hwnd, hmod, "EDIT", "52525", 285, 304, 77, 28, WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT_PORT, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "直连", 372, 304, 76, 28, BS_PUSHBUTTON as u32, ID_BTN_CONNECT_MANUAL, font);
+    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "安全配对确认（6 位安全码）", 18, 396, 445, 250, BS_GROUPBOX as u32, 0, font_bold));
+    let lbl_pairing = create_ctrl(hwnd, hmod, "STATIC", "当前无待确认的配对请求。", 32, 428, 416, 48, 0, 0, font_bold);
+    let btn_pair_accept = create_ctrl(hwnd, hmod, "BUTTON", "确认配对码一致并记住设备", 32, 492, 240, 34, BS_PUSHBUTTON as u32, ID_BTN_PAIR_ACCEPT, font);
+    let btn_pair_reject = create_ctrl(hwnd, hmod, "BUTTON", "拒绝配对", 282, 492, 166, 34, BS_PUSHBUTTON as u32, ID_BTN_PAIR_REJECT, font);
+    let lbl_notice = create_ctrl(hwnd, hmod, "STATIC", "提示：两台电脑核对一次 6 位配对码后即可自动信任重连。", 32, 550, 416, 56, 0, 0, font);
+    tab0.push(lbl_pairing);
+    tab0.push(btn_pair_accept);
+    tab0.push(btn_pair_reject);
+    tab0.push(lbl_notice);
 
-    // 左下：安全配对确认 & 已信任设备
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "安全配对与信任设备", 18, 384, 445, 232, BS_GROUPBOX as u32, 0, font_bold);
-    let lbl_pairing = create_ctrl(hwnd, hmod, "STATIC", "当前无待确认的配对请求。", 32, 412, 416, 44, 0, 0, font_bold);
-    let btn_pair_accept = create_ctrl(hwnd, hmod, "BUTTON", "确认配对码一致并记住设备", 32, 464, 240, 32, BS_PUSHBUTTON as u32, ID_BTN_PAIR_ACCEPT, font);
-    let btn_pair_reject = create_ctrl(hwnd, hmod, "BUTTON", "拒绝配对", 282, 464, 166, 32, BS_PUSHBUTTON as u32, ID_BTN_PAIR_REJECT, font);
+    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "跨屏屏幕方位与键盘/剪贴板协同", 478, 94, 456, 552, BS_GROUPBOX as u32, 0, font_bold));
+    tab0.push(create_ctrl(hwnd, hmod, "STATIC", "选择对端 Mac / PC 位于本机屏幕哪一侧（多台支持在 Mac 端 5×3 网格自由编排）：", 494, 128, 424, 36, 0, 0, font));
+    let btn_edge_left = create_ctrl(hwnd, hmod, "BUTTON", "放左侧", 494, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_LEFT, font);
+    let btn_edge_right = create_ctrl(hwnd, hmod, "BUTTON", "放右侧", 600, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_RIGHT, font);
+    let btn_edge_top = create_ctrl(hwnd, hmod, "BUTTON", "放上方", 706, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_TOP, font);
+    let btn_edge_bottom = create_ctrl(hwnd, hmod, "BUTTON", "放下方", 812, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_BOTTOM, font);
+    let chk_clipboard = create_ctrl(hwnd, hmod, "BUTTON", "跨屏时自动同步剪贴板（文本 / 高清截图 / 文件）", 494, 230, 424, 26, BS_AUTOCHECKBOX as u32, ID_CHK_CLIPBOARD, font);
+    let chk_smart_keys = create_ctrl(hwnd, hmod, "BUTTON", "跨系统智能快捷键（Mac ⌘ Command ↔ Win Ctrl）", 494, 266, 424, 26, BS_AUTOCHECKBOX as u32, ID_CHK_SMART_KEYS, font);
+    tab0.push(btn_edge_left);
+    tab0.push(btn_edge_right);
+    tab0.push(btn_edge_top);
+    tab0.push(btn_edge_bottom);
+    tab0.push(chk_clipboard);
+    tab0.push(chk_smart_keys);
+    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "立即同步剪贴板", 494, 314, 150, 32, BS_PUSHBUTTON as u32, ID_BTN_SYNC_CLIPBOARD, font));
 
-    let _ = create_ctrl(hwnd, hmod, "STATIC", "已信任设备：", 32, 514, 100, 24, 0, 0, font);
-    let combo_trusted = create_ctrl(hwnd, hmod, "COMBOBOX", "", 32, 540, 310, 120, (CBS_DROPDOWNLIST as u32) | WS_VSCROLL, ID_COMBO_TRUSTED, font);
-    let btn_remove_trust = create_ctrl(hwnd, hmod, "BUTTON", "移除信任", 352, 540, 96, 28, BS_PUSHBUTTON as u32, ID_BTN_REMOVE_TRUST, font);
-    let lbl_notice = create_ctrl(hwnd, hmod, "STATIC", "提示：两台电脑核对一次 6 位配对码后即可自动信任重连。", 32, 580, 416, 24, 0, 0, font);
+    // ========== Tab 1: 截图标注与保存 ==========
+    let mut tab1: Vec<HWND> = Vec::new();
+    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "Snipaste 风格高清截图标注与桌面贴图", 18, 94, 916, 230, BS_GROUPBOX as u32, 0, font_bold));
+    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "立即区域截图 (Ctrl+Alt+A)", 38, 128, 200, 34, BS_PUSHBUTTON as u32, ID_BTN_SNIP, font_bold));
+    let btn_close_pins = create_ctrl(hwnd, hmod, "BUTTON", "关闭全部贴图 (0)", 254, 128, 160, 34, BS_PUSHBUTTON as u32, ID_BTN_CLOSE_PINS, font);
+    tab1.push(btn_close_pins);
+    let chk_f1_snip = create_ctrl(hwnd, hmod, "BUTTON", "同时启用 F1 一键快速截图（默认 Ctrl+Alt+A 始终有效）", 38, 180, 560, 26, BS_AUTOCHECKBOX as u32, ID_CHK_F1_SNIP, font);
+    let chk_auto_pin_remote = create_ctrl(hwnd, hmod, "BUTTON", "收到对端局域网直享截图时自动弹出桌面置顶贴图窗", 38, 214, 560, 26, BS_AUTOCHECKBOX as u32, ID_CHK_AUTO_PIN_REMOTE, font);
+    tab1.push(chk_f1_snip);
+    tab1.push(chk_auto_pin_remote);
+    tab1.push(create_ctrl(hwnd, hmod, "STATIC", "快捷键：C 复制色值 · T / F3 贴图 · Ctrl+Enter 局域网发送给对端 · Enter 复制 · Ctrl+S 保存 · 右键退回或退出", 38, 262, 870, 44, 0, 0, font));
 
-    // 右上：屏幕方位与协作设置
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "跨屏方位、截图标注与协作设置", 478, 54, 456, 336, BS_GROUPBOX as u32, 0, font_bold);
-    let _ = create_ctrl(hwnd, hmod, "STATIC", "选择对端 Mac / PC 位于本机屏幕哪一侧（自动双向同步）：", 494, 80, 424, 22, 0, 0, font);
-    let btn_edge_left = create_ctrl(hwnd, hmod, "BUTTON", "放左侧", 494, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_LEFT, font);
-    let btn_edge_right = create_ctrl(hwnd, hmod, "BUTTON", "放右侧", 600, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_RIGHT, font);
-    let btn_edge_top = create_ctrl(hwnd, hmod, "BUTTON", "放上方", 706, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_TOP, font);
-    let btn_edge_bottom = create_ctrl(hwnd, hmod, "BUTTON", "放下方", 812, 108, 96, 30, BS_PUSHBUTTON as u32, ID_BTN_EDGE_BOTTOM, font);
+    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "截图保存方式与默认保存位置", 18, 340, 916, 220, BS_GROUPBOX as u32, 0, font_bold));
+    let chk_auto_save_snip = create_ctrl(hwnd, hmod, "BUTTON", "点击保存 / 按 Ctrl+S 时直接一键自动保存到下方截图目录（不再弹出另存为窗口）", 38, 376, 760, 26, BS_AUTOCHECKBOX as u32, ID_CHK_AUTO_SAVE_SNIP, font);
+    let chk_archive_snip = create_ctrl(hwnd, hmod, "BUTTON", "收到对端共享截图时自动归档保存至下方截图目录", 38, 410, 760, 26, BS_AUTOCHECKBOX as u32, ID_CHK_ARCHIVE_SNIP, font);
+    let lbl_shot_dir = create_ctrl(hwnd, hmod, "STATIC", "截图保存目录：Pictures\\MagicKVM", 38, 456, 610, 28, 0, 0, font);
+    tab1.push(chk_auto_save_snip);
+    tab1.push(chk_archive_snip);
+    tab1.push(lbl_shot_dir);
+    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "打开目录", 662, 452, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_OPEN_SHOT_DIR, font));
+    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "恢复默认", 752, 452, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_RESET_SHOT_DIR, font));
+    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "更改目录…", 842, 452, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_CHANGE_SHOT_DIR, font));
 
-    let chk_edge_drop = create_ctrl(hwnd, hmod, "BUTTON", "拖着文件靠近屏幕边缘自动弹出投送条", 494, 148, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_EDGE_DROP, font);
-    let chk_clipboard = create_ctrl(hwnd, hmod, "BUTTON", "跨屏时自动同步剪贴板（文本 / 截图 / 文件）", 494, 174, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_CLIPBOARD, font);
-    let chk_smart_keys = create_ctrl(hwnd, hmod, "BUTTON", "跨系统智能快捷键（Mac ⌘ Command ↔ Win Ctrl）", 494, 200, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_SMART_KEYS, font);
-    let chk_f1_snip = create_ctrl(hwnd, hmod, "BUTTON", "启用 F1 快捷键截图（默认 Ctrl+Alt+A 始终可用）", 494, 226, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_F1_SNIP, font);
-    let chk_auto_pin_remote = create_ctrl(hwnd, hmod, "BUTTON", "收到对端共享截图时自动弹出置顶贴图窗", 494, 252, 424, 24, BS_AUTOCHECKBOX as u32, ID_CHK_AUTO_PIN_REMOTE, font);
+    // ========== Tab 2: 文件传输与存储 ==========
+    let mut tab2: Vec<HWND> = Vec::new();
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "接收文件保存位置与边缘投送", 18, 94, 916, 130, BS_GROUPBOX as u32, 0, font_bold));
+    let chk_edge_drop = create_ctrl(hwnd, hmod, "BUTTON", "拖着文件靠近屏幕边缘时自动弹出悬浮投送条（松手即发）", 38, 128, 560, 26, BS_AUTOCHECKBOX as u32, ID_CHK_EDGE_DROP, font);
+    let lbl_drop_dir = create_ctrl(hwnd, hmod, "STATIC", "接收文件保存目录：Downloads", 38, 168, 610, 28, 0, 0, font);
+    tab2.push(chk_edge_drop);
+    tab2.push(lbl_drop_dir);
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "打开目录", 662, 164, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_OPEN_DIR, font));
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "恢复默认", 752, 164, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_RESET_DROP_DIR, font));
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "更改目录…", 842, 164, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_CHANGE_DIR, font));
 
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "区域截图 (Ctrl+Alt+A)", 494, 286, 166, 28, BS_PUSHBUTTON as u32, ID_BTN_SNIP, font);
-    let btn_close_pins = create_ctrl(hwnd, hmod, "BUTTON", "关闭贴图 (0)", 668, 286, 112, 28, BS_PUSHBUTTON as u32, ID_BTN_CLOSE_PINS, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "同步剪贴板", 788, 286, 120, 28, BS_PUSHBUTTON as u32, ID_BTN_SYNC_CLIPBOARD, font);
-    let lbl_drop_dir = create_ctrl(hwnd, hmod, "STATIC", "接收目录：Downloads", 494, 344, 270, 26, 0, 0, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "打开", 772, 340, 64, 28, BS_PUSHBUTTON as u32, ID_BTN_OPEN_DIR, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "更改…", 844, 340, 64, 28, BS_PUSHBUTTON as u32, ID_BTN_CHANGE_DIR, font);
-
-    // 右下：局域网文件传输（支持直接拖入窗口）
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "局域网文件直传（可直接把文件/文件夹拖入此窗口）", 478, 398, 456, 276, BS_GROUPBOX as u32, 0, font_bold);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "选择文件发送…", 494, 426, 140, 30, BS_PUSHBUTTON as u32, ID_BTN_SEND_FILE, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "选择文件夹发送…", 644, 426, 150, 30, BS_PUSHBUTTON as u32, ID_BTN_SEND_FOLDER, font);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "清除已完成", 814, 426, 102, 30, BS_PUSHBUTTON as u32, ID_BTN_CLEAR_TRANSFERS, font);
-
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "局域网极速文件传输（可直接把文件/文件夹拖入本窗口）", 18, 240, 916, 406, BS_GROUPBOX as u32, 0, font_bold));
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "选择文件发送…", 38, 274, 150, 32, BS_PUSHBUTTON as u32, ID_BTN_SEND_FILE, font));
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "选择文件夹发送…", 200, 274, 160, 32, BS_PUSHBUTTON as u32, ID_BTN_SEND_FOLDER, font));
+    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "清除已完成记录", 760, 274, 150, 32, BS_PUSHBUTTON as u32, ID_BTN_CLEAR_TRANSFERS, font));
     let progress_bar = CreateWindowExW(
         0,
         PROGRESS_CLASSW,
         std::ptr::null(),
         WS_CHILD | WS_VISIBLE,
-        494,
-        466,
-        422,
+        38,
+        318,
+        872,
         18,
         hwnd,
         0 as _,
@@ -307,8 +357,27 @@ unsafe fn build_controls(
         std::ptr::null(),
     );
     SendMessageW(progress_bar, PBM_SETRANGE32, 0, 100);
+    let list_transfers = create_ctrl(hwnd, hmod, "LISTBOX", "", 38, 348, 872, 280, WS_BORDER | WS_VSCROLL, ID_LIST_TRANSFERS, font);
+    tab2.push(progress_bar);
+    tab2.push(list_transfers);
 
-    let list_transfers = create_ctrl(hwnd, hmod, "LISTBOX", "", 494, 492, 422, 168, WS_BORDER | WS_VSCROLL, ID_LIST_TRANSFERS, font);
+    // ========== Tab 3: 安全与本机网络 ==========
+    let mut tab3: Vec<HWND> = Vec::new();
+    tab3.push(create_ctrl(hwnd, hmod, "BUTTON", "本机网络信息与服务端口", 18, 94, 916, 140, BS_GROUPBOX as u32, 0, font_bold));
+    let lbl_local_info = create_ctrl(hwnd, hmod, "STATIC", "本机 IP 加载中…", 38, 128, 720, 60, 0, 0, font);
+    let btn_copy_ip = create_ctrl(hwnd, hmod, "BUTTON", "复制局域网 IP", 780, 128, 130, 32, BS_PUSHBUTTON as u32, ID_BTN_COPY_IP, font);
+    tab3.push(lbl_local_info);
+    tab3.push(btn_copy_ip);
+
+    tab3.push(create_ctrl(hwnd, hmod, "BUTTON", "已信任设备管理（Ed25519 公钥指纹免确认重连）", 18, 252, 916, 200, BS_GROUPBOX as u32, 0, font_bold));
+    let combo_trusted = create_ctrl(hwnd, hmod, "COMBOBOX", "", 38, 294, 520, 160, (CBS_DROPDOWNLIST as u32) | WS_VSCROLL, ID_COMBO_TRUSTED, font);
+    let btn_remove_trust = create_ctrl(hwnd, hmod, "BUTTON", "移除信任", 574, 294, 120, 30, BS_PUSHBUTTON as u32, ID_BTN_REMOVE_TRUST, font);
+    tab3.push(combo_trusted);
+    tab3.push(btn_remove_trust);
+
+    for ctrl in tab1.iter().chain(tab2.iter()).chain(tab3.iter()) {
+        let _ = ShowWindow(*ctrl, SW_HIDE);
+    }
 
     GuiState {
         coord,
@@ -338,11 +407,17 @@ unsafe fn build_controls(
         chk_smart_keys,
         chk_f1_snip,
         chk_auto_pin_remote,
+        chk_auto_save_snip,
+        chk_archive_snip,
+        lbl_shot_dir,
         btn_close_pins,
         lbl_drop_dir,
         lbl_notice,
         progress_bar,
         list_transfers,
+        tab_btns: [tab_btn0, tab_btn1, tab_btn2, tab_btn3],
+        tab_ctrls: [tab0, tab1, tab2, tab3],
+        active_tab: 0,
         last_snapshot_trusted_ids: Vec::new(),
         last_first_ip: None,
         f1_hotkey_registered: false,
@@ -544,6 +619,8 @@ fn refresh_ui() {
         SendMessageW(st.chk_smart_keys, BM_SETCHECK, if snap.smart_modifier_mapping { 1 } else { 0 }, 0);
         SendMessageW(st.chk_f1_snip, BM_SETCHECK, if snap.f1_screenshot_enabled { 1 } else { 0 }, 0);
         SendMessageW(st.chk_auto_pin_remote, BM_SETCHECK, if snap.auto_pin_remote_screenshot { 1 } else { 0 }, 0);
+        SendMessageW(st.chk_auto_save_snip, BM_SETCHECK, if snap.auto_save_screenshot { 1 } else { 0 }, 0);
+        SendMessageW(st.chk_archive_snip, BM_SETCHECK, if snap.archive_incoming_screenshot { 1 } else { 0 }, 0);
         EnableWindow(st.btn_close_pins, if snap.pinned_count > 0 { 1 } else { 0 });
 
         let main_hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(st.chk_f1_snip);
@@ -558,7 +635,8 @@ fn refresh_ui() {
     }
     set_window_text(st.btn_close_pins, &format!("关闭贴图 ({})", snap.pinned_count));
 
-    set_window_text(st.lbl_drop_dir, &format!("接收目录：{}", snap.drop_dir.display()));
+    set_window_text(st.lbl_drop_dir, &format!("接收文件保存目录：{}", snap.drop_dir.display()));
+    set_window_text(st.lbl_shot_dir, &format!("截图保存目录：{}", snap.screenshot_save_dir.display()));
     if let Some(notice) = &snap.last_notice {
         set_window_text(st.lbl_notice, notice);
     } else if is_connected {
@@ -731,6 +809,8 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
         chk_smart,
         chk_f1,
         chk_auto_pin,
+        chk_auto_save_snip,
+        chk_archive_snip,
         first_ip,
         trusted_ids,
     ) = {
@@ -747,6 +827,8 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
             st.chk_smart_keys,
             st.chk_f1_snip,
             st.chk_auto_pin_remote,
+            st.chk_auto_save_snip,
+            st.chk_archive_snip,
             st.last_first_ip.clone(),
             st.last_snapshot_trusted_ids.clone(),
         )
@@ -806,12 +888,24 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
             let checked = SendMessageW(chk_auto_pin, BM_GETCHECK, 0, 0) != 0;
             coord.set_auto_pin_remote_screenshot(checked);
         }
+        ID_CHK_AUTO_SAVE_SNIP => {
+            let checked = SendMessageW(chk_auto_save_snip, BM_GETCHECK, 0, 0) != 0;
+            coord.set_auto_save_screenshot(checked);
+        }
+        ID_CHK_ARCHIVE_SNIP => {
+            let checked = SendMessageW(chk_archive_snip, BM_GETCHECK, 0, 0) != 0;
+            coord.set_archive_incoming_screenshot(checked);
+        }
+        ID_TAB_0 | ID_TAB_1 | ID_TAB_2 | ID_TAB_3 => {
+            switch_active_tab((id - ID_TAB_0) as usize);
+        }
         ID_BTN_SNIP => trigger_snip_from_ui(hwnd, true),
         ID_BTN_CLOSE_PINS | ID_TRAY_CLOSE_PINS => snipaste::close_all_pinned_windows(),
         ID_TRAY_SNIP => trigger_snip_from_ui(hwnd, false),
         ID_BTN_SYNC_CLIPBOARD => coord.sync_clipboard_now(),
         ID_BTN_OPEN_DIR => {
             let dir = coord.snapshot().drop_dir;
+            let _ = std::fs::create_dir_all(&dir);
             let op = to_w("open");
             let path_w = to_w(&dir.to_string_lossy());
             ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
@@ -821,6 +915,20 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
                 coord.set_drop_directory(folder);
             }
         }
+        ID_BTN_RESET_DROP_DIR => coord.reset_drop_directory(),
+        ID_BTN_OPEN_SHOT_DIR => {
+            let dir = coord.snapshot().screenshot_save_dir;
+            let _ = std::fs::create_dir_all(&dir);
+            let op = to_w("open");
+            let path_w = to_w(&dir.to_string_lossy());
+            ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
+        }
+        ID_BTN_CHANGE_SHOT_DIR => {
+            if let Some(folder) = pick_folder_dialog(hwnd, "选择截图保存目录") {
+                coord.set_screenshot_save_directory(folder);
+            }
+        }
+        ID_BTN_RESET_SHOT_DIR => coord.reset_screenshot_directory(),
         ID_BTN_SEND_FILE => {
             let files = pick_files_dialog(hwnd);
             if !files.is_empty() {
@@ -842,6 +950,27 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
             let _ = DestroyWindow(hwnd);
         }
         _ => {}
+    }
+}
+
+unsafe fn switch_active_tab(next_idx: usize) {
+    let Some(cell) = GUI_STATE.get() else { return };
+    let mut guard = cell.lock().unwrap();
+    let Some(st) = guard.as_mut() else { return };
+    let target = next_idx.min(3);
+    st.active_tab = target;
+    let labels = ["设备与屏幕布局", "截图标注与保存", "文件传输与存储", "安全与本机网络"];
+    for (idx, group) in st.tab_ctrls.iter().enumerate() {
+        let cmd = if idx == target { SW_SHOW } else { SW_HIDE };
+        for &ctrl in group {
+            let _ = ShowWindow(ctrl, cmd);
+        }
+        let title = if idx == target {
+            format!("● {}", labels[idx])
+        } else {
+            labels[idx].to_string()
+        };
+        set_window_text(st.tab_btns[idx], &title);
     }
 }
 

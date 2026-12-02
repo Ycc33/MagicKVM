@@ -59,7 +59,13 @@ struct AppSettings {
     f1_screenshot_enabled: bool,
     #[serde(default = "default_true")]
     auto_pin_remote_screenshot: bool,
+    #[serde(default)]
+    auto_save_screenshot: bool,
+    #[serde(default = "default_true")]
+    archive_incoming_screenshot: bool,
     drop_dir: String,
+    #[serde(default)]
+    screenshot_save_dir: String,
 }
 
 fn default_true() -> bool {
@@ -80,8 +86,11 @@ pub struct UiSnapshot {
     pub smart_modifier_mapping: bool,
     pub f1_screenshot_enabled: bool,
     pub auto_pin_remote_screenshot: bool,
+    pub auto_save_screenshot: bool,
+    pub archive_incoming_screenshot: bool,
     pub pinned_count: usize,
     pub drop_dir: PathBuf,
+    pub screenshot_save_dir: PathBuf,
     pub transfers: Vec<TransferProgressRecord>,
     pub last_notice: Option<String>,
 }
@@ -98,9 +107,12 @@ struct CoordinatorInner {
     smart_modifier_mapping: bool,
     f1_screenshot_enabled: bool,
     auto_pin_remote_screenshot: bool,
+    auto_save_screenshot: bool,
+    archive_incoming_screenshot: bool,
     pinned_count: usize,
     pending_remote_pins: Vec<Vec<u8>>,
     drop_dir: PathBuf,
+    screenshot_save_dir: PathBuf,
     transfers: Vec<TransferProgressRecord>,
     last_notice: Option<String>,
     did_initiate_conn: bool,
@@ -197,6 +209,11 @@ impl InputInjectorObserver for BridgeAdapter {
             c.handle_injector_return_edge(normalized_offset);
         }
     }
+    fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_injector_exit_edge(exit_edge, normalized_offset);
+        }
+    }
 }
 
 impl WinCoordinator {
@@ -219,8 +236,14 @@ impl WinCoordinator {
         let trusted_store = Arc::new(TrustedPeerStore::new(&config_dir)?);
 
         let default_downloads = default_downloads_dir();
-        let settings = load_settings(&config_dir, &default_downloads);
+        let default_screenshots = default_screenshots_dir();
+        let settings = load_settings(&config_dir, &default_downloads, &default_screenshots);
         let drop_dir = PathBuf::from(&settings.drop_dir);
+        let screenshot_save_dir = if settings.screenshot_save_dir.is_empty() {
+            default_screenshots.clone()
+        } else {
+            PathBuf::from(&settings.screenshot_save_dir)
+        };
         let cache_root = config_dir.join("ClipboardCache");
 
         let display = Arc::new(DisplayGeometry::new());
@@ -292,9 +315,12 @@ impl WinCoordinator {
                     smart_modifier_mapping: settings.smart_modifier_mapping,
                     f1_screenshot_enabled: settings.f1_screenshot_enabled,
                     auto_pin_remote_screenshot: settings.auto_pin_remote_screenshot,
+                    auto_save_screenshot: settings.auto_save_screenshot,
+                    archive_incoming_screenshot: settings.archive_incoming_screenshot,
                     pinned_count: 0,
                     pending_remote_pins: Vec::new(),
                     drop_dir,
+                    screenshot_save_dir,
                     transfers: Vec::new(),
                     last_notice: None,
                     did_initiate_conn: false,
@@ -338,8 +364,11 @@ impl WinCoordinator {
             smart_modifier_mapping: st.smart_modifier_mapping,
             f1_screenshot_enabled: st.f1_screenshot_enabled,
             auto_pin_remote_screenshot: st.auto_pin_remote_screenshot,
+            auto_save_screenshot: st.auto_save_screenshot,
+            archive_incoming_screenshot: st.archive_incoming_screenshot,
             pinned_count: st.pinned_count,
             drop_dir: st.drop_dir.clone(),
+            screenshot_save_dir: st.screenshot_save_dir.clone(),
             transfers: st.transfers.clone(),
             last_notice: st.last_notice.clone(),
         }
@@ -460,16 +489,53 @@ impl WinCoordinator {
         self.notify_ui();
     }
 
+    pub fn set_auto_save_screenshot(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.auto_save_screenshot = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_archive_incoming_screenshot(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.archive_incoming_screenshot = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.notify_ui();
+    }
+
+    pub fn set_screenshot_save_directory(&self, dir: PathBuf) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.screenshot_save_dir = dir;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.notify_ui();
+    }
+
+    pub fn reset_screenshot_directory(&self) {
+        self.set_screenshot_save_directory(default_screenshots_dir());
+    }
+
+    pub fn reset_drop_directory(&self) {
+        self.set_drop_directory(default_downloads_dir());
+    }
+
     pub fn make_snip_callbacks(self: &Arc<Self>) -> snipaste::SnipCallbacks {
         let c_copy = Arc::clone(self);
         let c_color = Arc::clone(self);
         let c_share = Arc::clone(self);
+        let c_save = Arc::clone(self);
         let c_pin = Arc::clone(self);
         let c_can = Arc::clone(self);
         snipaste::SnipCallbacks {
             on_copy_png: Arc::new(move |png| c_copy.handle_local_screenshot_copied(png)),
             on_copy_color: Arc::new(move |hex| c_color.handle_local_color_copied(hex)),
             on_share_png: Arc::new(move |png| c_share.handle_local_screenshot_shared(png)),
+            on_save_png: Arc::new(move |png| c_save.handle_local_screenshot_saved(png)),
             on_pin_count_changed: Arc::new(move |cnt| {
                 c_pin.inner.lock().unwrap().pinned_count = cnt;
                 c_pin.notify_ui();
@@ -480,6 +546,31 @@ impl WinCoordinator {
                     NetworkSessionState::Connected { .. }
                 )
             }),
+        }
+    }
+
+    fn handle_local_screenshot_saved(&self, png_data: Vec<u8>) {
+        let (auto_save, shot_dir, ui_hwnd) = {
+            let st = self.inner.lock().unwrap();
+            (st.auto_save_screenshot, st.screenshot_save_dir.clone(), st.ui_hwnd as HWND)
+        };
+        let _ = fs::create_dir_all(&shot_dir);
+        if auto_save {
+            let file_name = format!("MagicKVM-{}.png", &uuid::Uuid::new_v4().to_string()[..8]);
+            let target = shot_dir.join(&file_name);
+            if let Err(e) = fs::write(&target, &png_data) {
+                self.inner.lock().unwrap().last_notice = Some(format!("自动保存截图失败: {e}"));
+            } else {
+                self.inner.lock().unwrap().last_notice = Some(format!("截图已自动保存：{}", target.display()));
+            }
+            self.notify_ui();
+            return;
+        }
+        unsafe {
+            if let Some(saved) = snipaste::save_png_dialog(ui_hwnd, &png_data, Some(&shot_dir)) {
+                self.inner.lock().unwrap().last_notice = Some(format!("截图已保存：{}", saved.display()));
+                self.notify_ui();
+            }
         }
     }
 
@@ -702,6 +793,22 @@ impl WinCoordinator {
                 }
                 self.notify_ui();
             }
+            WireMessage::EnterRemoteMulti {
+                return_edge,
+                exit_edges_mask,
+                normalized_pos,
+            } => {
+                self.capture.set_controlling_remote(false, None);
+                self.post_edge_overlay(false);
+                self.injector
+                    .begin_remote_session_multi(return_edge, exit_edges_mask, normalized_pos);
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    let name = st.connected_peer_name.clone();
+                    st.kvm_role = KvmRole::ControlledByPeer(name);
+                }
+                self.notify_ui();
+            }
             WireMessage::LeaveRemote { normalized_pos } => {
                 let (prev_role, edge) = {
                     let mut st = self.inner.lock().unwrap();
@@ -712,7 +819,30 @@ impl WinCoordinator {
                 match prev_role {
                     KvmRole::ControllingPeer(_) => {
                         let bounds = self.display.virtual_bounds();
-                        let pt = entry_point(edge, normalized_pos, bounds, 4.0);
+                        let pt = entry_point(edge, normalized_pos, bounds, 12.0);
+                        self.capture.set_controlling_remote(false, Some(pt));
+                    }
+                    KvmRole::ControlledByPeer(_) => {
+                        self.injector.end_remote_session();
+                    }
+                    KvmRole::Idle => {}
+                }
+                self.notify_ui();
+            }
+            WireMessage::LeaveRemoteEdge {
+                exit_edge: _,
+                normalized_pos,
+            } => {
+                let (prev_role, edge) = {
+                    let mut st = self.inner.lock().unwrap();
+                    let prev = st.kvm_role.clone();
+                    st.kvm_role = KvmRole::Idle;
+                    (prev, st.edge_towards_peer)
+                };
+                match prev_role {
+                    KvmRole::ControllingPeer(_) => {
+                        let bounds = self.display.virtual_bounds();
+                        let pt = entry_point(edge, normalized_pos, bounds, 12.0);
                         self.capture.set_controlling_remote(false, Some(pt));
                     }
                     KvmRole::ControlledByPeer(_) => {
@@ -741,26 +871,31 @@ impl WinCoordinator {
             }
             WireMessage::SharedScreenshot { png_data, auto_pin } => {
                 self.clipboard.apply_remote_image_png(&png_data);
-                let (drop_dir, should_pin, ui_hwnd) = {
+                let (shot_dir, should_archive, should_pin, ui_hwnd) = {
                     let st = self.inner.lock().unwrap();
                     (
-                        st.drop_dir.clone(),
+                        st.screenshot_save_dir.clone(),
+                        st.archive_incoming_screenshot,
                         auto_pin && st.auto_pin_remote_screenshot,
                         st.ui_hwnd as HWND,
                     )
                 };
-                let screenshots_dir = drop_dir.join("Screenshots");
-                let _ = fs::create_dir_all(&screenshots_dir);
-                let file_name = format!(
-                    "MagicKVM-{}.png",
-                    &uuid::Uuid::new_v4().to_string()[..8]
-                );
-                let _ = fs::write(screenshots_dir.join(&file_name), &png_data);
+                let mut notice = "收到对端共享截图，已写入系统剪贴板".to_string();
+                if should_archive {
+                    let _ = fs::create_dir_all(&shot_dir);
+                    let file_name = format!(
+                        "MagicKVM-{}.png",
+                        &uuid::Uuid::new_v4().to_string()[..8]
+                    );
+                    if fs::write(shot_dir.join(&file_name), &png_data).is_ok() {
+                        notice = format!(
+                            "收到对端共享截图，已写入剪贴板并归档至 {file_name}"
+                        );
+                    }
+                }
                 {
                     let mut st = self.inner.lock().unwrap();
-                    st.last_notice = Some(format!(
-                        "收到对端共享截图，已写入剪贴板并保存为 Screenshots\\{file_name}"
-                    ));
+                    st.last_notice = Some(notice);
                     if should_pin {
                         st.pending_remote_pins.push(png_data);
                     }
@@ -795,22 +930,32 @@ impl WinCoordinator {
         if !is_conn {
             return;
         }
-        self.push_clipboard_if_changed();
         self.capture.set_controlling_remote(true, None);
         self.inner.lock().unwrap().kvm_role = KvmRole::ControllingPeer(peer_name);
         self.network.send(WireMessage::EnterRemote {
             return_edge,
             normalized_pos: normalized_offset,
         });
+        self.push_clipboard_if_changed();
         self.notify_ui();
     }
 
     fn handle_injector_return_edge(&self, normalized_offset: f64) {
-        self.push_clipboard_if_changed();
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
         self.network.send(WireMessage::LeaveRemote {
             normalized_pos: normalized_offset,
         });
+        self.push_clipboard_if_changed();
+        self.notify_ui();
+    }
+
+    fn handle_injector_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64) {
+        self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+        self.network.send(WireMessage::LeaveRemoteEdge {
+            exit_edge,
+            normalized_pos: normalized_offset,
+        });
+        self.push_clipboard_if_changed();
         self.notify_ui();
     }
 
@@ -914,7 +1059,14 @@ fn default_downloads_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-fn load_settings(dir: &PathBuf, default_downloads: &PathBuf) -> AppSettings {
+fn default_screenshots_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(home).join("Pictures").join("MagicKVM");
+    }
+    std::env::temp_dir().join("MagicKVMScreenshots")
+}
+
+fn load_settings(dir: &PathBuf, default_downloads: &PathBuf, default_shots: &PathBuf) -> AppSettings {
     let file = dir.join("settings.json");
     if let Ok(raw) = fs::read_to_string(&file) {
         if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
@@ -928,7 +1080,10 @@ fn load_settings(dir: &PathBuf, default_downloads: &PathBuf) -> AppSettings {
         smart_modifier_mapping: true,
         f1_screenshot_enabled: false,
         auto_pin_remote_screenshot: true,
+        auto_save_screenshot: false,
+        archive_incoming_screenshot: true,
         drop_dir: default_downloads.to_string_lossy().into_owned(),
+        screenshot_save_dir: default_shots.to_string_lossy().into_owned(),
     }
 }
 
@@ -940,7 +1095,10 @@ fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
         smart_modifier_mapping: st.smart_modifier_mapping,
         f1_screenshot_enabled: st.f1_screenshot_enabled,
         auto_pin_remote_screenshot: st.auto_pin_remote_screenshot,
+        auto_save_screenshot: st.auto_save_screenshot,
+        archive_incoming_screenshot: st.archive_incoming_screenshot,
         drop_dir: st.drop_dir.to_string_lossy().into_owned(),
+        screenshot_save_dir: st.screenshot_save_dir.to_string_lossy().into_owned(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&settings) {
         let _ = fs::write(dir.join("settings.json"), json);

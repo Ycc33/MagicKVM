@@ -66,6 +66,8 @@ public enum WireMessage: Sendable, Equatable {
     // KVM 会话切换
     case enterRemote(returnEdge: ScreenEdge, normalizedPos: Double)
     case leaveRemote(normalizedPos: Double)
+    case enterRemoteMulti(returnEdge: ScreenEdge, exitEdgesMask: UInt8, normalizedPos: Double)
+    case leaveRemoteEdge(exitEdge: ScreenEdge, normalizedPos: Double)
 
     // HID 键鼠事件
     case hidMouseMove(dx: Double, dy: Double, buttonMask: UInt8)
@@ -126,6 +128,8 @@ public enum WireMessageCodec {
         case transferChunk = 0x20
         case clipboardImagePNG = 0x30
         case sharedScreenshot = 0x31
+        case enterRemoteMulti = 0x32
+        case leaveRemoteEdge = 0x33
     }
 
     private enum JSONEnvelope: Codable, Equatable {
@@ -312,6 +316,19 @@ public enum WireMessageCodec {
             writer.writeData(pngData)
             return writer.data
 
+        case .enterRemoteMulti(let returnEdge, let exitEdgesMask, let normalizedPos):
+            writer.writeUInt8(Tag.enterRemoteMulti.rawValue)
+            writer.writeUInt8(returnEdge.u8Code)
+            writer.writeUInt8(exitEdgesMask)
+            writer.writeDouble(normalizedPos)
+            return writer.data
+
+        case .leaveRemoteEdge(let exitEdge, let normalizedPos):
+            writer.writeUInt8(Tag.leaveRemoteEdge.rawValue)
+            writer.writeUInt8(exitEdge.u8Code)
+            writer.writeDouble(normalizedPos)
+            return writer.data
+
         case .handshakeHello(let hello):
             return try encodeJSON(.handshakeHello(hello))
         case .pairingDecision(let accepted):
@@ -413,6 +430,23 @@ public enum WireMessageCodec {
             let len = Int(try reader.readUInt32())
             let pngData = try reader.readData(count: len)
             return .sharedScreenshot(pngData: pngData, autoPin: autoPin)
+
+        case .enterRemoteMulti:
+            let edgeCode = try reader.readUInt8()
+            guard let returnEdge = ScreenEdge(u8Code: edgeCode) else {
+                throw WireCodingError.invalidPayload
+            }
+            let exitEdgesMask = try reader.readUInt8()
+            let normalizedPos = try reader.readDouble()
+            return .enterRemoteMulti(returnEdge: returnEdge, exitEdgesMask: exitEdgesMask, normalizedPos: normalizedPos)
+
+        case .leaveRemoteEdge:
+            let edgeCode = try reader.readUInt8()
+            guard let exitEdge = ScreenEdge(u8Code: edgeCode) else {
+                throw WireCodingError.invalidPayload
+            }
+            let normalizedPos = try reader.readDouble()
+            return .leaveRemoteEdge(exitEdge: exitEdge, normalizedPos: normalizedPos)
         }
     }
 

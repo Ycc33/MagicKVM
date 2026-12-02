@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -15,7 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+    GetCursorPos, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
     PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
     GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, LWA_ALPHA,
@@ -36,16 +37,20 @@ pub enum WinTool {
     Ellipse,
     Arrow,
     Pen,
+    Highlighter,
     Mosaic,
     Text,
+    Eraser,
 }
 
-const COLOR_PRESETS: [(u32, &str); 6] = [
+const COLOR_PRESETS: [(u32, &str); 8] = [
     (0x003D_3DF5, "红"), // COLORREF = 0x00BBGGRR
     (0x0024_94FA, "橙"),
-    (0x0028_D6FA, "黄"),
+    (0x0029_D6FA, "黄"),
     (0x006B_D12E, "绿"),
-    (0x00FA_8E_2E, "蓝"),
+    (0x00EB_C81C, "青"),
+    (0x00F7_8020, "蓝"),
+    (0x00F7_5693, "紫"),
     (0x00FA_FA_FA, "白"),
 ];
 
@@ -57,6 +62,7 @@ enum WinAnnotation {
     Ellipse { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
     Arrow { x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32 },
     Pen { pts: Vec<(i32, i32)>, color: u32, width: i32 },
+    Highlighter { pts: Vec<(i32, i32)>, color: u32, width: i32 },
     Mosaic { pts: Vec<(i32, i32)>, radius: i32 },
     Text { x: i32, y: i32, text: String, color: u32, font_px: i32 },
 }
@@ -65,6 +71,7 @@ pub struct SnipCallbacks {
     pub on_copy_png: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
     pub on_copy_color: Arc<dyn Fn(String) + Send + Sync>,
     pub on_share_png: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    pub on_save_png: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
     pub on_pin_count_changed: Arc<dyn Fn(usize) + Send + Sync>,
     pub can_share: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -76,6 +83,7 @@ enum DragMode {
     Moving { lx: i32, ly: i32 },
     Resizing { handle: usize },
     Drawing,
+    Erasing,
 }
 
 #[derive(Clone)]
@@ -91,6 +99,7 @@ enum ToolbarAction {
     Color(usize),
     Width(usize),
     Undo,
+    Redo,
     Save,
     Pin,
     Share,
@@ -112,12 +121,16 @@ struct SnipOverlayState {
     color_idx: usize,
     width_idx: usize,
     annotations: Vec<WinAnnotation>,
+    undo_history: Vec<Vec<WinAnnotation>>,
+    redo_history: Vec<Vec<WinAnnotation>>,
+    erased_in_stroke: bool,
     draft: Option<WinAnnotation>,
     draft_x0: i32,
     draft_y0: i32,
     draft_pts: Vec<(i32, i32)>,
     toolbar_items: Vec<ToolbarButtonRect>,
     toolbar_rect: RECT,
+    secondary_rect: Option<RECT>,
     text_edit_hwnd: HWND,
     text_anchor_x: i32,
     text_anchor_y: i32,
@@ -130,6 +143,7 @@ unsafe impl Sync for SendHwnd {}
 unsafe impl Send for SnipOverlayState {}
 
 static ACTIVE_SNIP: OnceLock<Mutex<Option<(SendHwnd, Box<SnipOverlayState>)>>> = OnceLock::new();
+static PREV_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 static PINNED_MANAGER: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
 static SNIP_CLASS_REG: OnceLock<()> = OnceLock::new();
 static PIN_CLASS_REG: OnceLock<()> = OnceLock::new();
@@ -174,12 +188,16 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         color_idx: 0,
         width_idx: 1,
         annotations: Vec::new(),
+        undo_history: Vec::new(),
+        redo_history: Vec::new(),
+        erased_in_stroke: false,
         draft: None,
         draft_x0: 0,
         draft_y0: 0,
         draft_pts: Vec::new(),
         toolbar_items: Vec::new(),
         toolbar_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        secondary_rect: None,
         text_edit_hwnd: std::ptr::null_mut(),
         text_anchor_x: 0,
         text_anchor_y: 0,
@@ -222,6 +240,8 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         if hwnd.is_null() {
             return;
         }
+        let prev_fg = GetForegroundWindow();
+        PREV_FOREGROUND.store(prev_fg as isize, Ordering::SeqCst);
         *cell.lock().unwrap() = Some((SendHwnd(hwnd), state));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -358,7 +378,9 @@ unsafe extern "system" fn snip_wnd_proc(
                 let guard = cell.lock().unwrap();
                 if let Some((_, st)) = guard.as_ref() {
                     if let Some(sel) = st.selection {
+                        let in_sec = st.secondary_rect.map(|r| point_in_rect(&r, st.hover_x, st.hover_y)).unwrap_or(false);
                         if point_in_rect(&st.toolbar_rect, st.hover_x, st.hover_y)
+                            || in_sec
                             || hit_test_handle(sel, st.hover_x, st.hover_y).is_some()
                         {
                             LoadCursorW(std::ptr::null_mut(), IDC_HAND)
@@ -445,7 +467,28 @@ unsafe extern "system" fn snip_wnd_proc(
             0
         }
         WM_RBUTTONUP => {
-            close_snip_overlay(hwnd);
+            let switched_back = {
+                let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+                let mut guard = cell.lock().unwrap();
+                if let Some((_, st)) = guard.as_mut() {
+                    if st.active_tool != WinTool::Select {
+                        st.active_tool = WinTool::Select;
+                        if let Some(sel) = st.selection {
+                            rebuild_toolbar_layout(st, sel);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if switched_back {
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            } else {
+                close_snip_overlay(hwnd);
+            }
             0
         }
         WM_KEYDOWN => {
@@ -460,8 +503,9 @@ unsafe extern "system" fn snip_wnd_proc(
                         Some(ToolbarAction::Copy)
                     }
                 }
-                0x54 => Some(ToolbarAction::Pin), // T
+                0x54 | 0x72 => Some(ToolbarAction::Pin), // T 或 F3
                 0x5A if ctrl => Some(ToolbarAction::Undo), // Ctrl+Z
+                0x59 if ctrl => Some(ToolbarAction::Redo), // Ctrl+Y
                 0x53 if ctrl => Some(ToolbarAction::Save), // Ctrl+S
                 0x43 if ctrl => Some(ToolbarAction::Copy), // Ctrl+C
                 0x43 if !ctrl => {
@@ -526,6 +570,9 @@ fn on_snip_mouse_move(st: &mut SnipOverlayState, raw_x: i32, raw_y: i32) {
             st.draft_pts.push((x, y));
             update_draft_annotation(st, x, y);
         }
+        DragMode::Erasing => {
+            erase_annotation_at(st, x, y);
+        }
     }
 }
 
@@ -583,8 +630,18 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
 
     if st.active_tool == WinTool::Select {
         st.toolbar_items.clear();
+        st.secondary_rect = None;
         st.drag_mode = DragMode::Moving { lx: x, ly: y };
         SetCapture(hwnd);
+        return None;
+    }
+
+    if st.active_tool == WinTool::Eraser {
+        st.drag_mode = DragMode::Erasing;
+        st.erased_in_stroke = false;
+        erase_annotation_at(st, x, y);
+        SetCapture(hwnd);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         return None;
     }
 
@@ -612,13 +669,19 @@ fn on_snip_lbutton_up(st: &mut SnipOverlayState) {
                 } else {
                     st.selection = None;
                     st.toolbar_items.clear();
+                    st.secondary_rect = None;
                 }
             }
         }
         DragMode::Drawing => {
             if let Some(item) = st.draft.take() {
+                st.undo_history.push(st.annotations.clone());
+                st.redo_history.clear();
                 st.annotations.push(item);
             }
+        }
+        DragMode::Erasing => {
+            st.erased_in_stroke = false;
         }
         DragMode::None => {}
     }
@@ -632,6 +695,9 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
             let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
             if let Some((_, st)) = cell.lock().unwrap().as_mut() {
                 st.active_tool = if st.active_tool == t { WinTool::Select } else { t };
+                if let Some(sel) = st.selection {
+                    rebuild_toolbar_layout(st, sel);
+                }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -652,7 +718,20 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
         ToolbarAction::Undo => {
             let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
             if let Some((_, st)) = cell.lock().unwrap().as_mut() {
-                let _ = st.annotations.pop();
+                if let Some(prev) = st.undo_history.pop() {
+                    st.redo_history.push(st.annotations.clone());
+                    st.annotations = prev;
+                }
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ToolbarAction::Redo => {
+            let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+            if let Some((_, st)) = cell.lock().unwrap().as_mut() {
+                if let Some(next) = st.redo_history.pop() {
+                    st.undo_history.push(st.annotations.clone());
+                    st.annotations = next;
+                }
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -675,6 +754,7 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
                     on_copy_png: Arc::clone(&st.callbacks.on_copy_png),
                     on_copy_color: Arc::clone(&st.callbacks.on_copy_color),
                     on_share_png: Arc::clone(&st.callbacks.on_share_png),
+                    on_save_png: Arc::clone(&st.callbacks.on_save_png),
                     on_pin_count_changed: Arc::clone(&st.callbacks.on_pin_count_changed),
                     can_share: Arc::clone(&st.callbacks.can_share),
                 };
@@ -689,9 +769,7 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
                 ToolbarAction::Pin => {
                     create_pinned_window(cw, ch, bgra, png, abs_x, abs_y, cw, ch, cbs);
                 }
-                ToolbarAction::Save => {
-                    save_png_dialog(std::ptr::null_mut(), &png);
-                }
+                ToolbarAction::Save => (cbs.on_save_png)(png),
                 _ => {}
             }
         }
@@ -709,6 +787,10 @@ unsafe fn close_snip_overlay(hwnd: HWND) {
         let _ = DestroyWindow(h);
     } else {
         let _ = DestroyWindow(hwnd);
+    }
+    let prev = PREV_FOREGROUND.swap(0, Ordering::SeqCst);
+    if prev != 0 {
+        let _ = SetForegroundWindow(prev as HWND);
     }
 }
 
@@ -789,8 +871,8 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
             windows_sys::Win32::Graphics::Gdi::SelectClipRgn(mem_dc, std::ptr::null_mut());
             let _ = DeleteObject(clip_rgn as _);
 
-            // 4. 选区青色边框与 8 手柄
-            let pen = CreatePen(PS_SOLID as i32, 2, 0x00FB_CE_38);
+            // 4. Snipaste 同款亮蓝选区边框 (#2080F7) 与 8 个蓝底白圈圆形手柄
+            let pen = CreatePen(PS_SOLID as i32, 2, 0x00F7_8020);
             let old_pen = SelectObject(mem_dc, pen as _);
             let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(5); // NULL_BRUSH
             let old_brush = SelectObject(mem_dc, null_brush);
@@ -799,8 +881,8 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
             SelectObject(mem_dc, old_pen);
             let _ = DeleteObject(pen as _);
 
-            let h_brush = CreateSolidBrush(0x00FF_FF_FF);
-            let h_pen = CreatePen(PS_SOLID as i32, 1, 0x00F5_8A_23);
+            let h_brush = CreateSolidBrush(0x00F7_8020);
+            let h_pen = CreatePen(PS_SOLID as i32, 2, 0x00FF_FF_FF);
             let op = SelectObject(mem_dc, h_pen as _);
             let ob = SelectObject(mem_dc, h_brush as _);
             for hr in handle_rects(sel) {
@@ -925,45 +1007,58 @@ unsafe fn draw_magnifier(hdc: HDC, st: &SnipOverlayState) {
 }
 
 unsafe fn draw_badge(hdc: HDC, sel: RECT, _w: i32, _h: i32) {
-    let bw = 112;
+    let bw = 128;
     let bh = 24;
     let by = if sel.top - bh - 6 >= 4 { sel.top - bh - 6 } else { sel.top + 6 };
     let rc = RECT { left: sel.left, top: by, right: sel.left + bw, bottom: by + bh };
-    let bg = CreateSolidBrush(0x001E_1A_18);
-    FillRect(hdc, &rc, bg);
+    let bg = CreateSolidBrush(0x0024_24_24);
+    let pen = CreatePen(PS_SOLID as i32, 1, 0x0048_48_48);
+    let ob = SelectObject(hdc, bg as _);
+    let op = SelectObject(hdc, pen as _);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
     let _ = DeleteObject(bg as _);
-    let txt = format!("{} × {}", sel.right - sel.left, sel.bottom - sel.top);
-    draw_ui_text(hdc, &txt, rc, 0x00FF_FF_FF, -13);
+    let _ = DeleteObject(pen as _);
+    let txt = format!("{} × {} pt", sel.right - sel.left, sel.bottom - sel.top);
+    draw_ui_text(hdc, &txt, rc, 0x00FF_FF_FF, -12);
 }
 
 fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
     st.toolbar_items.clear();
-    let total_w = 668;
-    let total_h = 38;
-    let tx = (sel.right - total_w).clamp(6, (st.w - total_w - 6).max(6));
+    st.secondary_rect = None;
+
+    let main_w = 508;
+    let main_h = 36;
+    let tx = (sel.right - main_w).clamp(6, (st.w - main_w - 6).max(6));
     let mut ty = sel.bottom + 8;
-    if ty + total_h > st.h - 6 {
-        ty = sel.top - total_h - 8;
+    let mut above = false;
+    if ty + main_h > st.h - 6 {
+        ty = sel.top - main_h - 8;
+        above = true;
     }
     if ty < 6 {
-        ty = (sel.bottom - total_h - 8).max(6);
+        ty = (sel.bottom - main_h - 8).max(6);
+        above = false;
     }
-    st.toolbar_rect = RECT { left: tx, top: ty, right: tx + total_w, bottom: ty + total_h };
+    st.toolbar_rect = RECT { left: tx, top: ty, right: tx + main_w, bottom: ty + main_h };
 
     let mut cur_x = tx + 8;
-    let top = ty + 6;
-    let bottom = ty + 32;
+    let top = ty + 5;
+    let bottom = ty + 31;
 
     let tools = [
         (WinTool::Rect, "框"),
         (WinTool::Ellipse, "圆"),
-        (WinTool::Arrow, "箭"),
-        (WinTool::Pen, "笔"),
-        (WinTool::Mosaic, "码"),
-        (WinTool::Text, "字"),
+        (WinTool::Arrow, "↗"),
+        (WinTool::Pen, "✎"),
+        (WinTool::Highlighter, "荧光"),
+        (WinTool::Mosaic, "▒"),
+        (WinTool::Text, "T"),
+        (WinTool::Eraser, "擦"),
     ];
     for (tool, lbl) in tools {
-        let bw = 28;
+        let bw = if lbl.chars().count() > 1 { 34 } else { 28 };
         st.toolbar_items.push(ToolbarButtonRect {
             rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
             label: lbl.into(),
@@ -971,37 +1066,28 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
         });
         cur_x += bw + 3;
     }
-    cur_x += 6;
+    cur_x += 7;
 
-    for idx in 0..COLOR_PRESETS.len() {
-        let bw = 18;
-        st.toolbar_items.push(ToolbarButtonRect {
-            rect: RECT { left: cur_x, top: ty + 10, right: cur_x + bw, bottom: ty + 28 },
-            label: String::new(),
-            action: ToolbarAction::Color(idx),
-        });
-        cur_x += bw + 4;
-    }
-    cur_x += 6;
-
-    for (idx, (_, lbl)) in WIDTH_PRESETS.iter().enumerate() {
-        let bw = 24;
+    let history_btns = [
+        (ToolbarAction::Undo, "↶", 28),
+        (ToolbarAction::Redo, "↷", 28),
+    ];
+    for (act, lbl, bw) in history_btns {
         st.toolbar_items.push(ToolbarButtonRect {
             rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
-            label: (*lbl).into(),
-            action: ToolbarAction::Width(idx),
+            label: lbl.into(),
+            action: act,
         });
         cur_x += bw + 3;
     }
-    cur_x += 6;
+    cur_x += 7;
 
     let actions = [
-        (ToolbarAction::Undo, "撤销", 38),
-        (ToolbarAction::Save, "保存", 38),
-        (ToolbarAction::Pin, "贴图", 38),
-        (ToolbarAction::Share, "发对端", 50),
-        (ToolbarAction::Cancel, "取消", 38),
-        (ToolbarAction::Copy, "复制✓", 52),
+        (ToolbarAction::Cancel, "✕", 28),
+        (ToolbarAction::Pin, "钉", 28),
+        (ToolbarAction::Share, "享", 28),
+        (ToolbarAction::Save, "存", 28),
+        (ToolbarAction::Copy, "✓", 32),
     ];
     for (act, lbl, bw) in actions {
         st.toolbar_items.push(ToolbarButtonRect {
@@ -1009,17 +1095,56 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
             label: lbl.into(),
             action: act,
         });
-        cur_x += bw + 4;
+        cur_x += bw + 3;
+    }
+
+    // 二级属性悬浮条（选中标注工具时紧贴主栏展开）
+    if !matches!(st.active_tool, WinTool::Select | WinTool::Eraser) {
+        let sec_w = 278;
+        let sec_h = 34;
+        let sx = tx.clamp(6, (st.w - sec_w - 6).max(6));
+        let mut sy = if above { ty - sec_h - 5 } else { ty + main_h + 5 };
+        if sy + sec_h > st.h - 6 {
+            sy = ty - sec_h - 5;
+        }
+        if sy < 6 {
+            sy = ty + main_h + 5;
+        }
+        st.secondary_rect = Some(RECT { left: sx, top: sy, right: sx + sec_w, bottom: sy + sec_h });
+
+        let mut scx = sx + 8;
+        for (idx, (_, lbl)) in WIDTH_PRESETS.iter().enumerate() {
+            let bw = 24;
+            st.toolbar_items.push(ToolbarButtonRect {
+                rect: RECT { left: scx, top: sy + 5, right: scx + bw, bottom: sy + 29 },
+                label: (*lbl).into(),
+                action: ToolbarAction::Width(idx),
+            });
+            scx += bw + 3;
+        }
+        scx += 8;
+        for idx in 0..COLOR_PRESETS.len() {
+            let bw = 18;
+            st.toolbar_items.push(ToolbarButtonRect {
+                rect: RECT { left: scx, top: sy + 8, right: scx + bw, bottom: sy + 26 },
+                label: String::new(),
+                action: ToolbarAction::Color(idx),
+            });
+            scx += bw + 5;
+        }
     }
 }
 
 unsafe fn draw_toolbar(hdc: HDC, st: &SnipOverlayState) {
     let tr = st.toolbar_rect;
-    let bg = CreateSolidBrush(0x002B_25_22);
-    let pen = CreatePen(PS_SOLID as i32, 1, 0x0060_5A_55);
+    let bg = CreateSolidBrush(0x0026_25_25);
+    let pen = CreatePen(PS_SOLID as i32, 1, 0x004A_48_46);
     let ob = SelectObject(hdc, bg as _);
     let op = SelectObject(hdc, pen as _);
-    RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 10, 10);
+    RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 8, 8);
+    if let Some(sr) = st.secondary_rect {
+        RoundRect(hdc, sr.left, sr.top, sr.right, sr.bottom, 8, 8);
+    }
     SelectObject(hdc, ob);
     SelectObject(hdc, op);
     let _ = DeleteObject(bg as _);
@@ -1045,19 +1170,20 @@ unsafe fn draw_toolbar(hdc: HDC, st: &SnipOverlayState) {
                 let is_active = match item.action {
                     ToolbarAction::Tool(t) => st.active_tool == t,
                     ToolbarAction::Width(i) => st.width_idx == i,
-                    ToolbarAction::Copy => true,
                     _ => false,
                 };
-                let is_disabled = item.action == ToolbarAction::Share && !can_share;
+                let is_disabled = (item.action == ToolbarAction::Share && !can_share)
+                    || (item.action == ToolbarAction::Undo && st.undo_history.is_empty())
+                    || (item.action == ToolbarAction::Redo && st.redo_history.is_empty());
                 let fill = if item.action == ToolbarAction::Copy {
-                    0x00D8_72_18
+                    0x00F7_8020
                 } else if is_active {
-                    0x0078_56_36
+                    0x00F7_8020
                 } else {
-                    0x003D_36_32
+                    0x0033_32_31
                 };
                 let br = CreateSolidBrush(fill);
-                let p = CreatePen(PS_SOLID as i32, 1, if is_active { 0x00FB_CE_38 } else { 0x0052_4C_48 });
+                let p = CreatePen(PS_SOLID as i32, 1, if is_active { 0x00FF_FF_FF } else { 0x0048_46_44 });
                 let ob2 = SelectObject(hdc, br as _);
                 let op2 = SelectObject(hdc, p as _);
                 RoundRect(hdc, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, 6, 6);
@@ -1066,7 +1192,7 @@ unsafe fn draw_toolbar(hdc: HDC, st: &SnipOverlayState) {
                 let _ = DeleteObject(br as _);
                 let _ = DeleteObject(p as _);
 
-                let text_color = if is_disabled { 0x0080_80_80 } else { 0x00FF_FF_FF };
+                let text_color = if is_disabled { 0x0076_76_76 } else { 0x00FF_FF_FF };
                 draw_ui_text(hdc, &item.label, item.rect, text_color, -12);
             }
         }
@@ -1113,6 +1239,8 @@ unsafe fn commit_text_edit(st: &mut SnipOverlayState) {
         if !txt.is_empty() {
             let color = COLOR_PRESETS[st.color_idx].0;
             let font_px = WIDTH_PRESETS[st.width_idx].0 * 4 + 8;
+            st.undo_history.push(st.annotations.clone());
+            st.redo_history.clear();
             st.annotations.push(WinAnnotation::Text {
                 x: st.text_anchor_x,
                 y: st.text_anchor_y,
@@ -1144,11 +1272,58 @@ fn update_draft_annotation(st: &mut SnipOverlayState, x: i32, y: i32) {
         WinTool::Pen => Some(WinAnnotation::Pen {
             pts: st.draft_pts.clone(), color, width,
         }),
+        WinTool::Highlighter => Some(WinAnnotation::Highlighter {
+            pts: st.draft_pts.clone(), color, width: (width * 3).max(10),
+        }),
         WinTool::Mosaic => Some(WinAnnotation::Mosaic {
             pts: st.draft_pts.clone(), radius: width * 4 + 4,
         }),
-        WinTool::Select | WinTool::Text => None,
+        WinTool::Select | WinTool::Text | WinTool::Eraser => None,
     };
+}
+
+fn erase_annotation_at(st: &mut SnipOverlayState, x: i32, y: i32) {
+    let mut hit_idx = None;
+    for (idx, ann) in st.annotations.iter().enumerate().rev() {
+        let hit = match ann {
+            WinAnnotation::Rect { x1, y1, x2, y2, width, .. }
+            | WinAnnotation::Ellipse { x1, y1, x2, y2, width, .. } => {
+                let r = norm_rect(*x1, *y1, *x2, *y2);
+                let tol = width + 10;
+                x >= r.left - tol && x <= r.right + tol && y >= r.top - tol && y <= r.bottom + tol
+            }
+            WinAnnotation::Arrow { x1, y1, x2, y2, width, .. } => {
+                let r = norm_rect(*x1, *y1, *x2, *y2);
+                let tol = width + 12;
+                x >= r.left - tol && x <= r.right + tol && y >= r.top - tol && y <= r.bottom + tol
+            }
+            WinAnnotation::Pen { pts, width, .. }
+            | WinAnnotation::Highlighter { pts, width, .. } => {
+                let tol = (width + 12) as f64;
+                pts.iter().any(|&(px, py)| ((px - x) as f64).hypot((py - y) as f64) <= tol)
+            }
+            WinAnnotation::Mosaic { pts, radius } => {
+                let tol = (radius + 10) as f64;
+                pts.iter().any(|&(px, py)| ((px - x) as f64).hypot((py - y) as f64) <= tol)
+            }
+            WinAnnotation::Text { x: tx, y: ty, text, font_px, .. } => {
+                let approx_w = (text.chars().count() as i32 * font_px).max(32);
+                x >= *tx - 8 && x <= *tx + approx_w + 8 && y >= *ty - 8 && y <= *ty + font_px + 12
+            }
+        };
+        if hit {
+            hit_idx = Some(idx);
+            break;
+        }
+    }
+    if let Some(idx) = hit_idx {
+        if !st.erased_in_stroke {
+            st.undo_history.push(st.annotations.clone());
+            st.redo_history.clear();
+            st.erased_in_stroke = true;
+        }
+        st.annotations.remove(idx);
+    }
 }
 
 unsafe fn draw_annotation_gdi(
@@ -1221,7 +1396,8 @@ unsafe fn draw_annotation_gdi(
             let _ = DeleteObject(br as _);
             let _ = DeleteObject(pen as _);
         }
-        WinAnnotation::Pen { pts, color, width } => {
+        WinAnnotation::Pen { pts, color, width }
+        | WinAnnotation::Highlighter { pts, color, width } => {
             if pts.len() < 2 {
                 return;
             }
@@ -1309,29 +1485,19 @@ unsafe fn render_selection_png(
     }
 
     let old_bm = SelectObject(mem_dc, hbm as HGDIOBJ);
-    let mut src_bmi: BITMAPINFO = std::mem::zeroed();
-    src_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    src_bmi.bmiHeader.biWidth = st.w;
-    src_bmi.bmiHeader.biHeight = -st.h;
-    src_bmi.bmiHeader.biPlanes = 1;
-    src_bmi.bmiHeader.biBitCount = 32;
-    src_bmi.bmiHeader.biCompression = BI_RGB;
-
-    StretchDIBits(
-        mem_dc,
-        0,
-        0,
-        cw,
-        ch,
-        sel.left,
-        st.h - sel.bottom,
-        cw,
-        ch,
-        st.orig_bgra.as_ptr() as *const _,
-        &src_bmi,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
+    // 1:1 逐行内存拷贝选区原生像素，彻底避免重采样模糊
+    let dst_slice = std::slice::from_raw_parts_mut(bits as *mut u8, (cw as usize) * (ch as usize) * 4);
+    let src_stride = (st.w as usize) * 4;
+    let dst_stride = (cw as usize) * 4;
+    for row in 0..(ch as usize) {
+        let src_y = (sel.top as usize) + row;
+        let src_off = src_y * src_stride + (sel.left as usize) * 4;
+        let dst_off = row * dst_stride;
+        if src_off + dst_stride <= st.orig_bgra.len() && dst_off + dst_stride <= dst_slice.len() {
+            dst_slice[dst_off..dst_off + dst_stride]
+                .copy_from_slice(&st.orig_bgra[src_off..src_off + dst_stride]);
+        }
+    }
 
     for ann in &st.annotations {
         draw_annotation_gdi(mem_dc, ann, &st.orig_bgra, st.w, st.h, sel.left, sel.top);
@@ -1494,7 +1660,8 @@ unsafe extern "system" fn pin_wnd_proc(
             } else if ctrl && vk == 0x53 {
                 let ptr = GetWindowLongPtrW(hwnd, -21) as *mut PinWindowState;
                 if !ptr.is_null() {
-                    save_png_dialog(hwnd, &(*ptr).png_data);
+                    let st = &*ptr;
+                    (st.callbacks.on_save_png)(st.png_data.clone());
                 }
             }
             0
@@ -1507,7 +1674,7 @@ unsafe extern "system" fn pin_wnd_proc(
                 match cmd {
                     PIN_CMD_COPY => (st.callbacks.on_copy_png)(st.png_data.clone()),
                     PIN_CMD_SHARE => (st.callbacks.on_share_png)(st.png_data.clone()),
-                    PIN_CMD_SAVE => save_png_dialog(hwnd, &st.png_data),
+                    PIN_CMD_SAVE => (st.callbacks.on_save_png)(st.png_data.clone()),
                     PIN_CMD_RESET => {
                         st.zoom = 1.0;
                         let _ = SetWindowPos(
@@ -1555,7 +1722,10 @@ unsafe extern "system" fn pin_wnd_proc(
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
 
-                SetStretchBltMode(hdc, HALFTONE as i32);
+                SetStretchBltMode(
+                    hdc,
+                    if dst_w == st.img_w && dst_h == st.img_h { 3 } else { HALFTONE as i32 },
+                );
                 StretchDIBits(
                     hdc,
                     0,
@@ -1572,8 +1742,8 @@ unsafe extern "system" fn pin_wnd_proc(
                     SRCCOPY,
                 );
 
-                // 1.5px 青色细边框
-                let pen = CreatePen(PS_SOLID as i32, 2, 0x00FB_CE_38);
+                // Snipaste 风格亮蓝边框 (#2080F7)
+                let pen = CreatePen(PS_SOLID as i32, 2, 0x00F7_8020);
                 let op = SelectObject(hdc, pen as _);
                 let nb = windows_sys::Win32::Graphics::Gdi::GetStockObject(5);
                 let ob = SelectObject(hdc, nb);
@@ -1731,19 +1901,25 @@ extern "system" {
     fn GetSaveFileNameW(sfn: *mut SaveFileNameW) -> BOOL;
 }
 
-unsafe fn save_png_dialog(hwnd: HWND, png_data: &[u8]) {
+pub unsafe fn save_png_dialog(
+    hwnd: HWND,
+    png_data: &[u8],
+    initial_dir: Option<&PathBuf>,
+) -> Option<PathBuf> {
     let mut buf = vec![0u16; 1024];
     let default_name: Vec<u16> = "MagicKVM-Screenshot.png".encode_utf16().collect();
     buf[..default_name.len()].copy_from_slice(&default_name);
     let filter = to_w("PNG 图片 (*.png)\0*.png\0");
     let def_ext = to_w("png");
     let title = to_w("保存截图为 PNG");
+    let init_w = initial_dir.map(|p| to_w(&p.to_string_lossy()));
     let mut sfn: SaveFileNameW = std::mem::zeroed();
     sfn.l_struct_size = std::mem::size_of::<SaveFileNameW>() as u32;
     sfn.hwnd_owner = hwnd;
     sfn.lpstr_filter = filter.as_ptr();
     sfn.lpstr_file = buf.as_mut_ptr();
     sfn.n_max_file = buf.len() as u32;
+    sfn.lpstr_initial_dir = init_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
     sfn.lpstr_title = title.as_ptr();
     sfn.lpstr_def_ext = def_ext.as_ptr();
     sfn.flags = 0x0000_0002 | 0x0000_0008; // OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
@@ -1751,8 +1927,11 @@ unsafe fn save_png_dialog(hwnd: HWND, png_data: &[u8]) {
     if GetSaveFileNameW(&mut sfn) != 0 {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         let path = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
-        let _ = std::fs::write(path, png_data);
+        if std::fs::write(&path, png_data).is_ok() {
+            return Some(path);
+        }
     }
+    None
 }
 
 // MARK: - 小工具函数

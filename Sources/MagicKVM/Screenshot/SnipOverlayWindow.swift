@@ -11,7 +11,7 @@ public enum SnipActionResult {
     case cancelled
 }
 
-/// Snipaste 风格全屏冻屏框选与标注覆盖窗口
+/// Snipaste 风格全屏冻屏框选与标注覆盖面板（.nonactivatingPanel 确保结束截图绝不唤起后台主窗口）
 @MainActor
 public final class SnipOverlayWindow: NSPanel {
     private let canvasView: SnipCanvasView
@@ -23,11 +23,13 @@ public final class SnipOverlayWindow: NSPanel {
 
         super.init(
             contentRect: captured.screenFrame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
+        isFloatingPanel = true
+        becomesKeyOnlyIfNeeded = false
         isOpaque = true
         backgroundColor = .black
         level = .screenSaver
@@ -47,11 +49,11 @@ public final class SnipOverlayWindow: NSPanel {
     }
 
     public override var canBecomeKey: Bool { true }
-    public override var canBecomeMain: Bool { true }
+    public override var canBecomeMain: Bool { false }
 
     public func present() {
-        makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        orderFrontRegardless()
+        makeKey()
         makeFirstResponder(canvasView)
     }
 }
@@ -62,6 +64,72 @@ private enum DragMode {
     case movingSelection(lastPoint: CGPoint)
     case resizingHandle(index: Int) // 0..7 顺时针：TL, T, TR, R, BR, B, BL, L
     case drawingAnnotation
+    case erasing
+}
+
+/// 带悬停亮底的 Snipaste 风格紧凑图标按钮
+private final class SnipToolbarIconButton: NSButton {
+    var isActiveTool: Bool = false {
+        didSet { updateHighlight() }
+    }
+    private var isHovered: Bool = false {
+        didSet { updateHighlight() }
+    }
+    private var hoverArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        imageScaling = .scaleProportionallyDown
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    private func updateHighlight() {
+        if isActiveTool {
+            layer?.backgroundColor = NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 0.88).cgColor
+            contentTintColor = .white
+        } else if isHovered && isEnabled {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            contentTintColor = .white
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            contentTintColor = isEnabled
+                ? NSColor(white: 0.92, alpha: 1.0)
+                : NSColor(white: 0.5, alpha: 0.55)
+        }
+    }
+
+    override var isEnabled: Bool {
+        didSet { updateHighlight() }
+    }
 }
 
 private final class SnipCanvasView: NSView, NSTextFieldDelegate {
@@ -71,16 +139,21 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private let canShareToPeer: Bool
     private var trackingArea: NSTrackingArea?
 
-    // 选区与标注状态
+    // 选区与标注历史状态
     private var selectionRect: CGRect?
     private var dragMode: DragMode = .none
     private var annotations: [AnnotationItem] = []
+    private var undoHistory: [[AnnotationItem]] = []
+    private var redoHistory: [[AnnotationItem]] = []
     private var draftAnnotation: AnnotationItem?
     private var draftOrigin: CGPoint = .zero
     private var draftPoints: [CGPoint] = []
+    private var erasedDuringCurrentStroke = false
 
-    // 当前选中的工具、颜色与线宽
+    // 当前选中的工具、形状变体、颜色与线宽
     private var activeTool: AnnotationTool = .select
+    private var lastShapeTool: AnnotationTool = .rect
+    private var activeShapeFilled: Bool = false
     private var activeColor: AnnotationColorPreset = AnnotationColorPreset.presets[0]
     private var activeLineWidth: CGFloat = 4.0
 
@@ -89,23 +162,36 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var activeTextField: NSTextField?
     private var activeTextPosition: CGPoint = .zero
 
-    // 浮动工具条视图
-    private let toolbarView = NSVisualEffectView()
-    private var toolButtons: [AnnotationTool: NSButton] = [:]
+    // 主图标栏 + 二级属性栏
+    private let toolbarContainer = NSView()
+    private let secondaryContainer = NSView()
+
+    private var shapeBtn: SnipToolbarIconButton?
+    private var toolButtons: [AnnotationTool: SnipToolbarIconButton] = [:]
+    private var undoButton: SnipToolbarIconButton?
+    private var redoButton: SnipToolbarIconButton?
+    private var shareButton: SnipToolbarIconButton?
+
+    private var shapeModeButtons: [SnipToolbarIconButton] = []
+    private var shapeDividerView: NSView?
     private var colorButtons: [NSButton] = []
-    private var widthButtons: [NSButton] = []
-    private var shareButton: NSButton?
-    private var undoButton: NSButton?
+    private var widthButtons: [SnipToolbarIconButton] = []
 
     init(captured: CapturedScreen, canShareToPeer: Bool) {
         self.captured = captured
         self.canShareToPeer = canShareToPeer
         super.init(frame: NSRect(origin: .zero, size: captured.screenFrame.size))
-        setupToolbar()
+        wantsLayer = true
+        setupToolbars()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        layer?.contentsScale = window?.backingScaleFactor ?? captured.backingScaleFactor
     }
 
     override func updateTrackingAreas() {
@@ -134,6 +220,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         }
 
         let cmd = event.modifierFlags.contains(.command)
+        let shift = event.modifierFlags.contains(.shift)
+        let opt = event.modifierFlags.contains(.option)
+
         switch event.keyCode {
         case 53: // Esc
             onFinish?(.cancelled)
@@ -143,81 +232,156 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             } else {
                 commitAction(.copy)
             }
-        case 17: // T
+        case 17, 99: // T 或 F3 贴图
             commitAction(.pin)
-        case 6 where cmd: // Cmd+Z
+        case 6 where cmd && shift: // Cmd+Shift+Z 重做
+            redoLastAnnotation()
+        case 6 where cmd: // Cmd+Z 撤销
             undoLastAnnotation()
-        case 8 where cmd: // Cmd+C
+        case 16 where cmd: // Cmd+Y 重做
+            redoLastAnnotation()
+        case 8 where cmd: // Cmd+C 复制
             commitAction(.copy)
-        case 8 where !cmd: // C (取色复制)
+        case 8 where !cmd: // C 取色复制
             copyHoveredColorHex()
-        case 1 where cmd: // Cmd+S
+        case 1 where cmd: // Cmd+S 保存
             commitAction(.save)
+        case 123, 124, 125, 126: // 方向键精确微调选区
+            nudgeSelection(keyCode: event.keyCode, step: shift ? 10.0 : 1.0, resize: opt)
         default:
             super.keyDown(with: event)
         }
+    }
+
+    private func nudgeSelection(keyCode: UInt16, step: CGFloat, resize: Bool) {
+        guard var sel = selectionRect else { return }
+        let dx: CGFloat = keyCode == 123 ? -step : (keyCode == 124 ? step : 0)
+        let dy: CGFloat = keyCode == 125 ? -step : (keyCode == 126 ? step : 0)
+        if resize {
+            sel.size.width = max(8, min(bounds.width - sel.origin.x, sel.size.width + dx))
+            sel.size.height = max(8, min(bounds.height - sel.origin.y, sel.size.height + dy))
+        } else {
+            sel.origin.x = min(max(0, sel.origin.x + dx), bounds.width - sel.width)
+            sel.origin.y = min(max(0, sel.origin.y + dy), bounds.height - sel.height)
+        }
+        selectionRect = AnnotationRenderer.alignRectToPixelGrid(sel, scale: captured.backingScaleFactor)
+        layoutToolbars(around: selectionRect!)
+        needsDisplay = true
     }
 
     // MARK: - 鼠标交互
 
     override func mouseMoved(with event: NSEvent) {
         hoverPoint = convert(event.locationInWindow, from: nil)
+        updateCursorForHover()
         needsDisplay = true
     }
 
+    private func updateCursorForHover() {
+        guard let hp = hoverPoint else {
+            NSCursor.crosshair.set()
+            return
+        }
+        if !toolbarContainer.isHidden && toolbarContainer.frame.contains(hp) {
+            NSCursor.arrow.set()
+            return
+        }
+        if !secondaryContainer.isHidden && secondaryContainer.frame.contains(hp) {
+            NSCursor.arrow.set()
+            return
+        }
+        if let sel = selectionRect {
+            if let handleIdx = hitTestHandle(at: hp, selection: sel) {
+                switch handleIdx {
+                case 1, 5: NSCursor.resizeUpDown.set()
+                case 3, 7: NSCursor.resizeLeftRight.set()
+                default: NSCursor.crosshair.set()
+                }
+                return
+            }
+            if activeTool == .select && sel.contains(hp) {
+                NSCursor.openHand.set()
+                return
+            }
+        }
+        NSCursor.crosshair.set()
+    }
+
     override func rightMouseDown(with event: NSEvent) {
-        onFinish?(.cancelled)
+        if activeTextField != nil {
+            activeTextField?.removeFromSuperview()
+            activeTextField = nil
+            window?.makeFirstResponder(self)
+            return
+        }
+        // Snipaste 经典右键：处于标注工具时先退回选区模式，否则取消截图
+        if activeTool != .select {
+            activeTool = .select
+            refreshToolbarState()
+            if let sel = selectionRect {
+                layoutToolbars(around: sel)
+            }
+            updateCursorForHover()
+            needsDisplay = true
+        } else {
+            onFinish?(.cancelled)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
+        let rawPt = convert(event.locationInWindow, from: nil)
+        let pt = alignPoint(rawPt)
         hoverPoint = pt
 
-        // 提交正在编辑的文字框
         if activeTextField != nil {
             commitActiveTextField()
         }
 
-        // 双击选区内部直接复制
         if event.clickCount == 2, let sel = selectionRect, sel.contains(pt), activeTool == .select {
             commitAction(.copy)
             return
         }
 
         guard let sel = selectionRect else {
-            toolbarView.isHidden = true
+            hideToolbars()
             dragMode = .creatingSelection(anchor: pt)
             selectionRect = CGRect(origin: pt, size: .zero)
             needsDisplay = true
             return
         }
 
-        // 检查 8 个手柄
-        if let handleIdx = hitTestHandle(at: pt, selection: sel) {
-            toolbarView.isHidden = true
+        if let handleIdx = hitTestHandle(at: rawPt, selection: sel) {
+            hideToolbars()
             dragMode = .resizingHandle(index: handleIdx)
             return
         }
 
-        // 选区外拖拽重新框选（当尚未有标注且为 select 工具时）
-        if !sel.contains(pt) && annotations.isEmpty && activeTool == .select {
-            toolbarView.isHidden = true
+        if !sel.contains(rawPt) && annotations.isEmpty && activeTool == .select {
+            hideToolbars()
             dragMode = .creatingSelection(anchor: pt)
             selectionRect = CGRect(origin: pt, size: .zero)
             needsDisplay = true
             return
         }
 
-        guard sel.contains(pt) else { return }
+        guard sel.contains(rawPt) else { return }
 
         if activeTool == .select {
-            toolbarView.isHidden = true
+            hideToolbars()
             dragMode = .movingSelection(lastPoint: pt)
+            NSCursor.closedHand.set()
+            return
+        }
+
+        if activeTool == .eraser {
+            dragMode = .erasing
+            erasedDuringCurrentStroke = false
+            eraseAnnotations(at: rawPt)
             return
         }
 
         if activeTool == .text {
-            beginTextInput(at: pt)
+            beginTextInput(at: rawPt)
             return
         }
 
@@ -229,14 +393,16 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        let pt = clampToBounds(convert(event.locationInWindow, from: nil))
+        let rawPt = clampToBounds(convert(event.locationInWindow, from: nil))
+        let pt = alignPoint(rawPt)
         hoverPoint = pt
 
         switch dragMode {
         case .none:
             break
         case .creatingSelection(let anchor):
-            selectionRect = AnnotationRenderer.normalizedRect(from: anchor, to: pt)
+            let rawSel = AnnotationRenderer.normalizedRect(from: anchor, to: pt)
+            selectionRect = AnnotationRenderer.alignRectToPixelGrid(rawSel, scale: captured.backingScaleFactor)
             needsDisplay = true
         case .movingSelection(let last):
             guard var sel = selectionRect else { return }
@@ -244,17 +410,20 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             let dy = pt.y - last.y
             sel.origin.x = min(max(0, sel.origin.x + dx), bounds.width - sel.width)
             sel.origin.y = min(max(0, sel.origin.y + dy), bounds.height - sel.height)
-            selectionRect = sel
+            selectionRect = AnnotationRenderer.alignRectToPixelGrid(sel, scale: captured.backingScaleFactor)
             dragMode = .movingSelection(lastPoint: pt)
             needsDisplay = true
         case .resizingHandle(let idx):
             guard let sel = selectionRect else { return }
-            selectionRect = resizedRect(sel, handleIndex: idx, to: pt)
+            let rawResized = resizedRect(sel, handleIndex: idx, to: pt)
+            selectionRect = AnnotationRenderer.alignRectToPixelGrid(rawResized, scale: captured.backingScaleFactor)
             needsDisplay = true
         case .drawingAnnotation:
             draftPoints.append(pt)
             updateDraftAnnotation(currentPoint: pt)
             needsDisplay = true
+        case .erasing:
+            eraseAnnotations(at: rawPt)
         }
     }
 
@@ -262,22 +431,47 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         switch dragMode {
         case .creatingSelection, .movingSelection, .resizingHandle:
             if let sel = selectionRect, sel.width >= 6, sel.height >= 6 {
-                layoutToolbar(around: sel)
+                layoutToolbars(around: sel)
             } else {
                 selectionRect = nil
-                toolbarView.isHidden = true
+                hideToolbars()
             }
         case .drawingAnnotation:
             if let item = draftAnnotation {
-                annotations.append(item)
+                pushAnnotationMutation {
+                    annotations.append(item)
+                }
                 draftAnnotation = nil
                 refreshToolbarState()
             }
+        case .erasing:
+            erasedDuringCurrentStroke = false
         case .none:
             break
         }
         dragMode = .none
+        updateCursorForHover()
         needsDisplay = true
+    }
+
+    private func eraseAnnotations(at point: CGPoint) {
+        guard let hitIdx = annotations.lastIndex(where: { AnnotationRenderer.hitTest($0, point: point) }) else {
+            return
+        }
+        if !erasedDuringCurrentStroke {
+            undoHistory.append(annotations)
+            redoHistory.removeAll()
+            erasedDuringCurrentStroke = true
+        }
+        annotations.remove(at: hitIdx)
+        refreshToolbarState()
+        needsDisplay = true
+    }
+
+    private func pushAnnotationMutation(_ mutate: () -> Void) {
+        undoHistory.append(annotations)
+        redoHistory.removeAll()
+        mutate()
     }
 
     // MARK: - 绘制画面
@@ -285,10 +479,13 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // 1. 底层高清截图
+        // 1. 1:1 像素对齐无插值绘制冻结截图
+        ctx.saveGState()
+        ctx.interpolationQuality = .none
         ctx.draw(captured.cgImage, in: bounds)
+        ctx.restoreGState()
 
-        // 2. 暗色遮罩（选区内部镂空，保持原亮）
+        // 2. 暗色遮罩（选区内部保持原亮）
         ctx.saveGState()
         ctx.setFillColor(NSColor.black.withAlphaComponent(0.48).cgColor)
         if let sel = selectionRect, sel.width > 0, sel.height > 0 {
@@ -303,7 +500,6 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
 
         guard let sel = selectionRect, sel.width > 0, sel.height > 0 else {
-            // 未形成选区时绘制光标十字线与放大镜
             if let hp = hoverPoint {
                 drawCrosshair(at: hp, in: ctx)
                 drawMagnifier(at: hp, in: ctx)
@@ -311,7 +507,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 3. 选区内裁剪绘制已有标注及草稿标注
+        // 3. 选区内绘制所有标注与当前草稿
         ctx.saveGState()
         ctx.clip(to: sel)
         for item in annotations {
@@ -332,27 +528,27 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         }
         ctx.restoreGState()
 
-        // 4. 选区亮青色边框与 8 手柄
+        // 4. Snipaste 同款亮蓝选区边框（#2080F7）与 8 个蓝底白圈圆形手柄
+        let snipBlue = NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 1.0).cgColor
         ctx.saveGState()
-        ctx.setStrokeColor(NSColor(srgbRed: 0.22, green: 0.80, blue: 0.98, alpha: 1.0).cgColor)
-        ctx.setLineWidth(2.0)
+        ctx.setStrokeColor(snipBlue)
+        ctx.setLineWidth(1.5)
         ctx.stroke(sel)
 
         for handleRect in handleRects(for: sel) {
-            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.setFillColor(snipBlue)
             ctx.fillEllipse(in: handleRect)
-            ctx.setStrokeColor(NSColor(srgbRed: 0.14, green: 0.54, blue: 0.96, alpha: 1.0).cgColor)
+            ctx.setStrokeColor(NSColor.white.cgColor)
             ctx.setLineWidth(1.5)
             ctx.strokeEllipse(in: handleRect)
         }
         ctx.restoreGState()
 
-        // 5. 左上角像素尺寸胶囊
-        let pxW = Int((sel.width * captured.backingScaleFactor).rounded())
-        let pxH = Int((sel.height * captured.backingScaleFactor).rounded())
-        drawSizeBadge(text: "\(pxW) × \(pxH)", near: sel, in: ctx)
+        // 5. Snipaste 同款左上角尺寸胶囊（W × H pt）
+        let ptW = Int(sel.width.rounded())
+        let ptH = Int(sel.height.rounded())
+        drawSizeBadge(text: "\(ptW) × \(ptH) pt", near: sel, in: ctx)
 
-        // 拖拽框选或调整手柄期间同步展示放大镜精确定位
         if case .creatingSelection = dragMode, let hp = hoverPoint {
             drawMagnifier(at: hp, in: ctx)
         } else if case .resizingHandle = dragMode, let hp = hoverPoint {
@@ -362,7 +558,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
     private func drawCrosshair(at pt: CGPoint, in ctx: CGContext) {
         ctx.saveGState()
-        ctx.setStrokeColor(NSColor(srgbRed: 0.25, green: 0.86, blue: 0.98, alpha: 0.6).cgColor)
+        ctx.setStrokeColor(NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 0.72).cgColor)
         ctx.setLineWidth(1.0)
         ctx.move(to: CGPoint(x: 0, y: pt.y))
         ctx.addLine(to: CGPoint(x: bounds.width, y: pt.y))
@@ -374,30 +570,34 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
     private func drawSizeBadge(text: String, near sel: CGRect, in ctx: CGContext) {
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
             .foregroundColor: NSColor.white
         ]
         let attrStr = NSAttributedString(string: text, attributes: attrs)
         let textSize = attrStr.size()
-        let badgeSize = CGSize(width: textSize.width + 14, height: 22)
+        let badgeSize = CGSize(width: textSize.width + 16, height: 24)
         let badgeY = sel.maxY + 6 + badgeSize.height <= bounds.height ? sel.maxY + 6 : sel.maxY - badgeSize.height - 6
         let badgeOrigin = CGPoint(x: min(sel.minX, bounds.width - badgeSize.width - 8), y: max(6, badgeY))
         let badgeRect = CGRect(origin: badgeOrigin, size: badgeSize)
 
-        let path = CGPath(roundedRect: badgeRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.76).cgColor)
+        let path = CGPath(roundedRect: badgeRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+        ctx.setFillColor(NSColor(white: 0.12, alpha: 0.90).cgColor)
         ctx.addPath(path)
         ctx.fillPath()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(path)
+        ctx.strokePath()
 
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        attrStr.draw(at: CGPoint(x: badgeRect.minX + 7, y: badgeRect.minY + 3))
+        attrStr.draw(at: CGPoint(x: badgeRect.minX + 8, y: badgeRect.minY + 4))
         NSGraphicsContext.restoreGraphicsState()
     }
 
     private func drawMagnifier(at pt: CGPoint, in ctx: CGContext) {
-        let magSize: CGFloat = 116
-        let infoHeight: CGFloat = 42
+        let magSize: CGFloat = 120
+        let infoHeight: CGFloat = 44
         let offset: CGFloat = 20
 
         var mx = pt.x + offset
@@ -413,17 +613,16 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let imgRect = CGRect(x: mx, y: my + infoHeight, width: magSize, height: magSize)
 
         ctx.saveGState()
-        let bgPath = CGPath(roundedRect: boxRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-        ctx.setFillColor(NSColor(white: 0.1, alpha: 0.92).cgColor)
+        let bgPath = CGPath(roundedRect: boxRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+        ctx.setFillColor(NSColor(white: 0.11, alpha: 0.94).cgColor)
         ctx.addPath(bgPath)
         ctx.fillPath()
 
-        // 截取以光标为中心的 15x15 逻辑像素放大绘制
         let scaleX = CGFloat(captured.cgImage.width) / bounds.width
         let scaleY = CGFloat(captured.cgImage.height) / bounds.height
         let pxX = Int((pt.x * scaleX).rounded())
         let pxY = Int(((bounds.height - pt.y) * scaleY).rounded())
-        let patchRadius = 10
+        let patchRadius = 9
         let cropRect = CGRect(
             x: pxX - patchRadius,
             y: pxY - patchRadius,
@@ -433,13 +632,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         if let sub = captured.cgImage.cropping(to: cropRect) {
             ctx.saveGState()
-            let imgPath = CGPath(roundedRect: imgRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+            let imgPath = CGPath(roundedRect: imgRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
             ctx.addPath(imgPath)
             ctx.clip()
             ctx.interpolationQuality = .none
             ctx.draw(sub, in: imgRect)
 
-            // 中心像素高亮方框
             let cell = magSize / CGFloat(patchRadius * 2 + 1)
             let centerBox = CGRect(
                 x: imgRect.midX - cell * 0.5,
@@ -447,19 +645,19 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
                 width: cell,
                 height: cell
             )
-            ctx.setStrokeColor(NSColor(srgbRed: 0.22, green: 0.85, blue: 0.98, alpha: 1).cgColor)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 1.0).cgColor)
             ctx.setLineWidth(1.5)
             ctx.stroke(centerBox)
             ctx.restoreGState()
         }
 
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.24).cgColor)
         ctx.setLineWidth(1.0)
         ctx.addPath(bgPath)
         ctx.strokePath()
 
         let hex = sampledHexColor(atPixelX: pxX, pixelY: pxY) ?? "#000000"
-        let text = "\(pxX),\(pxY)  \(hex)\n按 C 复制色值"
+        let text = "\(pxX), \(pxY)  \(hex)\n按 C 复制色值"
         let para = NSMutableParagraphStyle()
         para.alignment = .center
         let attrs: [NSAttributedString.Key: Any] = [
@@ -469,76 +667,142 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         ]
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        NSAttributedString(string: text, attributes: attrs).draw(in: CGRect(x: mx + 4, y: my + 5, width: magSize - 8, height: infoHeight - 8))
+        NSAttributedString(string: text, attributes: attrs).draw(in: CGRect(x: mx + 4, y: my + 6, width: magSize - 8, height: infoHeight - 10))
         NSGraphicsContext.restoreGraphicsState()
         ctx.restoreGState()
     }
 
-    // MARK: - 浮动标注与操作工具栏
+    // MARK: - Snipaste 同款双层紧凑图标浮动栏
 
-    private func setupToolbar() {
-        toolbarView.material = .hudWindow
-        toolbarView.blendingMode = .withinWindow
-        toolbarView.state = .active
-        toolbarView.wantsLayer = true
-        toolbarView.layer?.cornerRadius = 10
-        toolbarView.layer?.masksToBounds = true
-        toolbarView.layer?.borderWidth = 1
-        toolbarView.layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
-        toolbarView.isHidden = true
+    private func setupToolbars() {
+        setupPrimaryToolbar()
+        setupSecondaryBar()
+        refreshToolbarState()
+    }
+
+    private func setupPrimaryToolbar() {
+        toolbarContainer.wantsLayer = true
+        toolbarContainer.layer?.backgroundColor = NSColor(srgbRed: 0.145, green: 0.145, blue: 0.155, alpha: 0.95).cgColor
+        toolbarContainer.layer?.cornerRadius = 7
+        toolbarContainer.layer?.borderWidth = 1
+        toolbarContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        toolbarContainer.shadow = {
+            let s = NSShadow()
+            s.shadowBlurRadius = 10
+            s.shadowOffset = NSSize(width: 0, height: -2)
+            s.shadowColor = NSColor.black.withAlphaComponent(0.45)
+            return s
+        }()
+        toolbarContainer.isHidden = true
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 2
+        row.edgeInsets = NSEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        // 1. 形状按钮（点击选中矩形/椭圆，可点二级栏切换矩形/椭圆/实心）
+        let shBtn = makeIconButton(symbol: "square.on.circle", tip: "图形标注（矩形 / 椭圆）", action: #selector(onTapShapeGroup))
+        self.shapeBtn = shBtn
+        row.addArrangedSubview(shBtn)
+
+        let drawTools: [(AnnotationTool, String)] = [
+            (.arrow, "箭头"),
+            (.pen, "画笔"),
+            (.highlighter, "荧光记号笔"),
+            (.mosaic, "像素马赛克"),
+            (.text, "文字"),
+            (.eraser, "橡皮擦（点击或擦除已有标注）")
+        ]
+        for (idx, pair) in drawTools.enumerated() {
+            let btn = makeIconButton(symbol: pair.0.symbolName, tip: pair.1, action: #selector(onSelectDrawTool(_:)))
+            btn.tag = idx
+            toolButtons[pair.0] = btn
+            row.addArrangedSubview(btn)
+        }
+
+        row.addArrangedSubview(makeSeparator())
+
+        // 2. 撤销 / 重做
+        let uBtn = makeIconButton(symbol: "arrow.uturn.backward", tip: "撤销 (⌘Z)", action: #selector(onUndo))
+        self.undoButton = uBtn
+        row.addArrangedSubview(uBtn)
+
+        let rBtn = makeIconButton(symbol: "arrow.uturn.forward", tip: "重做 (⌘⇧Z / ⌘Y)", action: #selector(onRedo))
+        self.redoButton = rBtn
+        row.addArrangedSubview(rBtn)
+
+        row.addArrangedSubview(makeSeparator())
+
+        // 3. 取消 / 贴图 / 发对端 / 保存 / 完成复制
+        row.addArrangedSubview(makeIconButton(symbol: "xmark", tip: "取消截图 (Esc)", action: #selector(onCancel)))
+        row.addArrangedSubview(makeIconButton(symbol: "pin", tip: "贴到桌面置顶 (T / F3)", action: #selector(onPin)))
+
+        let sBtn = makeIconButton(
+            symbol: "paperplane",
+            tip: canShareToPeer ? "发送到局域网对端屏幕 (⌘Enter)" : "发送到局域网对端（需先连接设备）",
+            action: #selector(onShare)
+        )
+        sBtn.isEnabled = canShareToPeer
+        self.shareButton = sBtn
+        row.addArrangedSubview(sBtn)
+
+        row.addArrangedSubview(makeIconButton(symbol: "square.and.arrow.down", tip: "保存为 PNG (⌘S)", action: #selector(onSave)))
+        let copyBtn = makeIconButton(symbol: "doc.on.doc", tip: "复制到剪贴板并完成 (Enter / 双击)", action: #selector(onCopy))
+        copyBtn.contentTintColor = NSColor(srgbRed: 0.30, green: 0.68, blue: 1.0, alpha: 1.0)
+        row.addArrangedSubview(copyBtn)
+
+        toolbarContainer.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: toolbarContainer.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: toolbarContainer.trailingAnchor),
+            row.topAnchor.constraint(equalTo: toolbarContainer.topAnchor),
+            row.bottomAnchor.constraint(equalTo: toolbarContainer.bottomAnchor)
+        ])
+        addSubview(toolbarContainer)
+    }
+
+    private func setupSecondaryBar() {
+        secondaryContainer.wantsLayer = true
+        secondaryContainer.layer?.backgroundColor = NSColor(srgbRed: 0.145, green: 0.145, blue: 0.155, alpha: 0.95).cgColor
+        secondaryContainer.layer?.cornerRadius = 7
+        secondaryContainer.layer?.borderWidth = 1
+        secondaryContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        secondaryContainer.isHidden = true
 
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 4
-        row.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        row.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        // 1. 标注工具按钮
-        let tools: [AnnotationTool] = [.rect, .ellipse, .arrow, .pen, .mosaic, .text]
-        for tool in tools {
-            let btn = NSButton()
-            btn.bezelStyle = .rounded
-            btn.isBordered = true
-            btn.image = NSImage(systemSymbolName: tool.symbolName, accessibilityDescription: tool.title)
-            btn.toolTip = tool.title
-            btn.tag = tools.firstIndex(of: tool) ?? 0
-            btn.target = self
-            btn.action = #selector(onSelectTool(_:))
-            btn.widthAnchor.constraint(equalToConstant: 30).isActive = true
-            btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
-            toolButtons[tool] = btn
+        // 图形模式子开关（空心矩形 / 空心椭圆 / 实心矩形 / 实心椭圆）
+        let shapeVariants: [(String, String, Int)] = [
+            ("rectangle", "空心矩形", 0),
+            ("circle", "空心椭圆", 1),
+            ("rectangle.fill", "实心矩形", 2),
+            ("circle.fill", "实心椭圆", 3)
+        ]
+        for (sym, tip, tag) in shapeVariants {
+            let btn = makeIconButton(symbol: sym, tip: tip, action: #selector(onSelectShapeVariant(_:)), width: 24, height: 22)
+            btn.tag = tag
+            shapeModeButtons.append(btn)
             row.addArrangedSubview(btn)
         }
+        let sDiv = makeSeparator()
+        self.shapeDividerView = sDiv
+        row.addArrangedSubview(sDiv)
 
-        row.addArrangedSubview(makeSeparator())
-
-        // 2. 6 色圆点
-        for (idx, preset) in AnnotationColorPreset.presets.enumerated() {
-            let btn = NSButton()
-            btn.title = ""
-            btn.isBordered = false
-            btn.wantsLayer = true
-            btn.layer?.backgroundColor = preset.cgColor
-            btn.layer?.cornerRadius = 8
-            btn.tag = idx
-            btn.toolTip = preset.name
-            btn.target = self
-            btn.action = #selector(onSelectColor(_:))
-            btn.widthAnchor.constraint(equalToConstant: 16).isActive = true
-            btn.heightAnchor.constraint(equalToConstant: 16).isActive = true
-            colorButtons.append(btn)
-            row.addArrangedSubview(btn)
-        }
-
-        row.addArrangedSubview(makeSeparator())
-
-        // 3. 线宽（细/中/粗）
-        let widths: [(String, CGFloat)] = [("细", 2.0), ("中", 4.0), ("粗", 7.5)]
-        for (idx, item) in widths.enumerated() {
-            let btn = NSButton(title: item.0, target: self, action: #selector(onSelectWidth(_:)))
-            btn.bezelStyle = .rounded
-            btn.controlSize = .small
+        // 3 档粗细圆点
+        let dotSizes: [(CGFloat, String)] = [(6, "细"), (10, "中"), (15, "粗")]
+        for (idx, pair) in dotSizes.enumerated() {
+            let btn = makeIconButton(symbol: "circle.fill", tip: "线宽：\(pair.1)", action: #selector(onSelectWidth(_:)), width: 24, height: 22)
+            btn.image = NSImage(
+                systemSymbolName: "circle.fill",
+                accessibilityDescription: pair.1
+            )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pair.0, weight: .regular))
             btn.tag = idx
             widthButtons.append(btn)
             row.addArrangedSubview(btn)
@@ -546,107 +810,200 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         row.addArrangedSubview(makeSeparator())
 
-        // 4. 操作按钮
-        let undoBtn = NSButton(title: "撤销", target: self, action: #selector(onUndo))
-        undoBtn.bezelStyle = .rounded
-        undoBtn.controlSize = .small
-        undoBtn.toolTip = "撤销上一条标注 (⌘Z)"
-        self.undoButton = undoBtn
-        row.addArrangedSubview(undoBtn)
+        // 8 色调色盘
+        for (idx, preset) in AnnotationColorPreset.presets.enumerated() {
+            let btn = NSButton()
+            btn.title = ""
+            btn.isBordered = false
+            btn.wantsLayer = true
+            btn.layer?.backgroundColor = preset.cgColor
+            btn.layer?.cornerRadius = 7
+            btn.tag = idx
+            btn.toolTip = preset.name
+            btn.target = self
+            btn.action = #selector(onSelectColor(_:))
+            btn.widthAnchor.constraint(equalToConstant: 14).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 14).isActive = true
+            colorButtons.append(btn)
+            row.addArrangedSubview(btn)
+        }
 
-        let saveBtn = NSButton(title: "保存", target: self, action: #selector(onSave))
-        saveBtn.bezelStyle = .rounded
-        saveBtn.controlSize = .small
-        saveBtn.toolTip = "保存为 PNG (⌘S)"
-        row.addArrangedSubview(saveBtn)
-
-        let pinBtn = NSButton(title: "贴图", target: self, action: #selector(onPin))
-        pinBtn.bezelStyle = .rounded
-        pinBtn.controlSize = .small
-        pinBtn.toolTip = "在桌面置顶贴图 (T)"
-        row.addArrangedSubview(pinBtn)
-
-        let shareBtn = NSButton(title: "发对端", target: self, action: #selector(onShare))
-        shareBtn.bezelStyle = .rounded
-        shareBtn.controlSize = .small
-        shareBtn.isEnabled = canShareToPeer
-        shareBtn.toolTip = canShareToPeer ? "发送给局域网对端并弹出贴图 (⌘Enter)" : "需先连接局域网对端设备"
-        self.shareButton = shareBtn
-        row.addArrangedSubview(shareBtn)
-
-        let cancelBtn = NSButton(title: "取消", target: self, action: #selector(onCancel))
-        cancelBtn.bezelStyle = .rounded
-        cancelBtn.controlSize = .small
-        row.addArrangedSubview(cancelBtn)
-
-        let copyBtn = NSButton(title: "完成复制 ✓", target: self, action: #selector(onCopy))
-        copyBtn.bezelStyle = .rounded
-        copyBtn.controlSize = .small
-        copyBtn.contentTintColor = .controlAccentColor
-        copyBtn.toolTip = "复制截图到剪贴板 (Enter)"
-        row.addArrangedSubview(copyBtn)
-
-        toolbarView.addSubview(row)
+        secondaryContainer.addSubview(row)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: toolbarView.trailingAnchor),
-            row.topAnchor.constraint(equalTo: toolbarView.topAnchor),
-            row.bottomAnchor.constraint(equalTo: toolbarView.bottomAnchor)
+            row.leadingAnchor.constraint(equalTo: secondaryContainer.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: secondaryContainer.trailingAnchor),
+            row.topAnchor.constraint(equalTo: secondaryContainer.topAnchor),
+            row.bottomAnchor.constraint(equalTo: secondaryContainer.bottomAnchor)
         ])
+        addSubview(secondaryContainer)
+    }
 
-        addSubview(toolbarView)
-        refreshToolbarState()
+    private func makeIconButton(
+        symbol: String,
+        tip: String,
+        action: Selector,
+        width: CGFloat = 28,
+        height: CGFloat = 26
+    ) -> SnipToolbarIconButton {
+        let btn = SnipToolbarIconButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+        btn.toolTip = tip
+        btn.target = self
+        btn.action = action
+        btn.widthAnchor.constraint(equalToConstant: width).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: height).isActive = true
+        return btn
     }
 
     private func makeSeparator() -> NSView {
         let v = NSView()
         v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.25).cgColor
+        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
         v.widthAnchor.constraint(equalToConstant: 1).isActive = true
-        v.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 16).isActive = true
         return v
     }
 
-    private func layoutToolbar(around sel: CGRect) {
-        let fitting = toolbarView.fittingSize
-        let margin: CGFloat = 8
-        var x = sel.maxX - fitting.width
-        x = max(margin, min(x, bounds.width - fitting.width - margin))
+    private func hideToolbars() {
+        toolbarContainer.isHidden = true
+        secondaryContainer.isHidden = true
+    }
 
-        var y = sel.minY - fitting.height - margin
+    private var shouldShowSecondaryBar: Bool {
+        switch activeTool {
+        case .rect, .ellipse, .arrow, .pen, .highlighter, .mosaic, .text:
+            return true
+        case .select, .eraser:
+            return false
+        }
+    }
+
+    private func layoutToolbars(around sel: CGRect) {
+        let mainSize = toolbarContainer.fittingSize
+        let margin: CGFloat = 8
+        let gap: CGFloat = 5
+        var x = sel.maxX - mainSize.width
+        x = max(margin, min(x, bounds.width - mainSize.width - margin))
+
+        var y = sel.minY - mainSize.height - margin
+        var placeAbove = false
         if y < margin {
             y = sel.maxY + margin
+            placeAbove = true
         }
-        if y + fitting.height > bounds.height - margin {
+        if y + mainSize.height > bounds.height - margin {
             y = max(margin, sel.minY + margin)
+            placeAbove = false
         }
 
-        toolbarView.frame = CGRect(x: x, y: y, width: fitting.width, height: fitting.height)
-        toolbarView.isHidden = false
+        toolbarContainer.frame = CGRect(x: x, y: y, width: mainSize.width, height: mainSize.height)
+        toolbarContainer.isHidden = false
+
+        guard shouldShowSecondaryBar else {
+            secondaryContainer.isHidden = true
+            return
+        }
+
+        let secSize = secondaryContainer.fittingSize
+        let secX = max(margin, min(x, bounds.width - secSize.width - margin))
+        var secY = placeAbove ? (y + mainSize.height + gap) : (y - secSize.height - gap)
+        if secY < margin {
+            secY = y + mainSize.height + gap
+        }
+        if secY + secSize.height > bounds.height - margin {
+            secY = y - secSize.height - gap
+        }
+        secondaryContainer.frame = CGRect(x: secX, y: secY, width: secSize.width, height: secSize.height)
+        secondaryContainer.isHidden = false
     }
 
     private func refreshToolbarState() {
+        let isShapeActive = (activeTool == .rect || activeTool == .ellipse)
+        shapeBtn?.isActiveTool = isShapeActive
+        let shapeSymbol = isShapeActive
+            ? (activeShapeFilled ? (activeTool == .rect ? "rectangle.fill" : "circle.fill") : activeTool.symbolName)
+            : "square.on.circle"
+        shapeBtn?.image = NSImage(systemSymbolName: shapeSymbol, accessibilityDescription: "图形标注")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+
         for (tool, btn) in toolButtons {
-            btn.contentTintColor = (tool == activeTool) ? .controlAccentColor : .white
+            btn.isActiveTool = (tool == activeTool)
         }
+
+        for (idx, btn) in shapeModeButtons.enumerated() {
+            btn.isHidden = !isShapeActive
+            let matchRect = (idx == 0 && activeTool == .rect && !activeShapeFilled)
+            let matchEllipse = (idx == 1 && activeTool == .ellipse && !activeShapeFilled)
+            let matchRectFill = (idx == 2 && activeTool == .rect && activeShapeFilled)
+            let matchEllipseFill = (idx == 3 && activeTool == .ellipse && activeShapeFilled)
+            btn.isActiveTool = matchRect || matchEllipse || matchRectFill || matchEllipseFill
+        }
+        shapeDividerView?.isHidden = !isShapeActive
+
         for (idx, btn) in colorButtons.enumerated() {
             let selected = AnnotationColorPreset.presets[idx] == activeColor
-            btn.layer?.borderWidth = selected ? 2.5 : 1.0
-            btn.layer?.borderColor = (selected ? NSColor.white : NSColor.black.withAlphaComponent(0.4)).cgColor
+            btn.layer?.borderWidth = selected ? 2.0 : 1.0
+            btn.layer?.borderColor = (selected ? NSColor.white : NSColor.black.withAlphaComponent(0.45)).cgColor
         }
+
         let widths: [CGFloat] = [2.0, 4.0, 7.5]
         for (idx, btn) in widthButtons.enumerated() {
-            btn.contentTintColor = abs(widths[idx] - activeLineWidth) < 0.5 ? .controlAccentColor : .white
+            btn.isActiveTool = abs(widths[idx] - activeLineWidth) < 0.5
         }
-        undoButton?.isEnabled = !annotations.isEmpty
+
+        undoButton?.isEnabled = !undoHistory.isEmpty
+        redoButton?.isEnabled = !redoHistory.isEmpty
     }
 
-    @objc private func onSelectTool(_ sender: NSButton) {
-        let tools: [AnnotationTool] = [.rect, .ellipse, .arrow, .pen, .mosaic, .text]
-        guard sender.tag >= 0, sender.tag < tools.count else { return }
-        let tapped = tools[sender.tag]
+    @objc private func onTapShapeGroup() {
+        if activeTool == .rect || activeTool == .ellipse {
+            activeTool = .select
+        } else {
+            activeTool = lastShapeTool
+        }
+        refreshToolbarState()
+        if let sel = selectionRect {
+            layoutToolbars(around: sel)
+        }
+    }
+
+    @objc private func onSelectShapeVariant(_ sender: NSButton) {
+        switch sender.tag {
+        case 0:
+            activeTool = .rect
+            lastShapeTool = .rect
+            activeShapeFilled = false
+        case 1:
+            activeTool = .ellipse
+            lastShapeTool = .ellipse
+            activeShapeFilled = false
+        case 2:
+            activeTool = .rect
+            lastShapeTool = .rect
+            activeShapeFilled = true
+        case 3:
+            activeTool = .ellipse
+            lastShapeTool = .ellipse
+            activeShapeFilled = true
+        default:
+            break
+        }
+        refreshToolbarState()
+        if let sel = selectionRect {
+            layoutToolbars(around: sel)
+        }
+    }
+
+    @objc private func onSelectDrawTool(_ sender: NSButton) {
+        let drawTools: [AnnotationTool] = [.arrow, .pen, .highlighter, .mosaic, .text, .eraser]
+        guard sender.tag >= 0, sender.tag < drawTools.count else { return }
+        let tapped = drawTools[sender.tag]
         activeTool = (activeTool == tapped) ? .select : tapped
         refreshToolbarState()
+        if let sel = selectionRect {
+            layoutToolbars(around: sel)
+        }
     }
 
     @objc private func onSelectColor(_ sender: NSButton) {
@@ -663,6 +1020,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func onUndo() { undoLastAnnotation() }
+    @objc private func onRedo() { redoLastAnnotation() }
     @objc private func onSave() { commitAction(.save) }
     @objc private func onPin() { commitAction(.pin) }
     @objc private func onShare() { commitAction(.shareToPeer) }
@@ -670,8 +1028,17 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     @objc private func onCopy() { commitAction(.copy) }
 
     private func undoLastAnnotation() {
-        guard !annotations.isEmpty else { return }
-        annotations.removeLast()
+        guard let prev = undoHistory.popLast() else { return }
+        redoHistory.append(annotations)
+        annotations = prev
+        refreshToolbarState()
+        needsDisplay = true
+    }
+
+    private func redoLastAnnotation() {
+        guard let next = redoHistory.popLast() else { return }
+        undoHistory.append(annotations)
+        annotations = next
         refreshToolbarState()
         needsDisplay = true
     }
@@ -684,7 +1051,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let field = NSTextField(frame: NSRect(x: point.x, y: point.y - 12, width: 220, height: 28))
         field.isBordered = true
         field.bezelStyle = .roundedBezel
-        field.backgroundColor = NSColor.black.withAlphaComponent(0.7)
+        field.backgroundColor = NSColor.black.withAlphaComponent(0.78)
         field.textColor = activeColor.nsColor
         field.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
         field.placeholderString = "输入文字，回车确认"
@@ -717,7 +1084,9 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         activeTextField = nil
         window?.makeFirstResponder(self)
         if !text.isEmpty {
-            annotations.append(.text(content: text, position: activeTextPosition, color: activeColor, fontSize: fontSize))
+            pushAnnotationMutation {
+                annotations.append(.text(content: text, position: activeTextPosition, color: activeColor, fontSize: fontSize))
+            }
             refreshToolbarState()
             needsDisplay = true
         }
@@ -774,19 +1143,40 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
     // MARK: - 几何辅助
 
+    private func alignPoint(_ pt: CGPoint) -> CGPoint {
+        CGPoint(
+            x: AnnotationRenderer.alignToPixelGrid(pt.x, scale: captured.backingScaleFactor),
+            y: AnnotationRenderer.alignToPixelGrid(pt.y, scale: captured.backingScaleFactor)
+        )
+    }
+
     private func updateDraftAnnotation(currentPoint: CGPoint) {
         switch activeTool {
         case .rect:
-            draftAnnotation = .rect(origin: draftOrigin, end: currentPoint, color: activeColor, lineWidth: activeLineWidth)
+            draftAnnotation = .rect(
+                origin: draftOrigin,
+                end: currentPoint,
+                color: activeColor,
+                lineWidth: activeLineWidth,
+                isFilled: activeShapeFilled
+            )
         case .ellipse:
-            draftAnnotation = .ellipse(origin: draftOrigin, end: currentPoint, color: activeColor, lineWidth: activeLineWidth)
+            draftAnnotation = .ellipse(
+                origin: draftOrigin,
+                end: currentPoint,
+                color: activeColor,
+                lineWidth: activeLineWidth,
+                isFilled: activeShapeFilled
+            )
         case .arrow:
             draftAnnotation = .arrow(start: draftOrigin, end: currentPoint, color: activeColor, lineWidth: activeLineWidth)
         case .pen:
             draftAnnotation = .pen(points: draftPoints, color: activeColor, lineWidth: activeLineWidth)
+        case .highlighter:
+            draftAnnotation = .highlighter(points: draftPoints, color: activeColor, lineWidth: activeLineWidth)
         case .mosaic:
             draftAnnotation = .mosaic(points: draftPoints, brushRadius: max(10, activeLineWidth * 3.0))
-        case .select, .text:
+        case .select, .text, .eraser:
             draftAnnotation = nil
         }
     }

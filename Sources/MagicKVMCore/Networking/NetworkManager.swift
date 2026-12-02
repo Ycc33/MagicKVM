@@ -10,6 +10,29 @@ public struct DiscoveredPeer: Identifiable, Equatable, Sendable {
     public let endpoint: NWEndpoint
 }
 
+public struct ConnectedPeerInfo: Identifiable, Equatable, Sendable {
+    public var id: String { deviceID }
+    public let deviceID: String
+    public let deviceName: String
+    public let platform: PeerPlatform
+    public let protocolVersion: Int
+    public let connectionID: UUID
+
+    public init(
+        deviceID: String,
+        deviceName: String,
+        platform: PeerPlatform,
+        protocolVersion: Int,
+        connectionID: UUID
+    ) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.platform = platform
+        self.protocolVersion = protocolVersion
+        self.connectionID = connectionID
+    }
+}
+
 public enum NetworkSessionState: Equatable, Sendable {
     case idle
     case connecting(targetName: String)
@@ -30,10 +53,12 @@ public protocol NetworkManagerDelegate: AnyObject {
     func networkManager(_ manager: NetworkManager, didUpdateListeningPort port: UInt16?)
     func networkManager(_ manager: NetworkManager, didUpdateDiscoveredPeers peers: [DiscoveredPeer])
     func networkManager(_ manager: NetworkManager, didChangeSessionState state: NetworkSessionState)
-    func networkManager(_ manager: NetworkManager, didReceiveMessage message: WireMessage)
+    func networkManager(_ manager: NetworkManager, didUpdateConnectedPeers peers: [ConnectedPeerInfo])
+    func networkManager(_ manager: NetworkManager, didReceiveMessage message: WireMessage, fromPeer peerID: String)
+    func networkManager(_ manager: NetworkManager, didEncounterError message: String, forPeer peerID: String?)
 }
 
-/// 局域网发现（Bonjour）+ TCP 监听 + 手动 IP 直连 + 双向配对状态机
+/// 多设备局域网发现（Bonjour）+ TCP 监听 + 多对端并发加密组网 + 直通 HID 路由
 public final class NetworkManager: @unchecked Sendable {
     public static let defaultPort: UInt16 = 52525
     public static let bonjourServiceType = "_magickvm._tcp"
@@ -42,33 +67,52 @@ public final class NetworkManager: @unchecked Sendable {
     public let trustedStore: TrustedPeerStore
     public weak var delegate: NetworkManagerDelegate?
 
+    private enum SlotPhase {
+        case connecting(targetName: String)
+        case awaitingPairing(
+            remoteDeviceID: String,
+            remoteName: String,
+            remotePlatform: PeerPlatform,
+            remotePublicKey: String,
+            protocolVersion: Int,
+            pairingCode: String,
+            localAccepted: Bool,
+            remoteAccepted: Bool
+        )
+        case connected(info: ConnectedPeerInfo, publicKey: String)
+    }
+
+    private struct PeerSlot {
+        let conn: PeerConnection
+        var phase: SlotPhase
+    }
+
     private let queue = DispatchQueue(label: "com.magickvm.networkmanager", qos: .userInitiated)
     private let fastLock = NSLock()
-    private var fastActiveConnection: PeerConnection?
-    private var _onFastHIDMessage: (@Sendable (WireMessage) -> Void)?
+    private var fastPeerConnections: [String: PeerConnection] = [:]
+    private var fastConnToPeerID: [UUID: String] = [:]
+    private var _activeHIDTargetPeerID: String?
+    private var _fastActiveConnection: PeerConnection?
+    private var _onFastHIDMessage: (@Sendable (WireMessage, String) -> Void)?
 
-    public var onFastHIDMessage: (@Sendable (WireMessage) -> Void)? {
+    public var onFastHIDMessage: (@Sendable (WireMessage, String) -> Void)? {
         get { fastLock.withLock { _onFastHIDMessage } }
         set { fastLock.withLock { _onFastHIDMessage = newValue } }
     }
 
     private var listener: NWListener?
     private var browser: NWBrowser?
-    private var activeConnection: PeerConnection?
-    private var bulkProducer: (() -> WireMessage?)?
+    private var slots: [UUID: PeerSlot] = [:]
+    private var slotOrder: [UUID] = []
+    private var peerBulkProducer: (@Sendable (String) -> WireMessage?)?
+    private var singleBulkProducer: (() -> WireMessage?)?
+    private var lastNonConnectedError: String?
 
     private var sessionState: NetworkSessionState = .idle {
         didSet {
-            if case .connected = sessionState {
-                fastLock.withLock {
-                    fastActiveConnection = activeConnection
-                }
-            } else {
-                fastLock.withLock {
-                    fastActiveConnection = nil
-                }
+            if sessionState != oldValue {
+                delegate?.networkManager(self, didChangeSessionState: sessionState)
             }
-            delegate?.networkManager(self, didChangeSessionState: sessionState)
         }
     }
 
@@ -87,12 +131,18 @@ public final class NetworkManager: @unchecked Sendable {
 
     public func stop() {
         queue.async {
-            self.activeConnection?.close()
-            self.activeConnection = nil
+            for (_, slot) in self.slots {
+                slot.conn.close()
+            }
+            self.slots.removeAll()
+            self.slotOrder.removeAll()
+            self.syncFastMapLocked()
             self.listener?.cancel()
             self.listener = nil
             self.browser?.cancel()
             self.browser = nil
+            self.lastNonConnectedError = nil
+            self.delegate?.networkManager(self, didUpdateConnectedPeers: [])
             self.sessionState = .idle
             self.delegate?.networkManager(self, didUpdateListeningPort: nil)
         }
@@ -100,6 +150,7 @@ public final class NetworkManager: @unchecked Sendable {
 
     public func connect(to peer: DiscoveredPeer) {
         queue.async {
+            self.lastNonConnectedError = nil
             let conn = NWConnection(to: peer.endpoint, using: PeerConnection.makeTCPParameters())
             self.establishConnection(conn, isOutgoing: true, targetName: peer.deviceName)
         }
@@ -109,9 +160,10 @@ public final class NetworkManager: @unchecked Sendable {
         queue.async {
             let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else {
-                self.sessionState = .error("IP 地址或端口无效")
+                self.emitErrorLocked("IP 地址或端口无效", peerID: nil)
                 return
             }
+            self.lastNonConnectedError = nil
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(trimmed), port: nwPort)
             let conn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters())
             self.establishConnection(conn, isOutgoing: true, targetName: "\(trimmed):\(port)")
@@ -119,72 +171,196 @@ public final class NetworkManager: @unchecked Sendable {
     }
 
     public func disconnect() {
+        disconnectAll()
+    }
+
+    public func disconnectAll() {
         queue.async {
-            self.activeConnection?.close()
-            self.activeConnection = nil
-            self.sessionState = .idle
+            for (_, slot) in self.slots {
+                slot.conn.close()
+            }
+            self.slots.removeAll()
+            self.slotOrder.removeAll()
+            self.lastNonConnectedError = nil
+            self.syncFastMapLocked()
+            self.publishStateLocked()
+        }
+    }
+
+    public func disconnect(peerID: String) {
+        queue.async {
+            let matchingIDs = self.slots.compactMap { connID, slot -> UUID? in
+                switch slot.phase {
+                case .connected(let info, _) where info.deviceID == peerID:
+                    return connID
+                case .awaitingPairing(let rid, _, _, _, _, _, _, _) where rid == peerID:
+                    return connID
+                default:
+                    return nil
+                }
+            }
+            for cid in matchingIDs {
+                if let removed = self.slots.removeValue(forKey: cid) {
+                    removed.conn.close()
+                }
+                self.slotOrder.removeAll { $0 == cid }
+            }
+            self.syncFastMapLocked()
+            self.publishStateLocked()
+        }
+    }
+
+    /// 指定直通 HID 控制的目标设备 ID（跨屏切入某台电脑前调用）
+    public func setActiveHIDTargetPeerID(_ peerID: String?) {
+        fastLock.withLock {
+            _activeHIDTargetPeerID = peerID
+            if let peerID, let conn = fastPeerConnections[peerID] {
+                _fastActiveConnection = conn
+            } else {
+                _fastActiveConnection = nil
+            }
+        }
+    }
+
+    /// 直接发送高优先级 HID 帧给当前活跃被控设备（完全绕过 NetworkManager.queue）
+    public func sendActiveHID(_ message: WireMessage) {
+        if let conn = fastLock.withLock({ _fastActiveConnection }) {
+            conn.send(message)
+        }
+    }
+
+    /// 向指定对端（peerID == nil 时取当前活跃或首个已连接设备）发送消息
+    public func send(_ message: WireMessage, to peerID: String? = nil) {
+        let fastConn: PeerConnection? = fastLock.withLock {
+            if let peerID {
+                return fastPeerConnections[peerID]
+            }
+            return _fastActiveConnection ?? fastPeerConnections.values.first
+        }
+        if let fastConn {
+            fastConn.send(message)
+            return
+        }
+        queue.async {
+            if let peerID {
+                for slot in self.slots.values {
+                    if case .connected(let info, _) = slot.phase, info.deviceID == peerID {
+                        slot.conn.send(message)
+                        return
+                    }
+                }
+            } else if let cid = self.firstConnectedConnIDLocked(), let slot = self.slots[cid] {
+                slot.conn.send(message)
+            }
+        }
+    }
+
+    /// 向所有已连接设备广播消息（如本机剪贴板变更）
+    public func broadcast(_ message: WireMessage) {
+        let conns = fastLock.withLock { Array(fastPeerConnections.values) }
+        for conn in conns {
+            conn.send(message)
         }
     }
 
     /// 用户在 UI 点击“允许并信任”或“拒绝”配对码
     public func respondToPairing(accepted: Bool) {
         queue.async {
-            guard case .awaitingPairing(let remoteID, let remoteName, let remotePlatform, let remoteKey, let code, _, let remoteAccepted) = self.sessionState else {
+            guard let cid = self.currentPairingConnIDLocked(),
+                  var slot = self.slots[cid],
+                  case .awaitingPairing(
+                    let remoteID,
+                    let remoteName,
+                    let remotePlatform,
+                    let remoteKey,
+                    let protocolVersion,
+                    let code,
+                    _,
+                    let remoteAccepted
+                  ) = slot.phase
+            else {
                 return
             }
-            guard let conn = self.activeConnection else { return }
 
-            conn.send(.pairingDecision(accepted: accepted))
+            slot.conn.send(.pairingDecision(accepted: accepted))
 
             if !accepted {
-                self.activeConnection?.close()
-                self.activeConnection = nil
-                self.sessionState = .error("已拒绝与 \(remoteName) 配对")
+                slot.conn.close()
+                self.slots.removeValue(forKey: cid)
+                self.slotOrder.removeAll { $0 == cid }
+                self.syncFastMapLocked()
+                self.emitErrorLocked("已拒绝与 \(remoteName) 配对", peerID: remoteID)
                 return
             }
 
             if remoteAccepted {
-                self.finalizeTrustAndConnect(
+                self.finalizeTrustAndConnectLocked(
+                    connID: cid,
                     remoteID: remoteID,
                     remoteName: remoteName,
                     remotePlatform: remotePlatform,
-                    remoteKey: remoteKey
+                    remoteKey: remoteKey,
+                    protocolVersion: protocolVersion
                 )
             } else {
-                self.sessionState = .awaitingPairing(
+                slot.phase = .awaitingPairing(
                     remoteDeviceID: remoteID,
                     remoteName: remoteName,
                     remotePlatform: remotePlatform,
                     remotePublicKey: remoteKey,
+                    protocolVersion: protocolVersion,
                     pairingCode: code,
                     localAccepted: true,
                     remoteAccepted: false
                 )
+                self.slots[cid] = slot
+                self.publishStateLocked()
             }
         }
     }
 
-    public func send(_ message: WireMessage) {
-        if let conn = fastLock.withLock({ fastActiveConnection }) {
-            conn.send(message)
-            return
-        }
-        queue.async {
-            guard case .connected = self.sessionState else { return }
-            self.activeConnection?.send(message)
-        }
-    }
-
     public func setBulkProducer(_ producer: (() -> WireMessage?)?) {
-        queue.async {
-            self.bulkProducer = producer
-            self.activeConnection?.setBulkProducer(producer)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.singleBulkProducer = producer
+            for slot in self.slots.values {
+                if case .connected(let info, _) = slot.phase {
+                    let pid = info.deviceID
+                    slot.conn.setBulkProducer { [weak self] in
+                        if let peerProd = self?.peerBulkProducer {
+                            return peerProd(pid)
+                        }
+                        return self?.singleBulkProducer?()
+                    }
+                }
+            }
         }
     }
 
-    public func notifyBulkAvailable() {
-        queue.async {
-            self.activeConnection?.notifyBulkAvailable()
+    public func setPeerBulkProducer(_ producer: (@Sendable (String) -> WireMessage?)?) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.peerBulkProducer = producer
+            for slot in self.slots.values {
+                if case .connected(let info, _) = slot.phase {
+                    let pid = info.deviceID
+                    slot.conn.setBulkProducer { [weak self] in
+                        self?.peerBulkProducer?(pid)
+                    }
+                }
+            }
+        }
+    }
+
+    public func notifyBulkAvailable(forPeer peerID: String? = nil) {
+        let targetConns: [PeerConnection] = fastLock.withLock {
+            if let peerID, let conn = fastPeerConnections[peerID] {
+                return [conn]
+            }
+            return Array(fastPeerConnections.values)
+        }
+        for conn in targetConns {
+            conn.notifyBulkAvailable()
         }
     }
 
@@ -249,7 +425,7 @@ public final class NetworkManager: @unchecked Sendable {
                     if allowFallbackToAny && port != .any {
                         self.startListener(port: .any, allowFallbackToAny: false)
                     } else {
-                        self.sessionState = .error("监听端口启动失败: \(error.localizedDescription)")
+                        self.emitErrorLocked("监听端口启动失败: \(error.localizedDescription)", peerID: nil)
                         self.delegate?.networkManager(self, didUpdateListeningPort: nil)
                     }
                 case .cancelled:
@@ -261,12 +437,11 @@ public final class NetworkManager: @unchecked Sendable {
 
             newListener.newConnectionHandler = { [weak self] incoming in
                 guard let self else { return }
-                // 若当前已在有效会话或正有连接，拒绝多余并发接入或仅在空闲时接收
-                if self.activeConnection != nil {
+                if self.slots.count >= 16 {
                     incoming.cancel()
                     return
                 }
-                self.establishConnection(incoming, isOutgoing: false, targetName: "局域网来访 Mac")
+                self.establishConnection(incoming, isOutgoing: false, targetName: "局域网来访设备")
             }
 
             newListener.start(queue: queue)
@@ -275,7 +450,7 @@ public final class NetworkManager: @unchecked Sendable {
             if allowFallbackToAny && port != .any {
                 startListener(port: .any, allowFallbackToAny: false)
             } else {
-                sessionState = .error("无法创建监听服务: \(error.localizedDescription)")
+                emitErrorLocked("无法创建监听服务: \(error.localizedDescription)", peerID: nil)
             }
         }
     }
@@ -298,7 +473,6 @@ public final class NetworkManager: @unchecked Sendable {
                         peerPlatform = parsed
                     }
                 }
-                // 过滤掉本机自己的广播
                 if peerDeviceID == self.localIdentity.deviceID {
                     continue
                 }
@@ -327,7 +501,6 @@ public final class NetworkManager: @unchecked Sendable {
     }
 
     private func establishConnection(_ nwConn: NWConnection, isOutgoing: Bool, targetName: String) {
-        activeConnection?.close()
         let peerConn = PeerConnection(
             connection: nwConn,
             isOutgoing: isOutgoing,
@@ -335,22 +508,20 @@ public final class NetworkManager: @unchecked Sendable {
             trustedStore: trustedStore
         )
         let connID = peerConn.id
-        activeConnection = peerConn
-        if let bulkProducer {
-            peerConn.setBulkProducer(bulkProducer)
-        }
-        sessionState = .connecting(targetName: targetName)
+        slots[connID] = PeerSlot(conn: peerConn, phase: .connecting(targetName: targetName))
+        slotOrder.append(connID)
+        publishStateLocked()
 
         peerConn.start { [weak self] event in
             guard let self else { return }
             if case .message(let msg) = event {
                 switch msg {
                 case .hidMouseMove, .hidMouseButton, .hidScroll, .hidKey, .hidFlagsChanged:
-                    let (fastConn, fastHandler) = self.fastLock.withLock {
-                        (self.fastActiveConnection, self._onFastHIDMessage)
+                    let (senderPeerID, fastHandler) = self.fastLock.withLock {
+                        (self.fastConnToPeerID[connID], self._onFastHIDMessage)
                     }
-                    if fastConn?.id == connID, let fastHandler {
-                        fastHandler(msg)
+                    if let senderPeerID, let fastHandler {
+                        fastHandler(msg, senderPeerID)
                         return
                     }
                 default:
@@ -358,98 +529,125 @@ public final class NetworkManager: @unchecked Sendable {
                 }
             }
             self.queue.async {
-                guard self.activeConnection?.id == connID else { return }
-                self.handlePeerEvent(event, conn: peerConn)
+                guard self.slots[connID] != nil else { return }
+                self.handlePeerEventLocked(event, connID: connID)
             }
         }
     }
 
-    private func handlePeerEvent(_ event: PeerConnectionEvent, conn: PeerConnection) {
+    private func handlePeerEventLocked(_ event: PeerConnectionEvent, connID: UUID) {
+        guard var slot = slots[connID] else { return }
+
         switch event {
         case .ready:
             break
 
         case .handshakeCompleted(let remoteHello, let pairingCode, let autoTrusted):
             if autoTrusted {
-                conn.send(.pairingDecision(accepted: true))
-                // 对端若尚未信任本机，可能仍在等待人工确认，因此先标记 localAccepted = true
-                sessionState = .awaitingPairing(
+                slot.conn.send(.pairingDecision(accepted: true))
+                slot.phase = .awaitingPairing(
                     remoteDeviceID: remoteHello.deviceID,
                     remoteName: remoteHello.deviceName,
                     remotePlatform: remoteHello.platform,
                     remotePublicKey: remoteHello.identityPublicKeyBase64,
+                    protocolVersion: remoteHello.protocolVersion,
                     pairingCode: pairingCode,
                     localAccepted: true,
                     remoteAccepted: false
                 )
             } else {
-                sessionState = .awaitingPairing(
+                slot.phase = .awaitingPairing(
                     remoteDeviceID: remoteHello.deviceID,
                     remoteName: remoteHello.deviceName,
                     remotePlatform: remoteHello.platform,
                     remotePublicKey: remoteHello.identityPublicKeyBase64,
+                    protocolVersion: remoteHello.protocolVersion,
                     pairingCode: pairingCode,
                     localAccepted: false,
                     remoteAccepted: false
                 )
             }
+            slots[connID] = slot
+            publishStateLocked()
 
         case .message(let message):
             if case .pairingDecision(let accepted) = message {
-                handleRemotePairingDecision(accepted: accepted)
+                handleRemotePairingDecisionLocked(connID: connID, accepted: accepted)
                 return
             }
-            guard case .connected = sessionState else { return }
-            delegate?.networkManager(self, didReceiveMessage: message)
+            guard case .connected(let info, _) = slot.phase else { return }
+            delegate?.networkManager(self, didReceiveMessage: message, fromPeer: info.deviceID)
 
         case .failed(let errMsg):
-            activeConnection = nil
-            sessionState = .error(errMsg)
+            let failedPeerID = peerID(for: slot.phase)
+            slots.removeValue(forKey: connID)
+            slotOrder.removeAll { $0 == connID }
+            syncFastMapLocked()
+            emitErrorLocked(errMsg, peerID: failedPeerID)
 
         case .closed:
-            activeConnection = nil
-            if case .error = sessionState {
-                return
-            }
-            sessionState = .idle
+            slots.removeValue(forKey: connID)
+            slotOrder.removeAll { $0 == connID }
+            syncFastMapLocked()
+            publishStateLocked()
         }
     }
 
-    private func handleRemotePairingDecision(accepted: Bool) {
-        guard case .awaitingPairing(let remoteID, let remoteName, let remotePlatform, let remoteKey, let code, let localAccepted, _) = sessionState else {
+    private func handleRemotePairingDecisionLocked(connID: UUID, accepted: Bool) {
+        guard var slot = slots[connID],
+              case .awaitingPairing(
+                let remoteID,
+                let remoteName,
+                let remotePlatform,
+                let remoteKey,
+                let protocolVersion,
+                let code,
+                let localAccepted,
+                _
+              ) = slot.phase
+        else {
             return
         }
         if !accepted {
-            activeConnection?.close()
-            activeConnection = nil
-            sessionState = .error("对端拒绝了配对请求")
+            slot.conn.close()
+            slots.removeValue(forKey: connID)
+            slotOrder.removeAll { $0 == connID }
+            syncFastMapLocked()
+            emitErrorLocked("对端 \(remoteName) 拒绝了配对请求", peerID: remoteID)
             return
         }
         if localAccepted {
-            finalizeTrustAndConnect(
+            finalizeTrustAndConnectLocked(
+                connID: connID,
                 remoteID: remoteID,
                 remoteName: remoteName,
                 remotePlatform: remotePlatform,
-                remoteKey: remoteKey
+                remoteKey: remoteKey,
+                protocolVersion: protocolVersion
             )
         } else {
-            sessionState = .awaitingPairing(
+            slot.phase = .awaitingPairing(
                 remoteDeviceID: remoteID,
                 remoteName: remoteName,
                 remotePlatform: remotePlatform,
                 remotePublicKey: remoteKey,
+                protocolVersion: protocolVersion,
                 pairingCode: code,
                 localAccepted: false,
                 remoteAccepted: true
             )
+            slots[connID] = slot
+            publishStateLocked()
         }
     }
 
-    private func finalizeTrustAndConnect(
+    private func finalizeTrustAndConnectLocked(
+        connID: UUID,
         remoteID: String,
         remoteName: String,
         remotePlatform: PeerPlatform,
-        remoteKey: String
+        remoteKey: String,
+        protocolVersion: Int
     ) {
         do {
             try trustedStore.trust(TrustedPeer(
@@ -457,16 +655,160 @@ public final class NetworkManager: @unchecked Sendable {
                 deviceName: remoteName,
                 identityPublicKeyBase64: remoteKey
             ))
-            sessionState = .connected(
-                remoteDeviceID: remoteID,
-                remoteName: remoteName,
-                remotePlatform: remotePlatform,
-                remotePublicKey: remoteKey
+
+            // 清理同一 deviceID 的旧重复连接
+            let duplicateIDs = slots.compactMap { id, s -> UUID? in
+                guard id != connID else { return nil }
+                if peerID(for: s.phase) == remoteID {
+                    return id
+                }
+                return nil
+            }
+            for dupID in duplicateIDs {
+                if let old = slots.removeValue(forKey: dupID) {
+                    old.conn.close()
+                }
+                slotOrder.removeAll { $0 == dupID }
+            }
+
+            guard var slot = slots[connID] else { return }
+            let info = ConnectedPeerInfo(
+                deviceID: remoteID,
+                deviceName: remoteName,
+                platform: remotePlatform,
+                protocolVersion: protocolVersion,
+                connectionID: connID
             )
+            slot.phase = .connected(info: info, publicKey: remoteKey)
+            slot.conn.setBulkProducer { [weak self] in
+                if let peerProd = self?.peerBulkProducer {
+                    return peerProd(remoteID)
+                }
+                return self?.singleBulkProducer?()
+            }
+            slots[connID] = slot
+            lastNonConnectedError = nil
+            syncFastMapLocked()
+            publishStateLocked()
         } catch {
-            activeConnection?.close()
-            activeConnection = nil
-            sessionState = .error("保存信任设备失败: \(error.localizedDescription)")
+            if let removed = slots.removeValue(forKey: connID) {
+                removed.conn.close()
+            }
+            slotOrder.removeAll { $0 == connID }
+            syncFastMapLocked()
+            emitErrorLocked("保存信任设备失败: \(error.localizedDescription)", peerID: remoteID)
+        }
+    }
+
+    private func peerID(for phase: SlotPhase) -> String? {
+        switch phase {
+        case .connecting:
+            return nil
+        case .awaitingPairing(let rid, _, _, _, _, _, _, _):
+            return rid
+        case .connected(let info, _):
+            return info.deviceID
+        }
+    }
+
+    private func currentPairingConnIDLocked() -> UUID? {
+        for cid in slotOrder.reversed() {
+            if let slot = slots[cid], case .awaitingPairing = slot.phase {
+                return cid
+            }
+        }
+        return nil
+    }
+
+    private func firstConnectedConnIDLocked() -> UUID? {
+        for cid in slotOrder {
+            if let slot = slots[cid], case .connected = slot.phase {
+                return cid
+            }
+        }
+        return nil
+    }
+
+    private func syncFastMapLocked() {
+        var peerConns: [String: PeerConnection] = [:]
+        var connToPeer: [UUID: String] = [:]
+        for (cid, slot) in slots {
+            if case .connected(let info, _) = slot.phase {
+                peerConns[info.deviceID] = slot.conn
+                connToPeer[cid] = info.deviceID
+            }
+        }
+        fastLock.withLock {
+            fastPeerConnections = peerConns
+            fastConnToPeerID = connToPeer
+            if let active = _activeHIDTargetPeerID, let conn = peerConns[active] {
+                _fastActiveConnection = conn
+            } else {
+                _fastActiveConnection = nil
+            }
+        }
+    }
+
+    private func emitErrorLocked(_ msg: String, peerID: String?) {
+        let hasAnyConnected = slots.values.contains {
+            if case .connected = $0.phase { return true }
+            return false
+        }
+        delegate?.networkManager(self, didEncounterError: msg, forPeer: peerID)
+        if !hasAnyConnected && slots.isEmpty {
+            lastNonConnectedError = msg
+        }
+        publishStateLocked()
+    }
+
+    private func publishStateLocked() {
+        var connectedList: [ConnectedPeerInfo] = []
+        var firstConnectedState: NetworkSessionState?
+        var pairingState: NetworkSessionState?
+        var connectingState: NetworkSessionState?
+
+        for cid in slotOrder {
+            guard let slot = slots[cid] else { continue }
+            switch slot.phase {
+            case .connected(let info, let pubKey):
+                connectedList.append(info)
+                if firstConnectedState == nil {
+                    firstConnectedState = .connected(
+                        remoteDeviceID: info.deviceID,
+                        remoteName: info.deviceName,
+                        remotePlatform: info.platform,
+                        remotePublicKey: pubKey
+                    )
+                }
+            case .awaitingPairing(let rid, let rname, let rplat, let rkey, _, let code, let localAcc, let remAcc):
+                pairingState = .awaitingPairing(
+                    remoteDeviceID: rid,
+                    remoteName: rname,
+                    remotePlatform: rplat,
+                    remotePublicKey: rkey,
+                    pairingCode: code,
+                    localAccepted: localAcc,
+                    remoteAccepted: remAcc
+                )
+            case .connecting(let target):
+                if connectingState == nil {
+                    connectingState = .connecting(targetName: target)
+                }
+            }
+        }
+
+        delegate?.networkManager(self, didUpdateConnectedPeers: connectedList)
+
+        if let pairingState {
+            sessionState = pairingState
+        } else if let firstConnectedState {
+            sessionState = firstConnectedState
+        } else if let connectingState {
+            sessionState = connectingState
+        } else if let err = lastNonConnectedError {
+            sessionState = .error(err)
+        } else {
+            sessionState = .idle
         }
     }
 }

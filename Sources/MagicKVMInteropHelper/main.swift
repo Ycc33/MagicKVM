@@ -70,18 +70,26 @@ let stateLock = NSLock()
 var sawMouse = false
 var sawClipboard = false
 var sawSharedScreenshot = false
+var sawEnterMulti = false
+var sawLeaveEdge = false
 var sawTransfer = false
 var sentReply = false
 
 @Sendable func maybeSendReply() {
     stateLock.lock()
-    let ready = sawMouse && sawClipboard && sawSharedScreenshot && sawTransfer && !sentReply
+    let ready = sawMouse && sawClipboard && sawSharedScreenshot && sawEnterMulti && sawLeaveEdge && sawTransfer && !sentReply
     if ready { sentReply = true }
     stateLock.unlock()
 
     guard ready else { return }
     transport.sendControlMessage(.clipboardText("ACK_FROM_SWIFT"))
     transport.sendControlMessage(.sharedScreenshot(pngData: Data([0x89, 0x50, 0x4E, 0x47, 0x11, 0x22, 0x33]), autoPin: true))
+    transport.sendControlMessage(.enterRemoteMulti(
+        returnEdge: .right,
+        exitEdgesMask: ScreenEdge.left.bitMask | ScreenEdge.right.bitMask,
+        normalizedPos: 0.25
+    ))
+    transport.sendControlMessage(.leaveRemoteEdge(exitEdge: .right, normalizedPos: 0.75))
     let fileURL = replySourceDir.appendingPathComponent("from_mac.txt")
     let dirURL = replySourceDir.appendingPathComponent("MacFolder", isDirectory: true)
     _ = try? transferEngine.enqueueSend(urls: [fileURL, dirURL], purpose: .dropZone)
@@ -141,6 +149,18 @@ listener.newConnectionHandler = { nwConn in
             case .sharedScreenshot(let pngData, let autoPin) where autoPin && pngData == Data([0x89, 0x50, 0x4E, 0x47, 0xAA, 0xBB, 0xCC]):
                 stateLock.lock()
                 sawSharedScreenshot = true
+                stateLock.unlock()
+                maybeSendReply()
+            case .enterRemoteMulti(let returnEdge, let exitEdgesMask, let normalizedPos)
+                where returnEdge == .left && exitEdgesMask == (ScreenEdge.left.bitMask | ScreenEdge.top.bitMask) && abs(normalizedPos - 0.5) < 0.001:
+                stateLock.lock()
+                sawEnterMulti = true
+                stateLock.unlock()
+                maybeSendReply()
+            case .leaveRemoteEdge(let exitEdge, let normalizedPos)
+                where exitEdge == .top && abs(normalizedPos - 0.35) < 0.001:
+                stateLock.lock()
+                sawLeaveEdge = true
                 stateLock.unlock()
                 maybeSendReply()
             case .transferManifest, .transferChunk, .transferItemFinish, .transferBatchComplete, .transferError:

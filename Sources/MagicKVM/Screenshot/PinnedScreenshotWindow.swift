@@ -10,7 +10,7 @@ public protocol PinnedScreenshotDelegate: AnyObject {
     func pinnedScreenshotDidRequestCloseAll(_ window: PinnedScreenshotWindow)
 }
 
-/// Snipaste 风格桌面悬浮置顶贴图窗（支持拖拽移动、滚轮 25%–300% 缩放、透明度切换与右键菜单）
+/// Snipaste 风格桌面悬浮置顶贴图窗（不激活应用主窗口，支持拖拽、滚轮 25%–300% 缩放、透明度与右键菜单）
 @MainActor
 public final class PinnedScreenshotWindow: NSPanel {
     public weak var pinDelegate: PinnedScreenshotDelegate?
@@ -29,11 +29,13 @@ public final class PinnedScreenshotWindow: NSPanel {
 
         super.init(
             contentRect: screenRect,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
+        isFloatingPanel = true
+        becomesKeyOnlyIfNeeded = false
         isOpaque = false
         backgroundColor = .clear
         level = .floating
@@ -47,6 +49,7 @@ public final class PinnedScreenshotWindow: NSPanel {
     }
 
     public override var canBecomeKey: Bool { true }
+    public override var canBecomeMain: Bool { false }
 
     private func bindActions() {
         contentViewBox.onZoomDelta = { [weak self] delta in
@@ -91,6 +94,7 @@ public final class PinnedScreenshotWindow: NSPanel {
     private func setZoomScale(_ nextScale: CGFloat) {
         let clamped = min(max(nextScale, 0.25), 3.0)
         zoomScale = clamped
+        contentViewBox.isAtNativeScale = abs(clamped - 1.0) < 0.001
         let oldFrame = frame
         let newSize = NSSize(
             width: max(40, (baseImageSize.width * clamped).rounded()),
@@ -101,6 +105,7 @@ public final class PinnedScreenshotWindow: NSPanel {
             y: oldFrame.midY - newSize.height * 0.5
         )
         setFrame(NSRect(origin: newOrigin, size: newSize), display: true)
+        contentViewBox.needsDisplay = true
     }
 
     public func closePin() {
@@ -111,6 +116,7 @@ public final class PinnedScreenshotWindow: NSPanel {
 
 private final class PinnedImageView: NSView {
     var canShareToPeer: Bool
+    var isAtNativeScale: Bool = true
     var onZoomDelta: ((CGFloat) -> Void)?
     var onClose: (() -> Void)?
     var onCloseAll: (() -> Void)?
@@ -128,8 +134,8 @@ private final class PinnedImageView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.borderWidth = 1.5
-        layer?.borderColor = NSColor(srgbRed: 0.28, green: 0.78, blue: 0.98, alpha: 0.85).cgColor
-        layer?.cornerRadius = 4
+        layer?.borderColor = NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 0.92).cgColor
+        layer?.cornerRadius = 3
         layer?.masksToBounds = true
     }
 
@@ -137,9 +143,17 @@ private final class PinnedImageView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        layer?.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
     override var acceptsFirstResponder: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.interpolationQuality = isAtNativeScale ? .none : .high
+        }
         image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1.0)
     }
 

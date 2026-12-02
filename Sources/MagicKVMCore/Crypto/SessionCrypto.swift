@@ -94,7 +94,7 @@ public struct HandshakeHello: Codable, Sendable, Equatable {
 
 /// 会话级端到端加密上下文（ECDH + HKDF-SHA256 + AES-GCM）
 public final class SessionCrypto: @unchecked Sendable {
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
 
     private let localIdentity: LocalIdentity
     private let ephemeralPrivateKey: Curve25519.KeyAgreement.PrivateKey

@@ -32,6 +32,13 @@ public protocol FileTransferTransport: AnyObject {
     func sendControlMessage(_ message: WireMessage)
     func registerBulkProducer(_ producer: (() -> WireMessage?)?)
     func notifyBulkChunkReady()
+    func notifyBulkChunkReady(forPeer peerID: String?)
+}
+
+public extension FileTransferTransport {
+    func notifyBulkChunkReady(forPeer peerID: String?) {
+        notifyBulkChunkReady()
+    }
 }
 
 public enum FileTransferError: Error, LocalizedError {
@@ -73,8 +80,9 @@ public final class FileTransferEngine: @unchecked Sendable {
     private weak var transport: FileTransferTransport?
     private let queue = DispatchQueue(label: "com.magickvm.filetransfer", qos: .utility)
 
-    // 发送状态（支持排队多个批次，串行流式发送）
+    // 发送状态（支持排队多个批次，串行或按目标设备拉取发送）
     private struct OutgoingJob {
+        let targetPeerID: String?
         let manifest: TransferManifest
         let sourceFiles: [Int: URL] // itemIndex -> local file URL
         var hasSentManifest: Bool = false
@@ -168,8 +176,8 @@ public final class FileTransferEngine: @unchecked Sendable {
         }
     }
 
-    /// 发起多文件/目录发送
-    public func enqueueSend(urls: [URL], purpose: TransferPurpose) throws -> TransferProgressRecord {
+    /// 发起多文件/目录发送（targetPeerID 为 nil 时默认发送到当前主连接或任意拉取端）
+    public func enqueueSend(urls: [URL], purpose: TransferPurpose, targetPeerID: String? = nil) throws -> TransferProgressRecord {
         let localURLs = urls.filter { $0.isFileURL }
         guard !localURLs.isEmpty else {
             throw FileTransferError.emptySelection
@@ -189,24 +197,24 @@ public final class FileTransferEngine: @unchecked Sendable {
         )
 
         queue.async {
-            let job = OutgoingJob(manifest: scan.manifest, sourceFiles: scan.sourceFiles)
-            let wasEmpty = self.outgoingQueue.isEmpty
+            let job = OutgoingJob(targetPeerID: targetPeerID, manifest: scan.manifest, sourceFiles: scan.sourceFiles)
+            let hasOtherForSameTarget = self.outgoingQueue.contains { $0.targetPeerID == targetPeerID }
             self.outgoingQueue.append(job)
             self.onProgressUpdate?(initialRecord)
 
-            if wasEmpty {
-                self.startNextOutgoingBatchLocked()
+            if !hasOtherForSameTarget {
+                self.transport?.notifyBulkChunkReady(forPeer: targetPeerID)
             }
         }
         return initialRecord
     }
 
-    /// 处理远端传来的传输相关控制/数据帧
-    public func handleIncomingMessage(_ message: WireMessage) {
+    /// 处理远端传来的传输相关控制/数据帧（可指定按发送设备名称分类的子文件夹名）
+    public func handleIncomingMessage(_ message: WireMessage, senderSubfolder: String? = nil) {
         queue.async {
             switch message {
             case .transferManifest(let manifest):
-                self.handleIncomingManifest(manifest)
+                self.handleIncomingManifest(manifest, senderSubfolder: senderSubfolder)
             case .transferChunk(let batchID, let itemIndex, let offset, let data):
                 self.handleIncomingChunk(batchID: batchID, itemIndex: itemIndex, offset: offset, data: data)
             case .transferItemFinish(let batchID, let itemIndex, let sha256Hex):
@@ -225,22 +233,31 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     private func nextOutgoingChunkSync() -> WireMessage? {
         queue.sync {
-            produceNextOutgoingChunkLocked()
+            produceNextOutgoingChunkLocked(forPeer: nil)
+        }
+    }
+
+    public func nextOutgoingChunk(forPeer peerID: String) -> WireMessage? {
+        queue.sync {
+            produceNextOutgoingChunkLocked(forPeer: peerID)
         }
     }
 
     private func startNextOutgoingBatchLocked() {
-        guard !outgoingQueue.isEmpty else { return }
-        transport?.notifyBulkChunkReady()
+        guard let first = outgoingQueue.first else { return }
+        transport?.notifyBulkChunkReady(forPeer: first.targetPeerID)
     }
 
-    private func produceNextOutgoingChunkLocked() -> WireMessage? {
-        while !outgoingQueue.isEmpty {
-            var job = outgoingQueue[0]
+    private func produceNextOutgoingChunkLocked(forPeer peerID: String?) -> WireMessage? {
+        while let jobIndex = outgoingQueue.firstIndex(where: { job in
+            guard let peerID else { return true }
+            return job.targetPeerID == nil || job.targetPeerID == peerID
+        }) {
+            var job = outgoingQueue[jobIndex]
 
             if !job.hasSentManifest {
                 job.hasSentManifest = true
-                outgoingQueue[0] = job
+                outgoingQueue[jobIndex] = job
                 return .transferManifest(job.manifest)
             }
 
@@ -254,7 +271,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                 // 本批次所有文件全部发完：先有序发出 transferBatchComplete，再移出队列
                 if !job.hasCompletedBatch {
                     job.hasCompletedBatch = true
-                    outgoingQueue[0] = job
+                    outgoingQueue[jobIndex] = job
                     emitProgress(
                         id: job.manifest.batchID,
                         direction: .sending,
@@ -267,13 +284,13 @@ public final class FileTransferEngine: @unchecked Sendable {
                     )
                     return .transferBatchComplete(batchID: job.manifest.batchID)
                 }
-                outgoingQueue.removeFirst()
+                outgoingQueue.remove(at: jobIndex)
                 continue
             }
 
             let idx = job.currentItemIndex
             guard let fileURL = job.sourceFiles[idx] else {
-                return failOutgoingJobLocked(reason: "找不到源文件索引 \(idx)")
+                return failOutgoingJobLocked(at: jobIndex, reason: "找不到源文件索引 \(idx)")
             }
 
             do {
@@ -289,7 +306,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                     job.currentHasher?.update(data: data)
                     job.currentOffset += UInt64(data.count)
                     job.sentBytes += UInt64(data.count)
-                    outgoingQueue[0] = job
+                    outgoingQueue[jobIndex] = job
 
                     emitProgress(
                         id: job.manifest.batchID,
@@ -318,7 +335,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                     job.currentHasher = nil
                     job.currentOffset = 0
                     job.currentItemIndex += 1
-                    outgoingQueue[0] = job
+                    outgoingQueue[jobIndex] = job
 
                     return .transferItemFinish(
                         batchID: job.manifest.batchID,
@@ -327,15 +344,15 @@ public final class FileTransferEngine: @unchecked Sendable {
                     )
                 }
             } catch {
-                return failOutgoingJobLocked(reason: "读取文件 \(fileURL.lastPathComponent) 失败: \(error.localizedDescription)")
+                return failOutgoingJobLocked(at: jobIndex, reason: "读取文件 \(fileURL.lastPathComponent) 失败: \(error.localizedDescription)")
             }
         }
         return nil
     }
 
-    private func failOutgoingJobLocked(reason: String) -> WireMessage? {
-        guard !outgoingQueue.isEmpty else { return nil }
-        let job = outgoingQueue.removeFirst()
+    private func failOutgoingJobLocked(at index: Int, reason: String) -> WireMessage? {
+        guard index >= 0, index < outgoingQueue.count else { return nil }
+        let job = outgoingQueue.remove(at: index)
         try? job.currentHandle?.close()
         emitProgress(
             id: job.manifest.batchID,
@@ -352,12 +369,23 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     // MARK: - 接收逻辑
 
-    private func handleIncomingManifest(_ manifest: TransferManifest) {
+    private func handleIncomingManifest(_ manifest: TransferManifest, senderSubfolder: String?) {
         do {
             let rootDir: URL
             switch manifest.purpose {
             case .dropZone:
-                rootDir = dropDirectoryURL
+                if let sub = senderSubfolder?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !sub.isEmpty {
+                    let safe = sub
+                        .replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: "\\", with: "_")
+                        .replacingOccurrences(of: "..", with: "_")
+                    rootDir = Self.isSafeSingleComponent(safe)
+                        ? dropDirectoryURL.appendingPathComponent(safe, isDirectory: true)
+                        : dropDirectoryURL
+                } else {
+                    rootDir = dropDirectoryURL
+                }
             case .clipboardSync:
                 rootDir = clipboardCacheRootURL.appendingPathComponent(manifest.batchID, isDirectory: true)
             }

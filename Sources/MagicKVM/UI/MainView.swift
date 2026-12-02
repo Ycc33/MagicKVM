@@ -3,11 +3,28 @@ import MagicKVMCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+public enum MainConsoleTab: String, CaseIterable, Identifiable {
+    case layoutAndPeers = "屏幕布局与设备"
+    case screenshot = "截图标注"
+    case filesAndStorage = "文件传输与存储"
+    case security = "安全与信任设备"
+
+    public var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .layoutAndPeers: return "rectangle.3.group"
+        case .screenshot: return "camera.viewfinder"
+        case .filesAndStorage: return "folder.badge.gearshape"
+        case .security: return "lock.shield"
+        }
+    }
+}
+
 public struct MainView: View {
     @ObservedObject var coordinator: AppCoordinator
 
-    @State private var manualHost: String = ""
-    @State private var manualPort: String = String(NetworkManager.defaultPort)
+    @State private var selectedTab: MainConsoleTab = .layoutAndPeers
     @State private var isDropTargeted: Bool = false
 
     public init(coordinator: AppCoordinator) {
@@ -15,8 +32,8 @@ public struct MainView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+        VStack(spacing: 0) {
+            VStack(spacing: 12) {
                 headerBanner
                 if !coordinator.hasAccessibilityPermission {
                     accessibilityWarningCard
@@ -38,27 +55,55 @@ public struct MainView: View {
                     noticeBanner(notice)
                 }
 
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        localDeviceCard
-                        discoveryAndConnectCard
-                        trustedPeersCard
+                // 顶部 4 大分页切换栏
+                HStack(spacing: 8) {
+                    ForEach(MainConsoleTab.allCases) { tab in
+                        Button {
+                            selectedTab = tab
+                        } label: {
+                            Label(tab.rawValue, systemImage: tab.symbolName)
+                                .font(.subheadline.weight(selectedTab == tab ? .semibold : .regular))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    selectedTab == tab
+                                        ? Color.accentColor.opacity(0.18)
+                                        : Color.secondary.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                                .foregroundStyle(selectedTab == tab ? Color.accentColor : Color.primary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity)
-
-                    VStack(alignment: .leading, spacing: 16) {
-                        screenLayoutCard
-                        transferSectionCard
-                    }
-                    .frame(maxWidth: .infinity)
+                    Spacer()
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    switch selectedTab {
+                    case .layoutAndPeers:
+                        DeskflowGridView(coordinator: coordinator)
+                    case .screenshot:
+                        screenshotTabView
+                    case .filesAndStorage:
+                        filesAndStorageTabView
+                    case .security:
+                        securityAndTrustTabView
+                    }
+                }
+                .padding(18)
+            }
         }
-        .frame(minWidth: 880, minHeight: 620)
+        .frame(minWidth: 860, minHeight: 600)
     }
 
-    // MARK: - 顶部状态栏
+    // MARK: - 顶部全局状态与告警横幅
 
     private var headerBanner: some View {
         HStack(spacing: 14) {
@@ -90,6 +135,11 @@ public struct MainView: View {
 
             Spacer()
 
+            Button("立即截图 (⌃⌥A)") {
+                coordinator.beginScreenshotCapture()
+            }
+            .buttonStyle(.bordered)
+
             if coordinator.kvmRole != .idle {
                 Button("切回本机控制 (⌃⌥Esc)") {
                     coordinator.forceReturnLocalControl()
@@ -98,14 +148,14 @@ public struct MainView: View {
                 .tint(.orange)
             }
 
-            if case .connected = coordinator.sessionState {
-                Button("断开连接") {
+            if !coordinator.connectedPeers.isEmpty {
+                Button("全部断开") {
                     coordinator.disconnect()
                 }
                 .buttonStyle(.bordered)
             }
         }
-        .padding(14)
+        .padding(12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
@@ -131,7 +181,7 @@ public struct MainView: View {
             }
             .buttonStyle(.borderedProminent)
         }
-        .padding(14)
+        .padding(12)
         .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
@@ -147,7 +197,7 @@ public struct MainView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("截图需要「屏幕录制」权限")
                     .font(.headline)
-                Text("使用 Snipaste 风格区域截图标注与局域网贴图共享前，请允许屏幕录制权限。")
+                Text("使用 Snipaste 风格无损区域截图、标注与局域网贴图共享前，请允许屏幕录制权限。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -161,7 +211,7 @@ public struct MainView: View {
             }
             .buttonStyle(.borderedProminent)
         }
-        .padding(14)
+        .padding(12)
         .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
@@ -221,7 +271,7 @@ public struct MainView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(12)
         .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
@@ -241,435 +291,307 @@ public struct MainView: View {
         .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - 左侧：本机信息与设备发现
+    // MARK: - 分页 2：截图标注与保存路径
 
-    private var localDeviceCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("设备名称")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(coordinator.localDeviceName)
-                        .fontWeight(.medium)
-                }
+    private var screenshotTabView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("Snipaste 风格 1:1 高清截图标注与局域网共享", systemImage: "camera.viewfinder")
+                            .font(.headline)
+                        Spacer()
+                        Button("立即区域截图 (⌃⌥A)") {
+                            coordinator.beginScreenshotCapture()
+                        }
+                        .buttonStyle(.borderedProminent)
 
-                HStack {
-                    Text("监听端口")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(coordinator.listeningPort.map(String.init) ?? "未就绪")
-                        .font(.system(.body, design: .monospaced))
-                }
-
-                Divider()
-
-                HStack {
-                    Text("局域网 IP（点击复制）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        coordinator.refreshPermissionsAndNetworkInfo()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("刷新本机局域网 IP 与权限状态")
-                }
-
-                if coordinator.localIPAddresses.isEmpty {
-                    Text("未检测到活跃的局域网 IPv4 地址，请检查 Wi-Fi 或网线连接。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(coordinator.localIPAddresses, id: \.self) { ip in
-                        let portText = coordinator.listeningPort.map { ":\($0)" } ?? ""
-                        HStack {
-                            Text("\(ip)\(portText)")
-                                .font(.system(.subheadline, design: .monospaced))
-                            Spacer()
-                            Button("复制") {
-                                let pb = NSPasteboard.general
-                                pb.clearContents()
-                                pb.setString(ip, forType: .string)
+                        if coordinator.pinnedScreenshotCount > 0 {
+                            Button("关闭全部贴图 (\(coordinator.pinnedScreenshotCount))") {
+                                coordinator.closeAllPinnedScreenshots()
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
                     }
-                }
-            }
-            .padding(6)
-        } label: {
-            Label("本机网络信息", systemImage: "desktopcomputer")
-                .font(.headline)
-        }
-    }
 
-    private var discoveryAndConnectCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("局域网自动发现 (Bonjour)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if coordinator.discoveredPeers.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "bonjour")
-                            .foregroundStyle(.secondary)
-                        Text("正在搜索同局域网内打开 MagicKVM 的 Mac / Windows 设备…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 6)
-                } else {
-                    ForEach(coordinator.discoveredPeers) { peer in
-                        HStack {
-                            Image(systemName: peer.platform == .windows ? "pc" : "laptopcomputer")
-                                .foregroundStyle(Color.accentColor)
-                            VStack(alignment: .leading, spacing: 1) {
-                                HStack(spacing: 6) {
-                                    Text(peer.deviceName)
-                                        .fontWeight(.medium)
-                                    Text(peer.platform.displayName)
-                                        .font(.caption2)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.secondary.opacity(0.15))
-                                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                                }
-                                if let peerID = peer.deviceID,
-                                   coordinator.trustedPeers.contains(where: { $0.deviceID == peerID }) {
-                                    Text("已信任设备 · 可免确认自动重连")
-                                        .font(.caption2)
-                                        .foregroundStyle(.green)
-                                }
-                            }
-                            Spacer()
-                            Button("连接") {
-                                coordinator.connect(to: peer)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(isConnectingOrConnected)
-                        }
-                        .padding(.vertical, 3)
-                    }
-                }
-
-                Divider()
-
-                Text("手动 IP 直连（跨网段或禁用组播时使用）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 8) {
-                    TextField("对方局域网 IP（如 192.168.1.20）", text: $manualHost)
-                        .textFieldStyle(.roundedBorder)
-                    TextField("端口", text: $manualPort)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 72)
-                    Button("直连") {
-                        coordinator.connectManual(host: manualHost, portString: manualPort)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnectingOrConnected)
-                }
-            }
-            .padding(6)
-        } label: {
-            Label("连接其他设备 (Mac / Windows)", systemImage: "network")
-                .font(.headline)
-        }
-    }
-
-    private var trustedPeersCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                if coordinator.trustedPeers.isEmpty {
-                    Text("暂无已信任设备，首次配对确认后会自动记录在此处。")
+                    Text("全局按 ⌃ Control + ⌥ Option + A 冻屏框选（截图结束不会唤起本控制台窗口），支持 8 手柄调整、像素放大镜取色、矩形/椭圆/箭头/画笔/荧光笔/马赛克/文字/橡皮擦与撤销重做。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
-                } else {
-                    ForEach(coordinator.trustedPeers) { peer in
-                        HStack {
-                            Image(systemName: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(peer.deviceName)
-                                    .fontWeight(.medium)
-                                Text("ID: \(peer.deviceID.prefix(8))…")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("移除信任") {
-                                coordinator.removeTrustedPeer(peer)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
+
+                    Divider()
+
+                    Toggle("按 F1 一键触发区域截图", isOn: $coordinator.isF1ScreenshotEnabled)
+                    Toggle("收到对端局域网直享截图时自动弹出桌面置顶贴图", isOn: $coordinator.isAutoPinRemoteScreenshotEnabled)
+                    Toggle("收到对端共享截图时自动保存到下方截图目录", isOn: $coordinator.isArchiveIncomingScreenshotEnabled)
                 }
+                .padding(8)
             }
-            .padding(6)
-        } label: {
-            Label("已信任设备", systemImage: "person.2.badge.key.fill")
-                .font(.headline)
-        }
-    }
 
-    // MARK: - 右侧：跨屏方位与拖拽传输
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("截图保存位置与保存方式", systemImage: "folder")
+                        .font(.headline)
 
-    private var screenLayoutCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("选择另一台 Mac 位于本机屏幕的哪个方向（连接后对方自动设为相反方向）：")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    Toggle("点击保存 / 按 ⌘S 时直接一键自动保存到默认截图目录（不弹出保存框）", isOn: $coordinator.isAutoSaveScreenshotEnabled)
 
-                HStack {
-                    Spacer()
-                    VStack(spacing: 8) {
-                        edgeButton(.top)
-                        HStack(spacing: 12) {
-                            edgeButton(.left)
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.accentColor.opacity(0.14))
-                                .overlay(
-                                    VStack(spacing: 2) {
-                                        Image(systemName: "macbook")
-                                            .font(.title3)
-                                        Text("本机")
-                                            .font(.caption2.bold())
-                                    }
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .stroke(Color.accentColor.opacity(0.5), lineWidth: 1.5)
-                                )
-                                .frame(width: 96, height: 60)
-                            edgeButton(.right)
-                        }
-                        edgeButton(.bottom)
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 4)
-
-                Divider()
-
-                Toggle("拖着文件靠近跨屏边缘时自动弹出投送条", isOn: $coordinator.isEdgeDropEnabled)
-                Toggle("跨屏时自动同步剪贴板（支持文本、截图、文件 ⌘C/⌘V）", isOn: $coordinator.isClipboardSyncEnabled)
-                Toggle("跨系统智能快捷键（Windows 控制本机时 Ctrl ↔ ⌘）", isOn: $coordinator.isSmartModifierMappingEnabled)
-                Toggle("启用 F1 快捷键截图标注（默认快捷键 ⌃⌥A 始终可用）", isOn: $coordinator.isF1ScreenshotEnabled)
-                Toggle("收到对端局域网截图时自动弹出置顶贴图", isOn: $coordinator.isAutoPinRemoteScreenshotEnabled)
-
-                HStack(spacing: 8) {
-                    Button("区域截图 (⌃⌥A)") {
-                        coordinator.beginScreenshotCapture()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
-                    if coordinator.pinnedScreenshotCount > 0 {
-                        Button("关闭全部贴图 (\(coordinator.pinnedScreenshotCount))") {
-                            coordinator.closeAllPinnedScreenshots()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    Button("同步剪贴板") {
-                        coordinator.syncClipboardNow()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!isConnected)
-
-                    Spacer()
-                    Text("切回热键：⌃⌥Esc")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider()
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("文件接收保存目录")
-                            .font(.caption)
+                    HStack {
+                        Text("当前截图保存目录：")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text(coordinator.dropDirectoryURL.path)
-                            .font(.caption)
+                        Text(coordinator.screenshotSaveDirectoryURL.path)
+                            .font(.system(.caption, design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                    }
-                    Spacer()
-                    Button("打开") {
-                        coordinator.openDropDirectoryInFinder()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    Button("更改…") {
-                        coordinator.chooseDropDirectory()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-            .padding(6)
-        } label: {
-            Label("屏幕方位与协作设置", systemImage: "rectangle.split.2x1")
-                .font(.headline)
-        }
-    }
-
-    private func edgeButton(_ edge: ScreenEdge) -> some View {
-        let selected = coordinator.edgeTowardsPeer == edge
-        return Button {
-            coordinator.edgeTowardsPeer = edge
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: edge.symbolName)
-                Text("放\(edge.displayName)")
-            }
-            .frame(width: 78, height: 30)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(selected ? .accentColor : .gray.opacity(0.35))
-    }
-
-    private var transferSectionCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                // 直接拖拽上传区
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(
-                            style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
-                        )
-                        .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.45))
-                        .background(
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(isDropTargeted ? Color.accentColor.opacity(0.1) : Color.clear)
-                        )
-                    HStack(spacing: 10) {
-                        Image(systemName: "arrow.up.doc.on.clipboard")
-                            .font(.title3)
-                            .foregroundStyle(Color.accentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("把文件或文件夹拖到这里，或拖向屏幕\(coordinator.edgeTowardsPeer.displayName)边缘")
-                                .font(.subheadline.weight(.medium))
-                            Text("接收后自动保存至对端下载目录并写入对端剪贴板（支持递归文件夹与 SHA-256 校验）")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
                         Spacer()
-                        Button("选择文件…") {
-                            coordinator.pickAndSendFiles()
+                        Button("打开目录") {
+                            coordinator.openScreenshotSaveDirectoryInFinder()
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!isConnected)
+                        Button("恢复默认") {
+                            coordinator.resetScreenshotDirectoryToDefault()
+                        }
+                        .buttonStyle(.bordered)
+                        Button("更改目录…") {
+                            coordinator.chooseScreenshotSaveDirectory()
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .padding(10)
                 }
-                .frame(minHeight: 62)
-                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                    handleSwiftUIDrop(providers: providers)
-                }
+                .padding(8)
+            }
 
-                if coordinator.transferRecords.isEmpty {
-                    Text("暂无文件传输记录")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 12)
-                } else {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("截图与贴图常用快捷键")
+                        .font(.headline)
+                    Text("• 选区与调色：`C` 复制当前像素 `#RRGGBB` 色值；方向键微调 1px 选区；右键可退出绘图工具或取消截图")
+                    Text("• 桌面贴图：`T` 或 `F3` 置顶贴图，贴图窗口上滚轮缩放 `25%–300%`，右键调节透明度 `100%/80%/50%`，双击或 `Esc` 关闭")
+                    Text("• 局域网直享：`⌘ + Enter`（Windows 为 `Ctrl + Enter`）直接推送到对端桌面并写入对端剪贴板")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: - 分页 3：文件传输与存储设置
+
+    private var filesAndStorageTabView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("文件接收保存目录与拖拽投送设置", systemImage: "externaldrive.badge.checkmark")
+                        .font(.headline)
+
                     HStack {
-                        Text("传输任务")
+                        Text("接收文件保存目录：")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text(coordinator.dropDirectoryURL.path)
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("打开目录") {
+                            coordinator.openDropDirectoryInFinder()
+                        }
+                        .buttonStyle(.bordered)
+                        Button("恢复默认下载") {
+                            coordinator.resetDropDirectoryToDefault()
+                        }
+                        .buttonStyle(.bordered)
+                        Button("更改保存位置…") {
+                            coordinator.chooseDropDirectory()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Toggle("按发送设备名称自动分目录存放收到的文件", isOn: $coordinator.isSubfolderPerPeerEnabled)
+                    Toggle("开启屏幕边缘拖拽热区浮窗投送（靠近已连接设备的屏幕边缘自动弹出）", isOn: $coordinator.isEdgeDropEnabled)
+                }
+                .padding(8)
+            }
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("局域网极速文件传输", systemImage: "arrow.up.arrow.down.circle.fill")
+                            .font(.headline)
+                        Spacer()
+                        if coordinator.connectedPeers.count > 1 {
+                            Picker("目标设备", selection: Binding(
+                                get: { coordinator.selectedTransferTargetPeerID ?? coordinator.connectedPeers.first?.deviceID ?? "" },
+                                set: { coordinator.selectedTransferTargetPeerID = $0 }
+                            )) {
+                                ForEach(coordinator.connectedPeers) { peer in
+                                    Text(peer.deviceName).tag(peer.deviceID)
+                                }
+                            }
+                            .frame(width: 180)
+                        }
+                        Button("同步剪贴板") {
+                            coordinator.syncClipboardNow()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(coordinator.connectedPeers.isEmpty)
+
+                        Button("选择文件/文件夹发送…") {
+                            coordinator.pickAndSendFiles()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(coordinator.connectedPeers.isEmpty)
+                    }
+
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(
+                                isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.35),
+                                style: StrokeStyle(lineWidth: 2, dash: [6, 4])
+                            )
+                            .background(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(isDropTargeted ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.05))
+                            )
+                        VStack(spacing: 5) {
+                            Image(systemName: "tray.and.arrow.up.fill")
+                                .font(.title2)
+                                .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
+                            Text("可将文件或文件夹直接拖入此处，或直接拖向桌面任意已连设备的屏幕边缘")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(14)
+                    }
+                    .frame(height: 82)
+                    .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
+                        handleSwiftUIDrop(providers: providers)
+                    }
+
+                    if !coordinator.transferRecords.isEmpty {
+                        HStack {
+                            Text("传输记录")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("清空已完成") {
+                                coordinator.clearCompletedTransfers()
+                            }
+                            .buttonStyle(.plain)
                             .font(.caption)
+                            .foregroundStyle(.blue)
+                        }
+
+                        VStack(spacing: 8) {
+                            ForEach(coordinator.transferRecords.prefix(12)) { record in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Image(systemName: record.direction == .sending ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                                            .foregroundStyle(record.direction == .sending ? .blue : .green)
+                                        Text(record.title)
+                                            .font(.subheadline)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(byteCountString(record.completedBytes)) / \(byteCountString(record.totalBytes))")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    switch record.status {
+                                    case .inProgress:
+                                        ProgressView(value: record.fractionCompleted)
+                                    case .completed:
+                                        Text("传输完成（已写入剪贴板并完成 SHA-256 校验）")
+                                            .font(.caption2)
+                                            .foregroundStyle(.green)
+                                    case .failed(let reason):
+                                        Text("失败：\(reason)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.red)
+                                    }
+                                }
+                                .padding(8)
+                                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+            }
+        }
+    }
+
+    // MARK: - 分页 4：本机信息与已信任设备
+
+    private var securityAndTrustTabView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("本机网络信息与服务端口", systemImage: "desktopcomputer")
+                        .font(.headline)
+                    HStack {
+                        Text("设备名称")
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("清除已完成") {
-                            coordinator.clearCompletedTransfers()
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
+                        Text(coordinator.localDeviceName)
+                            .fontWeight(.medium)
                     }
-
-                    ForEach(coordinator.transferRecords) { record in
-                        transferRow(record)
+                    HStack {
+                        Text("监听端口")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(coordinator.listeningPort.map(String.init) ?? "未启动")
+                            .font(.system(.body, design: .monospaced))
                     }
-                }
-            }
-            .padding(6)
-        } label: {
-            Label("局域网文件传输", systemImage: "tray.and.arrow.up.fill")
-                .font(.headline)
-        }
-    }
-
-    private func transferRow(_ record: TransferProgressRecord) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Image(systemName: record.direction == .sending ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
-                    .foregroundStyle(record.direction == .sending ? .blue : .green)
-                Text(record.title)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                Text(byteCountString(record.completedBytes) + " / " + byteCountString(record.totalBytes))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            switch record.status {
-            case .inProgress:
-                ProgressView(value: record.fractionCompleted)
-                    .progressViewStyle(.linear)
-            case .completed:
-                HStack {
-                    Label("校验通过", systemImage: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                    Spacer()
-                    if record.direction == .receiving, let firstURL = record.savedURLs.first {
-                        Button("在访达中显示") {
-                            NSWorkspace.shared.activateFileViewerSelecting([firstURL])
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
+                    HStack(alignment: .top) {
+                        Text("局域网 IP")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(coordinator.localIPAddresses.isEmpty ? "无活跃局域网连接" : coordinator.localIPAddresses.joined(separator: " · "))
+                            .font(.system(.caption, design: .monospaced))
+                            .multilineTextAlignment(.trailing)
                     }
                 }
-            case .failed(let message):
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                .padding(8)
+            }
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("已信任的免确认自动连接设备（Curve25519 + Ed25519 公钥锁定）", systemImage: "checkmark.seal.fill")
+                        .font(.headline)
+
+                    if coordinator.trustedPeers.isEmpty {
+                        Text("暂无已信任设备。首次配对通过 6 位安全确认码后会自动保存公钥指纹。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(coordinator.trustedPeers) { peer in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(peer.deviceName)
+                                        .font(.subheadline.weight(.medium))
+                                    Text("ID: \(peer.deviceID.prefix(12))…")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("取消信任") {
+                                    coordinator.removeTrustedPeer(peer)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .padding(8)
             }
         }
-        .padding(8)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - 辅助计算属性
-
-    private var isConnected: Bool {
-        if case .connected = coordinator.sessionState { return true }
-        return false
-    }
-
-    private var isConnectingOrConnected: Bool {
-        switch coordinator.sessionState {
-        case .connecting, .awaitingPairing, .connected:
-            return true
-        case .idle, .error:
-            return false
-        }
-    }
+    // MARK: - 状态指示
 
     private var statusColor: Color {
         switch coordinator.kvmRole {
@@ -678,6 +600,9 @@ public struct MainView: View {
         case .controlledByPeer:
             return .orange
         case .idle:
+            if !coordinator.connectedPeers.isEmpty {
+                return .green
+            }
             switch coordinator.sessionState {
             case .connected: return .green
             case .connecting, .awaitingPairing: return .blue
@@ -692,6 +617,9 @@ public struct MainView: View {
         case .controllingPeer: return "cursorarrow.motionlines"
         case .controlledByPeer: return "display.and.arrow.down"
         case .idle:
+            if !coordinator.connectedPeers.isEmpty {
+                return "link.circle.fill"
+            }
             switch coordinator.sessionState {
             case .connected: return "link.circle.fill"
             case .connecting, .awaitingPairing: return "lock.rotation"
@@ -708,6 +636,12 @@ public struct MainView: View {
         case .controlledByPeer(let name):
             return "正被 \(name) 控制"
         case .idle:
+            if coordinator.connectedPeers.count > 1 {
+                return "已连接 \(coordinator.connectedPeers.count) 台设备"
+            }
+            if let first = coordinator.connectedPeers.first {
+                return "已连接：\(first.deviceName) (\(first.platform.displayName))"
+            }
             switch coordinator.sessionState {
             case .idle: return "等待连接"
             case .connecting(let target): return "正在连接 \(target)…"
@@ -719,15 +653,19 @@ public struct MainView: View {
     }
 
     private var statusSubtitle: String {
+        if !coordinator.connectedPeers.isEmpty {
+            let names = coordinator.connectedPeers.map(\.deviceName).joined(separator: "、")
+            return "当前在线组网：\(names) — 拖放显示器摆好位置后把鼠标移向对应屏幕边缘即可丝滑跨屏"
+        }
         switch coordinator.sessionState {
         case .idle:
-            return "在另一台 Mac 或 Windows PC 打开 MagicKVM 后即可从左侧列表一键配对连接"
+            return "在多台 Mac 或 Windows PC 上打开 MagicKVM，点击下方设备一键配对即可同时组网"
         case .connecting:
             return "正在交换 Curve25519 会话密钥与身份签名…"
         case .awaitingPairing:
             return "请确认上方显示的 6 位安全配对码在两台设备上完全一致"
-        case .connected(_, let name, _, _):
-            return "鼠标移向屏幕\(coordinator.edgeTowardsPeer.displayName)即可切换至 \(name)；拖文件到边缘即可直传"
+        case .connected:
+            return "多设备局域网组网就绪"
         case .error(let msg):
             return msg
         }

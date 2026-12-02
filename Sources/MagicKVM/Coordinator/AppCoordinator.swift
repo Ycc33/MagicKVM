@@ -10,7 +10,20 @@ public enum KVMControlRole: Equatable {
     case controlledByPeer(peerName: String)
 }
 
-/// 全局应用协调器：串联网络、安全配对、KVM 键鼠切换、边缘拖拽热区、剪贴板与文件传输
+private final class FastControllerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var peerID: String?
+
+    func get() -> String? {
+        lock.withLock { peerID }
+    }
+
+    func set(_ newValue: String?) {
+        lock.withLock { peerID = newValue }
+    }
+}
+
+/// 全局应用协调器：统筹多设备 5×3 拓扑组网、KVM 接力控制、边缘拖拽传文件、剪贴板互通与 Snipaste 高清截图
 @MainActor
 public final class AppCoordinator: ObservableObject {
     // 权限与网络状态
@@ -22,21 +35,34 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var localIPAddresses: [String] = []
     @Published public private(set) var listeningPort: UInt16?
     @Published public private(set) var discoveredPeers: [DiscoveredPeer] = []
+    @Published public private(set) var connectedPeers: [ConnectedPeerInfo] = []
     @Published public private(set) var trustedPeers: [TrustedPeer] = []
     @Published public private(set) var sessionState: NetworkSessionState = .idle
     @Published public private(set) var kvmRole: KVMControlRole = .idle
     @Published public private(set) var lastStatusNotice: String?
 
-    // 用户偏好设置
+    // 5×3 Deskflow 拓扑布局与多机控制状态
+    @Published public var layoutGrid: LayoutGridConfiguration {
+        didSet {
+            persistLayoutGrid()
+            syncInputCaptureLocalEdges()
+        }
+    }
+    @Published public var selectedTransferTargetPeerID: String?
+
+    // 兼容单设备快捷方位的辅助绑定
     @Published public var edgeTowardsPeer: ScreenEdge {
         didSet {
             defaults.set(edgeTowardsPeer.rawValue, forKey: Keys.edgeTowardsPeer)
             inputCapture.edgeTowardsPeer = edgeTowardsPeer
-            if case .connected = sessionState, !isApplyingRemoteEdgeSync {
-                networkManager.send(.peerEdgeConfig(edgeTowardsPeer: edgeTowardsPeer))
+            syncInputCaptureLocalEdges()
+            if !isApplyingRemoteEdgeSync, let primary = connectedPeers.first {
+                networkManager.send(.peerEdgeConfig(edgeTowardsPeer: edgeTowardsPeer), to: primary.deviceID)
             }
         }
     }
+
+    // 功能与存储偏好设置
     @Published public var isEdgeDropEnabled: Bool {
         didSet {
             defaults.set(isEdgeDropEnabled, forKey: Keys.edgeDropEnabled)
@@ -63,12 +89,41 @@ public final class AppCoordinator: ObservableObject {
             inputCapture.isF1ScreenshotEnabled = isF1ScreenshotEnabled
         }
     }
+    @Published public var isCmdShiftAScreenshotEnabled: Bool {
+        didSet {
+            defaults.set(isCmdShiftAScreenshotEnabled, forKey: Keys.cmdShiftAScreenshotEnabled)
+            inputCapture.isCmdShiftAScreenshotEnabled = isCmdShiftAScreenshotEnabled
+        }
+    }
     @Published public var isAutoPinRemoteScreenshotEnabled: Bool {
         didSet {
             defaults.set(isAutoPinRemoteScreenshotEnabled, forKey: Keys.autoPinRemoteScreenshotEnabled)
         }
     }
+    @Published public var isArchiveIncomingScreenshotEnabled: Bool {
+        didSet {
+            defaults.set(isArchiveIncomingScreenshotEnabled, forKey: Keys.archiveIncomingScreenshotEnabled)
+        }
+    }
+    @Published public var isAutoSaveScreenshotEnabled: Bool {
+        didSet {
+            defaults.set(isAutoSaveScreenshotEnabled, forKey: Keys.autoSaveScreenshotEnabled)
+            screenshotManager.autoSaveDirectlyToDirectory = isAutoSaveScreenshotEnabled
+        }
+    }
+    @Published public var isSubfolderPerPeerEnabled: Bool {
+        didSet {
+            defaults.set(isSubfolderPerPeerEnabled, forKey: Keys.subfolderPerPeerEnabled)
+        }
+    }
+    @Published public var edgeTolerance: Double {
+        didSet {
+            defaults.set(edgeTolerance, forKey: Keys.edgeTolerance)
+            inputCapture.edgeTolerance = CGFloat(edgeTolerance)
+        }
+    }
     @Published public private(set) var dropDirectoryURL: URL
+    @Published public private(set) var screenshotSaveDirectoryURL: URL
 
     // 传输记录
     @Published public private(set) var transferRecords: [TransferProgressRecord] = []
@@ -86,10 +141,12 @@ public final class AppCoordinator: ObservableObject {
     public var excludedCaptureWindowNumbersProvider: (() -> Set<Int>)?
 
     private var activeObserver: NSObjectProtocol?
-    private var didInitiateCurrentConnection = false
+    private var outgoingInitiatedPeerCount = 0
     private var isApplyingRemoteEdgeSync = false
     private var hasPromptedAccessibilityOnRemoteRequest = false
-    private var connectedPeerName: String = "对端 Mac"
+    private var activeControlledPeerID: String?
+    private var activeControllerPeerID: String?
+    private var edgeDropTargetPeerID: String?
 
     private enum Keys {
         static let edgeTowardsPeer = "MagicKVM.edgeTowardsPeer"
@@ -97,8 +154,15 @@ public final class AppCoordinator: ObservableObject {
         static let clipboardSyncEnabled = "MagicKVM.clipboardSyncEnabled"
         static let smartModifierMappingEnabled = "MagicKVM.smartModifierMappingEnabled"
         static let f1ScreenshotEnabled = "MagicKVM.f1ScreenshotEnabled"
+        static let cmdShiftAScreenshotEnabled = "MagicKVM.cmdShiftAScreenshotEnabled"
         static let autoPinRemoteScreenshotEnabled = "MagicKVM.autoPinRemoteScreenshotEnabled"
+        static let archiveIncomingScreenshotEnabled = "MagicKVM.archiveIncomingScreenshotEnabled"
+        static let autoSaveScreenshotEnabled = "MagicKVM.autoSaveScreenshotEnabled"
+        static let subfolderPerPeerEnabled = "MagicKVM.subfolderPerPeerEnabled"
+        static let edgeTolerance = "MagicKVM.edgeTolerance"
         static let dropDirectoryPath = "MagicKVM.dropDirectoryPath"
+        static let screenshotSaveDirectoryPath = "MagicKVM.screenshotSaveDirectoryPath"
+        static let layoutGridJSON = "MagicKVM.layoutGridJSON"
     }
 
     public init() {
@@ -119,10 +183,14 @@ public final class AppCoordinator: ObservableObject {
         let initialClipboardEnabled = defaults.object(forKey: Keys.clipboardSyncEnabled) as? Bool ?? true
         let initialSmartModifier = defaults.object(forKey: Keys.smartModifierMappingEnabled) as? Bool ?? true
         let initialF1Screenshot = defaults.object(forKey: Keys.f1ScreenshotEnabled) as? Bool ?? false
+        let initialCmdShiftAScreenshot = defaults.object(forKey: Keys.cmdShiftAScreenshotEnabled) as? Bool ?? false
         let initialAutoPinRemote = defaults.object(forKey: Keys.autoPinRemoteScreenshotEnabled) as? Bool ?? true
+        let initialArchiveScreenshot = defaults.object(forKey: Keys.archiveIncomingScreenshotEnabled) as? Bool ?? true
+        let initialAutoSaveScreenshot = defaults.object(forKey: Keys.autoSaveScreenshotEnabled) as? Bool ?? false
+        let initialSubfolderPerPeer = defaults.object(forKey: Keys.subfolderPerPeerEnabled) as? Bool ?? false
+        let initialEdgeTol = defaults.object(forKey: Keys.edgeTolerance) as? Double ?? 1.5
 
-        let defaultDownloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        let defaultDownloads = Self.defaultDropDirectory()
         let savedDropDir: URL
         if let savedPath = defaults.string(forKey: Keys.dropDirectoryPath), !savedPath.isEmpty {
             savedDropDir = URL(fileURLWithPath: savedPath, isDirectory: true)
@@ -130,13 +198,38 @@ public final class AppCoordinator: ObservableObject {
             savedDropDir = defaultDownloads
         }
 
+        let defaultShotsDir = ScreenshotManager.defaultScreenshotDirectory()
+        let savedShotsDir: URL
+        if let savedShotPath = defaults.string(forKey: Keys.screenshotSaveDirectoryPath), !savedShotPath.isEmpty {
+            savedShotsDir = URL(fileURLWithPath: savedShotPath, isDirectory: true)
+        } else {
+            savedShotsDir = defaultShotsDir
+        }
+
+        var loadedGrid = LayoutGridConfiguration.defaultConfig(localName: identity.deviceName, localPlatform: .macos)
+        if let gridData = defaults.data(forKey: Keys.layoutGridJSON),
+           let decoded = try? JSONDecoder().decode(LayoutGridConfiguration.self, from: gridData),
+           decoded.node(withID: LayoutGridConfiguration.localNodeID) != nil {
+            loadedGrid = decoded
+            if let idx = loadedGrid.nodes.firstIndex(where: { $0.id == LayoutGridConfiguration.localNodeID }) {
+                loadedGrid.nodes[idx].displayName = identity.deviceName
+            }
+        }
+
+        self.layoutGrid = loadedGrid
         self.edgeTowardsPeer = initialEdge
         self.isEdgeDropEnabled = initialDropEnabled
         self.isClipboardSyncEnabled = initialClipboardEnabled
         self.isSmartModifierMappingEnabled = initialSmartModifier
         self.isF1ScreenshotEnabled = initialF1Screenshot
+        self.isCmdShiftAScreenshotEnabled = initialCmdShiftAScreenshot
         self.isAutoPinRemoteScreenshotEnabled = initialAutoPinRemote
+        self.isArchiveIncomingScreenshotEnabled = initialArchiveScreenshot
+        self.isAutoSaveScreenshotEnabled = initialAutoSaveScreenshot
+        self.isSubfolderPerPeerEnabled = initialSubfolderPerPeer
+        self.edgeTolerance = initialEdgeTol
         self.dropDirectoryURL = savedDropDir
+        self.screenshotSaveDirectoryURL = savedShotsDir
         self.localDeviceName = identity.deviceName
         self.trustedPeers = store.allPeers()
 
@@ -148,7 +241,12 @@ public final class AppCoordinator: ObservableObject {
         self.inputCapture.edgeTowardsPeer = initialEdge
         self.inputCapture.isEdgeDropEnabled = initialDropEnabled
         self.inputCapture.isF1ScreenshotEnabled = initialF1Screenshot
+        self.inputCapture.isCmdShiftAScreenshotEnabled = initialCmdShiftAScreenshot
+        self.inputCapture.edgeTolerance = CGFloat(initialEdgeTol)
         self.inputInjector.isSmartModifierMappingEnabled = initialSmartModifier
+
+        self.screenshotManager.defaultSaveDirectoryURL = savedShotsDir
+        self.screenshotManager.autoSaveDirectlyToDirectory = initialAutoSaveScreenshot
 
         self.networkManager.delegate = self
         self.inputCapture.delegate = self
@@ -158,11 +256,18 @@ public final class AppCoordinator: ObservableObject {
 
         let fastNetwork = self.networkManager
         self.inputCapture.onDirectHIDSend = { message in
-            fastNetwork.send(message)
+            fastNetwork.sendActiveHID(message)
         }
         let fastInjector = self.inputInjector
-        self.networkManager.onFastHIDMessage = { message in
+        self.networkManager.onFastHIDMessage = { [weak self] message, senderPeerID in
+            if let expected = self?.activeControllerPeerIDForFastPath(), expected != senderPeerID {
+                return
+            }
             fastInjector.handle(message)
+        }
+
+        self.networkManager.setPeerBulkProducer { [weak self] peerID in
+            self?.fileTransferEngine.nextOutgoingChunk(forPeer: peerID)
         }
 
         self.fileTransferEngine.attach(transport: self)
@@ -186,12 +291,29 @@ public final class AppCoordinator: ObservableObject {
                 self?.refreshPermissionsAndNetworkInfo()
             }
         }
+
+        syncInputCaptureLocalEdges()
+    }
+
+    private let fastControllerBox = FastControllerBox()
+
+    private nonisolated func activeControllerPeerIDForFastPath() -> String? {
+        fastControllerBox.get()
+    }
+
+    private nonisolated func setFastControllerPeerID(_ peerID: String?) {
+        fastControllerBox.set(peerID)
     }
 
     deinit {
         if let observer = activeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+    }
+
+    public static func defaultDropDirectory() -> URL {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
     }
 
     public func startServices() {
@@ -237,23 +359,32 @@ public final class AppCoordinator: ObservableObject {
         screenshotManager.closeAllPinnedScreenshots()
     }
 
+    // MARK: - 连接与 5×3 拓扑控制
+
     public func connect(to peer: DiscoveredPeer) {
-        didInitiateCurrentConnection = true
+        outgoingInitiatedPeerCount += 1
         lastStatusNotice = nil
         networkManager.connect(to: peer)
     }
 
     public func connectManual(host: String, portString: String) {
         let port = UInt16(portString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? NetworkManager.defaultPort
-        didInitiateCurrentConnection = true
+        outgoingInitiatedPeerCount += 1
         lastStatusNotice = nil
         networkManager.connect(host: host, port: port)
     }
 
     public func disconnect() {
-        didInitiateCurrentConnection = false
+        outgoingInitiatedPeerCount = 0
         resetKVMAndTransfers(reason: "连接已手动断开")
-        networkManager.disconnect()
+        networkManager.disconnectAll()
+    }
+
+    public func disconnectPeer(id: String) {
+        if activeControlledPeerID == id || activeControllerPeerID == id {
+            forceReturnLocalControl()
+        }
+        networkManager.disconnect(peerID: id)
     }
 
     public func respondToPairing(accepted: Bool) {
@@ -269,13 +400,128 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    public func isNodeConnected(_ node: GridScreenNode) -> Bool {
+        if node.id == LayoutGridConfiguration.localNodeID {
+            return true
+        }
+        return connectedPeers.contains {
+            $0.deviceID == node.id || $0.deviceName.caseInsensitiveCompare(node.displayName) == .orderedSame
+        }
+    }
+
+    public func moveGridNode(id: String, toCol col: Int, row: Int) {
+        var next = layoutGrid
+        next.moveNode(id: id, toCol: col, row: row)
+        layoutGrid = next
+    }
+
+    public func removeGridNode(id: String) {
+        var next = layoutGrid
+        next.removeNode(id: id)
+        layoutGrid = next
+    }
+
+    public func placeDiscoveredPeer(_ peer: DiscoveredPeer, atCol col: Int, row: Int) {
+        var next = layoutGrid
+        let nodeID = peer.deviceID ?? peer.id
+        if let existing = next.node(withID: nodeID) {
+            next.moveNode(id: existing.id, toCol: col, row: row)
+        } else {
+            if let occupant = next.node(atCol: col, row: row) {
+                if occupant.id == LayoutGridConfiguration.localNodeID {
+                    return
+                }
+                next.removeNode(id: occupant.id)
+            }
+            next.nodes.append(GridScreenNode(
+                id: nodeID,
+                displayName: peer.deviceName,
+                platform: peer.platform,
+                col: col,
+                row: row
+            ))
+        }
+        layoutGrid = next
+    }
+
+    public func addOrUpdateManualGridNode(
+        existingID: String?,
+        displayName: String,
+        platform: PeerPlatform,
+        host: String,
+        portString: String,
+        col: Int,
+        row: Int
+    ) {
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedPort = UInt16(portString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? NetworkManager.defaultPort
+
+        var next = layoutGrid
+        if let existingID, let idx = next.nodes.firstIndex(where: { $0.id == existingID }) {
+            if !trimmedName.isEmpty { next.nodes[idx].displayName = trimmedName }
+            next.nodes[idx].platform = platform
+            next.nodes[idx].manualHost = trimmedHost.isEmpty ? nil : trimmedHost
+            next.nodes[idx].manualPort = parsedPort
+            layoutGrid = next
+            return
+        }
+
+        if let occ = next.node(atCol: col, row: row) {
+            if occ.id == LayoutGridConfiguration.localNodeID { return }
+            next.removeNode(id: occ.id)
+        }
+        let id = "manual-\(UUID().uuidString.prefix(8))"
+        let finalName = trimmedName.isEmpty ? (trimmedHost.isEmpty ? "新设备" : trimmedHost) : trimmedName
+        next.nodes.append(GridScreenNode(
+            id: id,
+            displayName: finalName,
+            platform: platform,
+            col: col,
+            row: row,
+            manualHost: trimmedHost.isEmpty ? nil : trimmedHost,
+            manualPort: parsedPort
+        ))
+        layoutGrid = next
+    }
+
+    public func connectGridNode(_ node: GridScreenNode) {
+        guard node.id != LayoutGridConfiguration.localNodeID else { return }
+        if let peer = discoveredPeers.first(where: {
+            $0.deviceID == node.id || $0.deviceName.caseInsensitiveCompare(node.displayName) == .orderedSame
+        }) {
+            connect(to: peer)
+            return
+        }
+        if let host = node.manualHost, !host.isEmpty {
+            let portStr = "\(node.manualPort ?? NetworkManager.defaultPort)"
+            connectManual(host: host, portString: portStr)
+            return
+        }
+        lastStatusNotice = "未在局域网自动发现「\(node.displayName)」，请双击该屏幕填写对方 IP 后连接"
+    }
+
+    public func resetGridLayout() {
+        layoutGrid = LayoutGridConfiguration.defaultConfig(localName: localDeviceName, localPlatform: .macos)
+    }
+
+    public func restoreDefaultGridLayout() {
+        var next = LayoutGridConfiguration.defaultConfig(localName: localDeviceName, localPlatform: .macos)
+        for peer in connectedPeers {
+            next.upsertPeerNode(deviceID: peer.deviceID, name: peer.deviceName, platform: peer.platform)
+        }
+        layoutGrid = next
+    }
+
+    // MARK: - 目录选择与文件/剪贴板操作
+
     public func chooseDropDirectory() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
-        panel.prompt = "设为接收目录"
+        panel.prompt = "设为文件接收目录"
         panel.directoryURL = dropDirectoryURL
         if panel.runModal() == .OK, let url = panel.url {
             dropDirectoryURL = url
@@ -284,28 +530,64 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    public func resetDropDirectoryToDefault() {
+        let def = Self.defaultDropDirectory()
+        dropDirectoryURL = def
+        defaults.removeObject(forKey: Keys.dropDirectoryPath)
+        fileTransferEngine.updateDropDirectory(def)
+    }
+
     public func openDropDirectoryInFinder() {
+        try? FileManager.default.createDirectory(at: dropDirectoryURL, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dropDirectoryURL)
     }
 
-    public func pickAndSendFiles() {
+    public func chooseScreenshotSaveDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "设为截图保存目录"
+        panel.directoryURL = screenshotSaveDirectoryURL
+        if panel.runModal() == .OK, let url = panel.url {
+            screenshotSaveDirectoryURL = url
+            defaults.set(url.path, forKey: Keys.screenshotSaveDirectoryPath)
+            screenshotManager.defaultSaveDirectoryURL = url
+        }
+    }
+
+    public func resetScreenshotDirectoryToDefault() {
+        let def = ScreenshotManager.defaultScreenshotDirectory()
+        screenshotSaveDirectoryURL = def
+        defaults.removeObject(forKey: Keys.screenshotSaveDirectoryPath)
+        screenshotManager.defaultSaveDirectoryURL = def
+    }
+
+    public func openScreenshotSaveDirectoryInFinder() {
+        try? FileManager.default.createDirectory(at: screenshotSaveDirectoryURL, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(screenshotSaveDirectoryURL)
+    }
+
+    public func pickAndSendFiles(toPeerID: String? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.prompt = "局域网发送"
         if panel.runModal() == .OK {
-            sendDroppedFiles(panel.urls)
+            sendDroppedFiles(panel.urls, toPeerID: toPeerID ?? selectedTransferTargetPeerID)
         }
     }
 
-    public func sendDroppedFiles(_ urls: [URL]) {
-        guard case .connected = sessionState else {
-            lastStatusNotice = "尚未连接另一台 Mac，无法发送文件"
+    public func sendDroppedFiles(_ urls: [URL], toPeerID: String? = nil) {
+        guard !connectedPeers.isEmpty else {
+            lastStatusNotice = "尚未连接任何对端设备，无法发送文件"
             return
         }
+        let targetID = toPeerID ?? selectedTransferTargetPeerID ?? connectedPeers.first?.deviceID
         do {
-            _ = try fileTransferEngine.enqueueSend(urls: urls, purpose: .dropZone)
+            _ = try fileTransferEngine.enqueueSend(urls: urls, purpose: .dropZone, targetPeerID: targetID)
             lastStatusNotice = nil
         } catch {
             lastStatusNotice = "发起传输失败: \(error.localizedDescription)"
@@ -313,7 +595,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func syncClipboardNow() {
-        guard case .connected = sessionState else {
+        guard !connectedPeers.isEmpty else {
             lastStatusNotice = "尚未连接对端设备"
             return
         }
@@ -330,29 +612,67 @@ public final class AppCoordinator: ObservableObject {
     public func forceReturnLocalControl() {
         guard kvmRole != .idle else { return }
         if case .controllingPeer = kvmRole {
+            let target = activeControlledPeerID ?? connectedPeers.first?.deviceID
+            activeControlledPeerID = nil
+            networkManager.setActiveHIDTargetPeerID(nil)
             inputCapture.setControllingRemote(false)
-            networkManager.send(.leaveRemote(normalizedPos: 0.5))
+            if let target {
+                networkManager.send(.leaveRemote(normalizedPos: 0.5), to: target)
+            }
         }
         if case .controlledByPeer = kvmRole {
+            activeControllerPeerID = nil
+            setFastControllerPeerID(nil)
             inputCapture.setBeingControlledByRemote(false)
             inputInjector.endRemoteSession()
         }
         kvmRole = .idle
     }
 
-    // MARK: - 内部联动
+    // MARK: - 拓扑计算与内部联动
+
+    private func connectedIDSet() -> Set<String> {
+        Set(connectedPeers.map(\.deviceID))
+    }
+
+    private func peerForEdge(_ edge: ScreenEdge) -> ConnectedPeerInfo? {
+        if let node = layoutGrid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: edge),
+           let matched = connectedPeers.first(where: { $0.deviceID == node.id }) {
+            return matched
+        }
+        if edge == edgeTowardsPeer, connectedPeers.count == 1 {
+            return connectedPeers.first
+        }
+        return nil
+    }
+
+    private func syncInputCaptureLocalEdges() {
+        let activeIDs = connectedIDSet()
+        var mask = layoutGrid.exitEdgesMask(for: LayoutGridConfiguration.localNodeID, activeIDs: activeIDs)
+        if mask == 0, !connectedPeers.isEmpty {
+            mask = edgeTowardsPeer.bitMask
+        }
+        inputCapture.activeLocalEdgesMask = mask
+    }
+
+    private func persistLayoutGrid() {
+        if let data = try? JSONEncoder().encode(layoutGrid) {
+            defaults.set(data, forKey: Keys.layoutGridJSON)
+        }
+    }
 
     private func pushClipboardIfChanged() {
-        guard isClipboardSyncEnabled else { return }
+        guard isClipboardSyncEnabled, !connectedPeers.isEmpty else { return }
         clipboardBridge.syncChangesToPeerIfNeeded(
             sendText: { [weak self] text in
-                self?.networkManager.send(.clipboardText(text))
+                self?.networkManager.broadcast(.clipboardText(text))
             },
             sendImagePNG: { [weak self] pngData in
-                self?.networkManager.send(.clipboardImagePNG(pngData))
+                self?.networkManager.broadcast(.clipboardImagePNG(pngData))
             },
             sendFiles: { [weak self] fileURLs in
-                _ = try? self?.fileTransferEngine.enqueueSend(urls: fileURLs, purpose: .clipboardSync)
+                guard let self, let firstID = self.activeControlledPeerID ?? self.connectedPeers.first?.deviceID else { return }
+                _ = try? self.fileTransferEngine.enqueueSend(urls: fileURLs, purpose: .clipboardSync, targetPeerID: firstID)
             }
         )
     }
@@ -385,6 +705,10 @@ public final class AppCoordinator: ObservableObject {
         inputCapture.setBeingControlledByRemote(false)
         inputInjector.endRemoteSession()
         edgeDropPanel.hidePanel()
+        activeControlledPeerID = nil
+        activeControllerPeerID = nil
+        setFastControllerPeerID(nil)
+        networkManager.setActiveHIDTargetPeerID(nil)
         screenshotManager.isConnectedToPeer = false
         kvmRole = .idle
         fileTransferEngine.cancelAllActiveTransfers(reason: reason)
@@ -407,29 +731,85 @@ extension AppCoordinator: NetworkManagerDelegate {
         }
     }
 
+    nonisolated public func networkManager(_ manager: NetworkManager, didUpdateConnectedPeers peers: [ConnectedPeerInfo]) {
+        Task { @MainActor in
+            self.connectedPeers = peers
+            self.trustedPeers = self.networkManager.trustedStore.allPeers()
+            let hasConnected = !peers.isEmpty
+            self.inputCapture.isConnected = hasConnected
+            self.screenshotManager.isConnectedToPeer = hasConnected
+
+            if hasConnected {
+                var nextGrid = self.layoutGrid
+                var gridChanged = false
+                for peer in peers {
+                    if let existing = nextGrid.node(withID: peer.deviceID) {
+                        if existing.displayName != peer.deviceName || existing.platform != peer.platform {
+                            nextGrid.upsertPeerNode(deviceID: peer.deviceID, name: peer.deviceName, platform: peer.platform)
+                            gridChanged = true
+                        }
+                    } else if let manualMatch = nextGrid.nodes.first(where: {
+                        $0.id.hasPrefix("manual-") && $0.displayName.caseInsensitiveCompare(peer.deviceName) == .orderedSame
+                    }) {
+                        nextGrid.nodes.removeAll { $0.id == manualMatch.id }
+                        nextGrid.nodes.append(GridScreenNode(
+                            id: peer.deviceID,
+                            displayName: peer.deviceName,
+                            platform: peer.platform,
+                            col: manualMatch.col,
+                            row: manualMatch.row,
+                            manualHost: manualMatch.manualHost,
+                            manualPort: manualMatch.manualPort
+                        ))
+                        gridChanged = true
+                    } else {
+                        nextGrid.upsertPeerNode(
+                            deviceID: peer.deviceID,
+                            name: peer.deviceName,
+                            platform: peer.platform,
+                            preferredEdge: self.edgeTowardsPeer
+                        )
+                        gridChanged = true
+                    }
+                }
+                if gridChanged {
+                    self.layoutGrid = nextGrid
+                } else {
+                    self.syncInputCaptureLocalEdges()
+                }
+            } else {
+                self.syncInputCaptureLocalEdges()
+            }
+
+            if let controllingID = self.activeControlledPeerID,
+               !peers.contains(where: { $0.deviceID == controllingID }) {
+                self.forceReturnLocalControl()
+            }
+            if let controllerID = self.activeControllerPeerID,
+               !peers.contains(where: { $0.deviceID == controllerID }) {
+                self.forceReturnLocalControl()
+            }
+        }
+    }
+
     nonisolated public func networkManager(_ manager: NetworkManager, didChangeSessionState state: NetworkSessionState) {
         Task { @MainActor in
             self.sessionState = state
             switch state {
-            case .connected(_, let remoteName, let remotePlatform, _):
-                self.connectedPeerName = remoteName
-                self.inputInjector.remotePlatform = remotePlatform
-                self.trustedPeers = self.networkManager.trustedStore.allPeers()
-                self.inputCapture.isConnected = true
-                self.screenshotManager.isConnectedToPeer = true
+            case .connected(let remoteID, _, _, _):
                 self.clipboardBridge.markCurrentAsHandled()
                 self.lastStatusNotice = nil
-                if self.didInitiateCurrentConnection {
-                    self.networkManager.send(.peerEdgeConfig(edgeTowardsPeer: self.edgeTowardsPeer))
+                if self.outgoingInitiatedPeerCount > 0 {
+                    self.outgoingInitiatedPeerCount -= 1
+                    self.networkManager.send(.peerEdgeConfig(edgeTowardsPeer: self.edgeTowardsPeer), to: remoteID)
                 }
-                self.didInitiateCurrentConnection = false
 
             case .idle:
-                self.didInitiateCurrentConnection = false
+                self.outgoingInitiatedPeerCount = 0
                 self.resetKVMAndTransfers(reason: "对端已断开连接")
 
             case .error(let message):
-                self.didInitiateCurrentConnection = false
+                self.outgoingInitiatedPeerCount = 0
                 self.resetKVMAndTransfers(reason: message)
 
             case .connecting, .awaitingPairing:
@@ -438,55 +818,118 @@ extension AppCoordinator: NetworkManagerDelegate {
         }
     }
 
-    nonisolated public func networkManager(_ manager: NetworkManager, didReceiveMessage message: WireMessage) {
+    nonisolated public func networkManager(_ manager: NetworkManager, didReceiveMessage message: WireMessage, fromPeer peerID: String) {
         Task { @MainActor in
-            self.handleIncomingWireMessage(message)
+            self.handleIncomingWireMessage(message, fromPeer: peerID)
         }
     }
 
-    private func handleIncomingWireMessage(_ message: WireMessage) {
+    nonisolated public func networkManager(_ manager: NetworkManager, didEncounterError message: String, forPeer peerID: String?) {
+        Task { @MainActor in
+            self.lastStatusNotice = message
+        }
+    }
+
+    private func handleIncomingWireMessage(_ message: WireMessage, fromPeer peerID: String) {
+        let senderPeer = connectedPeers.first { $0.deviceID == peerID }
+        let senderName = senderPeer?.deviceName ?? "对端设备"
+
         switch message {
         case .peerEdgeConfig(let peerEdge):
-            isApplyingRemoteEdgeSync = true
-            edgeTowardsPeer = peerEdge.opposite
-            isApplyingRemoteEdgeSync = false
+            if connectedPeers.count <= 1 {
+                isApplyingRemoteEdgeSync = true
+                edgeTowardsPeer = peerEdge.opposite
+                isApplyingRemoteEdgeSync = false
+            }
 
         case .enterRemote(let returnEdge, let normalizedPos):
-            let trusted = InputCapture.hasAccessibilityPermission()
-            hasAccessibilityPermission = trusted
-            guard trusted else {
-                // 本机未开启辅助功能权限时立即把光标弹回对端，避免出现控制端隐藏光标且被控端无光标的“黑洞”状态
-                networkManager.send(.leaveRemote(normalizedPos: normalizedPos))
-                lastStatusNotice = "收到对端跨屏请求，但本机尚未开启「辅助功能」权限！请点击顶部「前往授权」开启"
-                if !hasPromptedAccessibilityOnRemoteRequest {
-                    hasPromptedAccessibilityOnRemoteRequest = true
-                    InputCapture.requestAccessibilityPermission()
-                }
-                return
-            }
-            // 防止对端同时进入控制产生死锁：让出控制状态转为被控端
-            inputCapture.setControllingRemote(false)
-            inputCapture.setBeingControlledByRemote(true)
-            edgeDropPanel.hidePanel()
-            inputInjector.beginRemoteSession(returnEdge: returnEdge, normalizedOffset: normalizedPos)
-            kvmRole = .controlledByPeer(peerName: connectedPeerName)
+            activateIncomingControlSession(
+                fromPeerID: peerID,
+                senderPeer: senderPeer,
+                senderName: senderName,
+                returnEdge: returnEdge,
+                exitEdgesMask: returnEdge.bitMask,
+                isMultiProtocol: false,
+                normalizedPos: normalizedPos
+            )
+
+        case .enterRemoteMulti(let returnEdge, let exitEdgesMask, let normalizedPos):
+            activateIncomingControlSession(
+                fromPeerID: peerID,
+                senderPeer: senderPeer,
+                senderName: senderName,
+                returnEdge: returnEdge,
+                exitEdgesMask: exitEdgesMask,
+                isMultiProtocol: true,
+                normalizedPos: normalizedPos
+            )
 
         case .leaveRemote(let normalizedPos):
-            // 本机此前处于 controllingPeer，或对方强制结束被控
             if case .controllingPeer = kvmRole {
                 let bounds = displayGeometry.unionDisplayBounds
+                let backEdge = returnLocalEdgeForPeer(peerID)
                 let returnPoint = ScreenGeometry.entryPoint(
-                    on: edgeTowardsPeer,
+                    on: backEdge,
                     normalizedOffset: normalizedPos,
                     bounds: bounds,
                     inset: 16.0
                 )
+                activeControlledPeerID = nil
+                networkManager.setActiveHIDTargetPeerID(nil)
                 inputCapture.setControllingRemote(false, returnPoint: returnPoint)
+                kvmRole = .idle
             } else if case .controlledByPeer = kvmRole {
+                activeControllerPeerID = nil
+                setFastControllerPeerID(nil)
                 inputCapture.setBeingControlledByRemote(false)
                 inputInjector.endRemoteSession()
+                kvmRole = .idle
             }
-            kvmRole = .idle
+
+        case .leaveRemoteEdge(let exitEdge, let normalizedPos):
+            if case .controllingPeer = kvmRole {
+                // 检查 A 在 exitEdge 方向的邻居 B：若是另一台在线设备则无缝接力，否则切回本机
+                if let nextNode = layoutGrid.neighbor(of: peerID, towards: exitEdge),
+                   nextNode.id != LayoutGridConfiguration.localNodeID,
+                   nextNode.id != peerID,
+                   let nextPeer = connectedPeers.first(where: { $0.deviceID == nextNode.id }) {
+                    activeControlledPeerID = nextPeer.deviceID
+                    networkManager.setActiveHIDTargetPeerID(nextPeer.deviceID)
+                    kvmRole = .controllingPeer(peerName: nextPeer.deviceName)
+                    let mask = layoutGrid.exitEdgesMask(for: nextPeer.deviceID, activeIDs: connectedIDSet())
+                    if nextPeer.protocolVersion >= 2 {
+                        networkManager.send(
+                            .enterRemoteMulti(returnEdge: exitEdge.opposite, exitEdgesMask: mask, normalizedPos: normalizedPos),
+                            to: nextPeer.deviceID
+                        )
+                    } else {
+                        networkManager.send(
+                            .enterRemote(returnEdge: exitEdge.opposite, normalizedPos: normalizedPos),
+                            to: nextPeer.deviceID
+                        )
+                    }
+                    return
+                }
+
+                let bounds = displayGeometry.unionDisplayBounds
+                let backEdge = returnLocalEdgeForPeer(peerID)
+                let returnPoint = ScreenGeometry.entryPoint(
+                    on: backEdge,
+                    normalizedOffset: normalizedPos,
+                    bounds: bounds,
+                    inset: 16.0
+                )
+                activeControlledPeerID = nil
+                networkManager.setActiveHIDTargetPeerID(nil)
+                inputCapture.setControllingRemote(false, returnPoint: returnPoint)
+                kvmRole = .idle
+            } else if case .controlledByPeer = kvmRole {
+                activeControllerPeerID = nil
+                setFastControllerPeerID(nil)
+                inputCapture.setBeingControlledByRemote(false)
+                inputInjector.endRemoteSession()
+                kvmRole = .idle
+            }
 
         case .hidMouseMove, .hidMouseButton, .hidScroll, .hidKey, .hidFlagsChanged:
             inputInjector.handle(message)
@@ -506,15 +949,66 @@ extension AppCoordinator: NetworkManagerDelegate {
             screenshotManager.handleIncomingSharedScreenshot(
                 pngData: pngData,
                 autoPin: autoPin && isAutoPinRemoteScreenshotEnabled,
-                dropDirectory: dropDirectoryURL
+                shouldArchive: isArchiveIncomingScreenshotEnabled,
+                archiveDirectory: screenshotSaveDirectoryURL
             )
 
         case .transferManifest, .transferChunk, .transferItemFinish, .transferBatchComplete, .transferError:
-            fileTransferEngine.handleIncomingMessage(message)
+            fileTransferEngine.handleIncomingMessage(
+                message,
+                senderSubfolder: isSubfolderPerPeerEnabled ? senderName : nil
+            )
 
         case .handshakeHello, .pairingDecision:
             break
         }
+    }
+
+    private func activateIncomingControlSession(
+        fromPeerID peerID: String,
+        senderPeer: ConnectedPeerInfo?,
+        senderName: String,
+        returnEdge: ScreenEdge,
+        exitEdgesMask: UInt8,
+        isMultiProtocol: Bool,
+        normalizedPos: Double
+    ) {
+        let trusted = InputCapture.hasAccessibilityPermission()
+        hasAccessibilityPermission = trusted
+        guard trusted else {
+            networkManager.send(.leaveRemote(normalizedPos: normalizedPos), to: peerID)
+            lastStatusNotice = "收到来自「\(senderName)」的跨屏控制请求，但本机尚未开启「辅助功能」权限！请前往系统设置开启"
+            if !hasPromptedAccessibilityOnRemoteRequest {
+                hasPromptedAccessibilityOnRemoteRequest = true
+                InputCapture.requestAccessibilityPermission()
+            }
+            return
+        }
+        inputInjector.remotePlatform = senderPeer?.platform ?? .macos
+        activeControlledPeerID = nil
+        activeControllerPeerID = peerID
+        setFastControllerPeerID(peerID)
+        networkManager.setActiveHIDTargetPeerID(nil)
+        inputCapture.setControllingRemote(false)
+        inputCapture.setBeingControlledByRemote(true)
+        edgeDropPanel.hidePanel()
+        inputInjector.beginRemoteSession(
+            returnEdge: returnEdge,
+            exitEdgesMask: exitEdgesMask,
+            isMultiProtocol: isMultiProtocol,
+            normalizedOffset: normalizedPos
+        )
+        kvmRole = .controlledByPeer(peerName: senderName)
+    }
+
+    private func returnLocalEdgeForPeer(_ peerID: String) -> ScreenEdge {
+        for edge in ScreenEdge.allCases {
+            if let nb = layoutGrid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: edge),
+               nb.id == peerID {
+                return edge
+            }
+        }
+        return edgeTowardsPeer
     }
 }
 
@@ -532,16 +1026,37 @@ extension AppCoordinator: FileTransferTransport {
     nonisolated public func notifyBulkChunkReady() {
         networkManager.notifyBulkAvailable()
     }
+
+    nonisolated public func notifyBulkChunkReady(forPeer peerID: String?) {
+        networkManager.notifyBulkAvailable(forPeer: peerID)
+    }
 }
 
 // MARK: - InputCaptureDelegate
 
 extension AppCoordinator: InputCaptureDelegate {
-    public func inputCaptureDidCrossToRemote(normalizedOffset: Double) {
-        guard case .connected = sessionState else { return }
+    public func inputCaptureDidCrossToRemote(edge: ScreenEdge, normalizedOffset: Double) {
+        guard let targetPeer = peerForEdge(edge) else {
+            inputCapture.setControllingRemote(false)
+            return
+        }
+        activeControlledPeerID = targetPeer.deviceID
+        networkManager.setActiveHIDTargetPeerID(targetPeer.deviceID)
         inputCapture.setControllingRemote(true)
-        kvmRole = .controllingPeer(peerName: connectedPeerName)
-        networkManager.send(.enterRemote(returnEdge: edgeTowardsPeer.opposite, normalizedPos: normalizedOffset))
+        kvmRole = .controllingPeer(peerName: targetPeer.deviceName)
+
+        let mask = layoutGrid.exitEdgesMask(for: targetPeer.deviceID, activeIDs: connectedIDSet())
+        if targetPeer.protocolVersion >= 2 {
+            networkManager.send(
+                .enterRemoteMulti(returnEdge: edge.opposite, exitEdgesMask: mask, normalizedPos: normalizedOffset),
+                to: targetPeer.deviceID
+            )
+        } else {
+            networkManager.send(
+                .enterRemote(returnEdge: edge.opposite, normalizedPos: normalizedOffset),
+                to: targetPeer.deviceID
+            )
+        }
         pushClipboardIfChanged()
     }
 
@@ -555,17 +1070,19 @@ extension AppCoordinator: InputCaptureDelegate {
     }
 
     public func inputCapture(_ capture: InputCapture, didSendRemoteHID message: WireMessage) {
-        networkManager.send(message)
+        networkManager.sendActiveHID(message)
     }
 
-    public func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover isNearEdge: Bool) {
-        if isNearEdge, case .connected(_, let remoteName, _, _) = sessionState {
+    public func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, isNearEdge: Bool) {
+        if isNearEdge, let edge, let target = peerForEdge(edge) {
+            edgeDropTargetPeerID = target.deviceID
             edgeDropPanel.showPanel(
-                on: edgeTowardsPeer,
+                on: edge,
                 displayGeometry: displayGeometry,
-                targetDeviceName: remoteName
+                targetDeviceName: target.deviceName
             )
         } else {
+            edgeDropTargetPeerID = nil
             edgeDropPanel.hidePanel()
         }
     }
@@ -578,10 +1095,19 @@ extension AppCoordinator: InputCaptureDelegate {
 // MARK: - InputInjectorDelegate
 
 extension AppCoordinator: InputInjectorDelegate {
-    public func inputInjector(_ injector: InputInjector, didCrossReturnEdge normalizedOffset: Double) {
+    public func inputInjector(_ injector: InputInjector, didCrossExitEdge edge: ScreenEdge, isMultiProtocol: Bool, normalizedOffset: Double) {
+        let controllerID = activeControllerPeerID ?? connectedPeers.first?.deviceID
+        activeControllerPeerID = nil
+        setFastControllerPeerID(nil)
         inputCapture.setBeingControlledByRemote(false)
         kvmRole = .idle
-        networkManager.send(.leaveRemote(normalizedPos: normalizedOffset))
+        if let controllerID {
+            if isMultiProtocol {
+                networkManager.send(.leaveRemoteEdge(exitEdge: edge, normalizedPos: normalizedOffset), to: controllerID)
+            } else {
+                networkManager.send(.leaveRemote(normalizedPos: normalizedOffset), to: controllerID)
+            }
+        }
         pushClipboardIfChanged()
     }
 }
@@ -590,20 +1116,22 @@ extension AppCoordinator: InputInjectorDelegate {
 
 extension AppCoordinator: EdgeDropPanelDelegate {
     public func edgeDropPanel(_ panel: EdgeDropPanel, didReceiveDroppedURLs urls: [URL]) {
-        sendDroppedFiles(urls)
+        let target = edgeDropTargetPeerID
+        edgeDropTargetPeerID = nil
+        sendDroppedFiles(urls, toPeerID: target)
     }
 }
 
 // MARK: - ScreenshotManagerDelegate
 
 extension AppCoordinator: ScreenshotManagerDelegate {
-    public func screenshotManager(_ manager: ScreenshotManager, didCopyImagePNG pngData: Data) {
-        clipboardBridge.applyRemoteImagePNG(pngData)
-        if case .connected = sessionState, isClipboardSyncEnabled {
-            networkManager.send(.clipboardImagePNG(pngData))
-            lastStatusNotice = "已复制截图到本机与对端剪贴板（可直接 ⌘V / Ctrl+V 粘贴）"
+    public func screenshotManager(_ manager: ScreenshotManager, didCopyImage image: NSImage, pngData: Data) {
+        clipboardBridge.applyRemoteImagePNG(pngData, logicalSize: image.size)
+        if !connectedPeers.isEmpty, isClipboardSyncEnabled {
+            networkManager.broadcast(.clipboardImagePNG(pngData))
+            lastStatusNotice = "已复制高清截图到本机与已连接对端剪贴板（可直接 ⌘V / Ctrl+V 粘贴）"
         } else {
-            lastStatusNotice = "已复制标注截图到剪贴板"
+            lastStatusNotice = "已复制高清标注截图到剪贴板"
         }
     }
 
@@ -614,16 +1142,22 @@ extension AppCoordinator: ScreenshotManagerDelegate {
 
     public func screenshotManager(_ manager: ScreenshotManager, didSharePNGToPeer pngData: Data) {
         clipboardBridge.applyRemoteImagePNG(pngData)
-        guard case .connected(_, let peerName, _, _) = sessionState else {
+        guard !connectedPeers.isEmpty else {
             lastStatusNotice = "尚未连接对端设备，已先将截图复制到本机剪贴板"
             return
         }
-        networkManager.send(.sharedScreenshot(pngData: pngData, autoPin: true))
-        lastStatusNotice = "已将标注截图共享到 \(peerName) 桌面并写入其剪贴板"
+        let targetID = selectedTransferTargetPeerID ?? connectedPeers.first?.deviceID
+        let peerName = connectedPeers.first { $0.deviceID == targetID }?.deviceName ?? "对端设备"
+        networkManager.send(.sharedScreenshot(pngData: pngData, autoPin: true), to: targetID)
+        lastStatusNotice = "已将高清截图共享到「\(peerName)」桌面并写入其剪贴板"
+    }
+
+    public func screenshotManager(_ manager: ScreenshotManager, didSaveScreenshotToURL url: URL) {
+        lastStatusNotice = "截图已保存：\(url.path)"
     }
 
     public func screenshotManager(_ manager: ScreenshotManager, didSaveArchivedRemoteScreenshot url: URL) {
-        lastStatusNotice = "收到对端共享截图，已写入剪贴板并保存至 \(url.lastPathComponent)"
+        lastStatusNotice = "收到对端共享截图，已写入剪贴板并归档至 \(url.lastPathComponent)"
     }
 
     public func screenshotManager(_ manager: ScreenshotManager, didFailWithMessage message: String) {

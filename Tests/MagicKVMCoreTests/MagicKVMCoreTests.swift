@@ -466,4 +466,59 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(encodedShot.first, 0x31)
         XCTAssertEqual(try WireMessageCodec.decode(encodedShot), shotMsg)
     }
+
+    // MARK: - 7. 5×3 多设备拓扑布局与协议 v2 (0x32 / 0x33) 测试
+
+    func testLayoutGridConfiguration5x3() {
+        var grid = LayoutGridConfiguration.defaultConfig(localName: "MyMac", localPlatform: .macos)
+        let local = grid.node(withID: LayoutGridConfiguration.localNodeID)
+        XCTAssertEqual(local?.col, 2)
+        XCTAssertEqual(local?.row, 1)
+
+        // 插入左右与上方设备
+        grid.upsertPeerNode(deviceID: "peer-win", name: "WinPC", platform: .windows, preferredEdge: .right)
+        grid.upsertPeerNode(deviceID: "peer-mac2", name: "MacMini", platform: .macos, preferredEdge: .left)
+        grid.upsertPeerNode(deviceID: "peer-top", name: "TopMac", platform: .macos, preferredEdge: .top)
+
+        XCTAssertEqual(grid.neighbor(of: "local", towards: .right)?.id, "peer-win")
+        XCTAssertEqual(grid.neighbor(of: "local", towards: .left)?.id, "peer-mac2")
+        XCTAssertEqual(grid.neighbor(of: "local", towards: .top)?.id, "peer-top")
+        XCTAssertNil(grid.neighbor(of: "local", towards: .bottom))
+
+        // 验证多端出口掩码计算（仅计入在线设备与 local）
+        let active: Set<String> = ["peer-win", "peer-mac2"]
+        let localMask = grid.exitEdgesMask(for: "local", activeIDs: active)
+        XCTAssertEqual(localMask, ScreenEdge.left.bitMask | ScreenEdge.right.bitMask)
+
+        // 验证节点移动与互换、隔格邻接解析
+        grid.moveNode(id: "peer-win", toCol: 4, row: 1) // 隔一格放在最右列
+        XCTAssertEqual(grid.neighbor(of: "local", towards: .right)?.id, "peer-win")
+        XCTAssertEqual(grid.neighbor(of: "peer-win", towards: .left)?.id, "local")
+
+        // 互换节点：将 peer-mac2 移动到 (4, 1)，peer-win 应自动互换到 (1, 1)
+        grid.moveNode(id: "peer-mac2", toCol: 4, row: 1)
+        XCTAssertEqual(grid.node(withID: "peer-mac2")?.col, 4)
+        XCTAssertEqual(grid.node(withID: "peer-win")?.col, 1)
+
+        // 本机节点受保护不可移除；远端节点可移除
+        grid.removeNode(id: "local")
+        XCTAssertNotNil(grid.node(withID: "local"))
+        grid.removeNode(id: "peer-top")
+        XCTAssertNil(grid.node(withID: "peer-top"))
+    }
+
+    func testMultiPeerProtocolV2BinaryRoundtrip() throws {
+        let mask = ScreenEdge.left.bitMask | ScreenEdge.right.bitMask | ScreenEdge.top.bitMask
+        let enterMulti = WireMessage.enterRemoteMulti(returnEdge: .left, exitEdgesMask: mask, normalizedPos: 0.375)
+        let encEnter = try WireMessageCodec.encode(enterMulti)
+        XCTAssertEqual(encEnter.first, 0x32)
+        XCTAssertEqual(encEnter.count, 11)
+        XCTAssertEqual(try WireMessageCodec.decode(encEnter), enterMulti)
+
+        let leaveEdge = WireMessage.leaveRemoteEdge(exitEdge: .bottom, normalizedPos: 0.8125)
+        let encLeave = try WireMessageCodec.encode(leaveEdge)
+        XCTAssertEqual(encLeave.first, 0x33)
+        XCTAssertEqual(encLeave.count, 10)
+        XCTAssertEqual(try WireMessageCodec.decode(encLeave), leaveEdge)
+    }
 }

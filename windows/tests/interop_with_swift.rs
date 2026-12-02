@@ -1,6 +1,6 @@
 use magic_kvm_core::crypto::{LocalIdentity, PeerPlatform, TrustedPeer, TrustedPeerStore};
 use magic_kvm_core::peer::{NetworkSessionState, PeerNetworkManager, PeerObserver};
-use magic_kvm_core::protocol::{TransferPurpose, WireMessage};
+use magic_kvm_core::protocol::{ScreenEdge, TransferPurpose, WireMessage};
 use magic_kvm_core::transfer::{FileTransferEngine, TransferEventSink, TransferProgressRecord};
 use serde::Deserialize;
 use std::fs;
@@ -23,6 +23,8 @@ struct InteropState {
     error: Option<String>,
     received_ack_clipboard: bool,
     received_shared_screenshot: bool,
+    received_enter_multi: bool,
+    received_leave_edge: bool,
     received_files: Vec<PathBuf>,
     transfer_done: bool,
 }
@@ -66,6 +68,26 @@ impl PeerObserver for TestBridge {
             {
                 let mut s = self.st.lock().unwrap();
                 s.received_shared_screenshot = true;
+                self.cv.notify_all();
+            }
+            WireMessage::EnterRemoteMulti {
+                return_edge: ScreenEdge::Right,
+                exit_edges_mask,
+                normalized_pos,
+            } if exit_edges_mask == (ScreenEdge::Left.bit_mask() | ScreenEdge::Right.bit_mask())
+                && (normalized_pos - 0.25).abs() < 0.001 =>
+            {
+                let mut s = self.st.lock().unwrap();
+                s.received_enter_multi = true;
+                self.cv.notify_all();
+            }
+            WireMessage::LeaveRemoteEdge {
+                exit_edge: ScreenEdge::Right,
+                normalized_pos,
+            } if (normalized_pos - 0.75).abs() < 0.001 =>
+            {
+                let mut s = self.st.lock().unwrap();
+                s.received_leave_edge = true;
                 self.cv.notify_all();
             }
             WireMessage::TransferManifest(_)
@@ -183,6 +205,8 @@ fn test_swift_and_rust_real_tcp_interop() {
             error: None,
             received_ack_clipboard: false,
             received_shared_screenshot: false,
+            received_enter_multi: false,
+            received_leave_edge: false,
             received_files: Vec::new(),
             transfer_done: false,
         }),
@@ -229,12 +253,27 @@ fn test_swift_and_rust_real_tcp_interop() {
         png_data: vec![0x89, 0x50, 0x4E, 0x47, 0xAA, 0xBB, 0xCC],
         auto_pin: true,
     });
+    net.send(WireMessage::EnterRemoteMulti {
+        return_edge: ScreenEdge::Left,
+        exit_edges_mask: ScreenEdge::Left.bit_mask() | ScreenEdge::Top.bit_mask(),
+        normalized_pos: 0.5,
+    });
+    net.send(WireMessage::LeaveRemoteEdge {
+        exit_edge: ScreenEdge::Top,
+        normalized_pos: 0.35,
+    });
     eng.enqueue_send(&[rust_big, rust_dir], TransferPurpose::DropZone)
         .unwrap();
 
     {
         let mut st = bridge.st.lock().unwrap();
-        while (!st.received_ack_clipboard || !st.received_shared_screenshot || !st.transfer_done) && st.error.is_none() {
+        while (!st.received_ack_clipboard
+            || !st.received_shared_screenshot
+            || !st.received_enter_multi
+            || !st.received_leave_edge
+            || !st.transfer_done)
+            && st.error.is_none()
+        {
             st = bridge.cv.wait(st).unwrap();
         }
         assert_eq!(st.error, None);

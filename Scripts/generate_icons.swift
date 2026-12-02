@@ -2,12 +2,6 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-guard CommandLine.arguments.count >= 2 else {
-    fputs("Usage: swift generate_icons.swift <source_image_path>\n", stderr)
-    exit(2)
-}
-
-let sourcePath = CommandLine.arguments[1]
 let rootDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
 let resourcesDir = rootDir.appendingPathComponent("Resources", isDirectory: true)
 let assetsDir = rootDir.appendingPathComponent("assets", isDirectory: true)
@@ -17,12 +11,136 @@ try FileManager.default.createDirectory(at: resourcesDir, withIntermediateDirect
 try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
 try FileManager.default.createDirectory(at: winResourcesDir, withIntermediateDirectories: true)
 
-guard let sourceImage = NSImage(contentsOfFile: sourcePath) else {
-    fputs("无法读取原图: \(sourcePath)\n", stderr)
-    exit(1)
+let optionalSourceImage: NSImage? = CommandLine.arguments.count >= 2
+    ? NSImage(contentsOfFile: CommandLine.arguments[1])
+    : nil
+
+func drawRadialGlow(
+    in ctx: CGContext,
+    center: CGPoint,
+    radius: CGFloat,
+    innerColor: NSColor,
+    outerColor: NSColor
+) {
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let colors = [innerColor.cgColor, outerColor.cgColor] as CFArray
+    guard let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 1.0]) else { return }
+    ctx.drawRadialGradient(
+        grad,
+        startCenter: center,
+        startRadius: 0,
+        endCenter: center,
+        endRadius: radius,
+        options: [.drawsAfterEndLocation]
+    )
 }
 
-func makeIconBitmap(px: Int, roundedMask: Bool) -> NSBitmapImageRep {
+func drawGlassScreenCard(
+    in ctx: CGContext,
+    rect: CGRect,
+    cornerRadius: CGFloat,
+    topTint: NSColor,
+    bottomTint: NSColor,
+    borderTop: NSColor,
+    borderBottom: NSColor,
+    showWindowDots: Bool,
+    accentBarColor: NSColor,
+    s: CGFloat
+) {
+    let path = CGPath(roundedRect: rect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
+    let cs = CGColorSpaceCreateDeviceRGB()
+
+    // 卡片磨砂玻璃半透明填充
+    ctx.saveGState()
+    ctx.addPath(path)
+    ctx.clip()
+
+    if let fillGrad = CGGradient(
+        colorsSpace: cs,
+        colors: [topTint.cgColor, bottomTint.cgColor] as CFArray,
+        locations: [0.0, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            fillGrad,
+            start: CGPoint(x: rect.minX, y: rect.maxY),
+            end: CGPoint(x: rect.maxX, y: rect.minY),
+            options: []
+        )
+    }
+
+    // 顶部玻璃反光亮带
+    let shineRect = CGRect(x: rect.minX, y: rect.maxY - rect.height * 0.24, width: rect.width, height: rect.height * 0.24)
+    if let shineGrad = CGGradient(
+        colorsSpace: cs,
+        colors: [
+            NSColor.white.withAlphaComponent(0.22).cgColor,
+            NSColor.white.withAlphaComponent(0.02).cgColor
+        ] as CFArray,
+        locations: [0.0, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            shineGrad,
+            start: CGPoint(x: shineRect.midX, y: shineRect.maxY),
+            end: CGPoint(x: shineRect.midX, y: shineRect.minY),
+            options: []
+        )
+    }
+
+    if showWindowDots {
+        let dotR = max(1.0, rect.width * 0.022)
+        let dotY = rect.maxY - rect.height * 0.11
+        let startX = rect.minX + rect.width * 0.085
+        let dotColors: [NSColor] = [
+            NSColor(srgbRed: 1.0, green: 0.42, blue: 0.42, alpha: 0.85),
+            NSColor(srgbRed: 1.0, green: 0.78, blue: 0.30, alpha: 0.85),
+            NSColor(srgbRed: 0.32, green: 0.86, blue: 0.56, alpha: 0.85)
+        ]
+        for (idx, c) in dotColors.enumerated() {
+            let cx = startX + CGFloat(idx) * (dotR * 3.1)
+            ctx.setFillColor(c.cgColor)
+            ctx.fillEllipse(in: CGRect(x: cx - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2))
+        }
+    }
+
+    // 极简抽象 UI 几何色条（表达屏幕内容又不杂乱）
+    let pillH = rect.height * 0.07
+    let pillY = rect.minY + rect.height * 0.50
+    let pillRect = CGRect(x: rect.minX + rect.width * 0.12, y: pillY, width: rect.width * 0.54, height: pillH)
+    let pillPath = CGPath(roundedRect: pillRect, cornerWidth: pillH * 0.5, cornerHeight: pillH * 0.5, transform: nil)
+    ctx.setFillColor(accentBarColor.cgColor)
+    ctx.addPath(pillPath)
+    ctx.fillPath()
+
+    let pill2Rect = CGRect(x: rect.minX + rect.width * 0.12, y: pillY - pillH * 2.1, width: rect.width * 0.36, height: pillH * 0.82)
+    let pill2Path = CGPath(roundedRect: pill2Rect, cornerWidth: pillH * 0.4, cornerHeight: pillH * 0.4, transform: nil)
+    ctx.setFillColor(NSColor.white.withAlphaComponent(0.16).cgColor)
+    ctx.addPath(pill2Path)
+    ctx.fillPath()
+
+    ctx.restoreGState()
+
+    // 渐变高光描边
+    ctx.saveGState()
+    ctx.addPath(path)
+    ctx.setLineWidth(max(1.0, s * 0.0042))
+    ctx.replacePathWithStrokedPath()
+    ctx.clip()
+    if let strokeGrad = CGGradient(
+        colorsSpace: cs,
+        colors: [borderTop.cgColor, borderBottom.cgColor] as CFArray,
+        locations: [0.0, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            strokeGrad,
+            start: CGPoint(x: rect.minX, y: rect.maxY),
+            end: CGPoint(x: rect.maxX, y: rect.minY),
+            options: []
+        )
+    }
+    ctx.restoreGState()
+}
+
+func makeVectorMasterRep(px: Int) -> NSBitmapImageRep {
     let s = CGFloat(px)
     let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
@@ -39,47 +157,238 @@ func makeIconBitmap(px: Int, roundedMask: Bool) -> NSBitmapImageRep {
     rep.size = NSSize(width: s, height: s)
 
     NSGraphicsContext.saveGraphicsState()
-    let ctx = NSGraphicsContext(bitmapImageRep: rep)!
-    ctx.imageInterpolation = .high
-    NSGraphicsContext.current = ctx
+    let nsCtx = NSGraphicsContext(bitmapImageRep: rep)!
+    nsCtx.imageInterpolation = .high
+    NSGraphicsContext.current = nsCtx
+    let ctx = nsCtx.cgContext
 
-    NSColor.clear.setFill()
-    NSRect(x: 0, y: 0, width: s, height: s).fill()
+    ctx.clear(CGRect(x: 0, y: 0, width: s, height: s))
 
-    if roundedMask {
-        // 标准 macOS Big Sur+ 超椭圆网格比例（约 82.0% 内容区 + 22.3% 圆角）
-        let inset = s * (92.0 / 1024.0)
-        let innerRect = NSRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-        let radius = innerRect.width * (188.0 / 840.0)
-        let clipPath = NSBezierPath(roundedRect: innerRect, xRadius: radius, yRadius: radius)
+    let inset = s * (92.0 / 1024.0)
+    let innerRect = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
+    let cornerRadius = innerRect.width * (190.0 / 840.0)
+    let squirclePath = CGPath(roundedRect: innerRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
 
-        NSGraphicsContext.saveGraphicsState()
-        clipPath.addClip()
-        // 将原图中心区域微微放大裁切，避免自带边框
-        let srcSize = sourceImage.size
-        let srcRect = NSRect(origin: .zero, size: srcSize)
-        sourceImage.draw(in: innerRect, from: srcRect, operation: .sourceOver, fraction: 1.0)
-        NSGraphicsContext.restoreGraphicsState()
+    // 外围极微弱投影
+    ctx.saveGState()
+    ctx.setShadow(
+        offset: CGSize(width: 0, height: -s * 0.012),
+        blur: s * 0.028,
+        color: NSColor.black.withAlphaComponent(0.32).cgColor
+    )
+    ctx.setFillColor(NSColor(srgbRed: 0.04, green: 0.06, blue: 0.11, alpha: 1.0).cgColor)
+    ctx.addPath(squirclePath)
+    ctx.fillPath()
+    ctx.restoreGState()
 
-        // 柔和内高光描边提升玻璃立体感
-        NSColor.white.withAlphaComponent(0.22).setStroke()
-        clipPath.lineWidth = max(1.0, s * (2.5 / 1024.0))
-        clipPath.stroke()
+    // 超椭圆裁切主体区
+    ctx.saveGState()
+    ctx.addPath(squirclePath)
+    ctx.clip()
+
+    if let customImg = optionalSourceImage {
+        customImg.draw(in: innerRect, from: NSRect(origin: .zero, size: customImg.size), operation: .sourceOver, fraction: 1.0)
     } else {
-        sourceImage.draw(
-            in: NSRect(x: 0, y: 0, width: s, height: s),
-            from: NSRect(origin: .zero, size: sourceImage.size),
-            operation: .sourceOver,
-            fraction: 1.0
+        let cs = CGColorSpaceCreateDeviceRGB()
+
+        // 1. 深邃黑曜石 → 午夜深蓝底色渐变
+        if let bgGrad = CGGradient(
+            colorsSpace: cs,
+            colors: [
+                NSColor(srgbRed: 0.035, green: 0.055, blue: 0.105, alpha: 1.0).cgColor,
+                NSColor(srgbRed: 0.065, green: 0.105, blue: 0.215, alpha: 1.0).cgColor,
+                NSColor(srgbRed: 0.095, green: 0.125, blue: 0.285, alpha: 1.0).cgColor
+            ] as CFArray,
+            locations: [0.0, 0.55, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                bgGrad,
+                start: CGPoint(x: innerRect.minX, y: innerRect.minY),
+                end: CGPoint(x: innerRect.maxX, y: innerRect.maxY),
+                options: []
+            )
+        }
+
+        // 2. 环境光晕（左青蓝 + 右电光靛紫）
+        drawRadialGlow(
+            in: ctx,
+            center: CGPoint(x: innerRect.minX + innerRect.width * 0.26, y: innerRect.minY + innerRect.height * 0.62),
+            radius: innerRect.width * 0.52,
+            innerColor: NSColor(srgbRed: 0.02, green: 0.72, blue: 0.85, alpha: 0.36),
+            outerColor: NSColor(srgbRed: 0.02, green: 0.72, blue: 0.85, alpha: 0.0)
         )
+        drawRadialGlow(
+            in: ctx,
+            center: CGPoint(x: innerRect.minX + innerRect.width * 0.76, y: innerRect.minY + innerRect.height * 0.34),
+            radius: innerRect.width * 0.54,
+            innerColor: NSColor(srgbRed: 0.40, green: 0.42, blue: 0.96, alpha: 0.40),
+            outerColor: NSColor(srgbRed: 0.40, green: 0.42, blue: 0.96, alpha: 0.0)
+        )
+
+        // 3. 左后方屏幕卡片（冰青磨砂玻璃）
+        let iw = innerRect.width
+        let ih = innerRect.height
+        let leftCard = CGRect(
+            x: innerRect.minX + iw * 0.135,
+            y: innerRect.minY + ih * 0.315,
+            width: iw * 0.47,
+            height: ih * 0.42
+        )
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -s * 0.015),
+            blur: s * 0.032,
+            color: NSColor.black.withAlphaComponent(0.45).cgColor
+        )
+        ctx.setFillColor(NSColor(srgbRed: 0.05, green: 0.12, blue: 0.22, alpha: 0.55).cgColor)
+        let leftShadowPath = CGPath(roundedRect: leftCard, cornerWidth: iw * 0.06, cornerHeight: iw * 0.06, transform: nil)
+        ctx.addPath(leftShadowPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        drawGlassScreenCard(
+            in: ctx,
+            rect: leftCard,
+            cornerRadius: iw * 0.06,
+            topTint: NSColor(srgbRed: 0.55, green: 0.88, blue: 0.98, alpha: 0.30),
+            bottomTint: NSColor(srgbRed: 0.10, green: 0.36, blue: 0.58, alpha: 0.24),
+            borderTop: NSColor(srgbRed: 0.80, green: 0.96, blue: 1.0, alpha: 0.80),
+            borderBottom: NSColor(srgbRed: 0.22, green: 0.75, blue: 0.95, alpha: 0.28),
+            showWindowDots: true,
+            accentBarColor: NSColor(srgbRed: 0.35, green: 0.90, blue: 0.98, alpha: 0.55),
+            s: s
+        )
+
+        // 4. 右前方屏幕卡片（靛紫蓝磨砂玻璃，带纵深阴影）
+        let rightCard = CGRect(
+            x: innerRect.minX + iw * 0.395,
+            y: innerRect.minY + ih * 0.235,
+            width: iw * 0.47,
+            height: ih * 0.42
+        )
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: -s * 0.012, height: -s * 0.020),
+            blur: s * 0.040,
+            color: NSColor.black.withAlphaComponent(0.62).cgColor
+        )
+        ctx.setFillColor(NSColor(srgbRed: 0.09, green: 0.11, blue: 0.28, alpha: 0.78).cgColor)
+        let rightShadowPath = CGPath(roundedRect: rightCard, cornerWidth: iw * 0.06, cornerHeight: iw * 0.06, transform: nil)
+        ctx.addPath(rightShadowPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        drawGlassScreenCard(
+            in: ctx,
+            rect: rightCard,
+            cornerRadius: iw * 0.06,
+            topTint: NSColor(srgbRed: 0.45, green: 0.52, blue: 0.98, alpha: 0.36),
+            bottomTint: NSColor(srgbRed: 0.14, green: 0.20, blue: 0.52, alpha: 0.34),
+            borderTop: NSColor(srgbRed: 0.84, green: 0.88, blue: 1.0, alpha: 0.85),
+            borderBottom: NSColor(srgbRed: 0.42, green: 0.46, blue: 0.96, alpha: 0.30),
+            showWindowDots: true,
+            accentBarColor: NSColor(srgbRed: 0.52, green: 0.68, blue: 1.0, alpha: 0.62),
+            s: s
+        )
+
+        // 5. 跨屏飞跃光弧轨迹
+        ctx.saveGState()
+        let arcStart = CGPoint(x: leftCard.minX + leftCard.width * 0.36, y: leftCard.midY - ih * 0.02)
+        let arcEnd = CGPoint(x: rightCard.minX + rightCard.width * 0.36, y: rightCard.midY + ih * 0.04)
+        let arcCtrl = CGPoint(x: (arcStart.x + arcEnd.x) * 0.5, y: max(arcStart.y, arcEnd.y) + ih * 0.11)
+
+        let arcPath = CGMutablePath()
+        arcPath.move(to: arcStart)
+        arcPath.addQuadCurve(to: arcEnd, control: arcCtrl)
+        ctx.addPath(arcPath)
+        ctx.setLineCap(.round)
+        ctx.setLineWidth(max(2.0, iw * 0.020))
+        ctx.setShadow(
+            offset: .zero,
+            blur: iw * 0.030,
+            color: NSColor(srgbRed: 0.22, green: 0.92, blue: 1.0, alpha: 0.95).cgColor
+        )
+        ctx.setStrokeColor(NSColor(srgbRed: 0.40, green: 0.94, blue: 1.0, alpha: 0.88).cgColor)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 6. 大号高定立体白色光标箭头（跨越两屏边界光弧终点，视觉核心）
+        let tip = CGPoint(x: innerRect.minX + iw * 0.495, y: innerRect.minY + ih * 0.565)
+        let scale = (iw / 840.0) * 0.80
+        // 经典 macOS 矢量箭头（Y 向上坐标系：tip 向上，向下展开）
+        let arrowPoints: [CGPoint] = [
+            tip,
+            CGPoint(x: tip.x, y: tip.y - 292 * scale),
+            CGPoint(x: tip.x + 68 * scale, y: tip.y - 224 * scale),
+            CGPoint(x: tip.x + 112 * scale, y: tip.y - 318 * scale),
+            CGPoint(x: tip.x + 158 * scale, y: tip.y - 296 * scale),
+            CGPoint(x: tip.x + 114 * scale, y: tip.y - 202 * scale),
+            CGPoint(x: tip.x + 206 * scale, y: tip.y - 200 * scale)
+        ]
+
+        let cursorPath = CGMutablePath()
+        cursorPath.addLines(between: arrowPoints)
+        cursorPath.closeSubpath()
+
+        // 立体投影
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -18 * scale),
+            blur: 28 * scale,
+            color: NSColor.black.withAlphaComponent(0.60).cgColor
+        )
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.addPath(cursorPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // 纯白到微冰银高光渐变填充
+        ctx.saveGState()
+        ctx.addPath(cursorPath)
+        ctx.clip()
+        if let curGrad = CGGradient(
+            colorsSpace: cs,
+            colors: [
+                NSColor.white.cgColor,
+                NSColor(srgbRed: 0.88, green: 0.94, blue: 1.0, alpha: 1.0).cgColor
+            ] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                curGrad,
+                start: tip,
+                end: CGPoint(x: tip.x + 180 * scale, y: tip.y - 310 * scale),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+
+        // 清晰边缘描边
+        ctx.saveGState()
+        ctx.addPath(cursorPath)
+        ctx.setLineJoin(.round)
+        ctx.setLineWidth(max(1.0, 5.0 * scale))
+        ctx.setStrokeColor(NSColor(srgbRed: 0.14, green: 0.22, blue: 0.42, alpha: 0.55).cgColor)
+        ctx.strokePath()
+        ctx.restoreGState()
     }
+
+    ctx.restoreGState()
+
+    // 最外层超椭圆细腻玻璃高光内边框
+    ctx.saveGState()
+    ctx.addPath(squirclePath)
+    ctx.setLineWidth(max(1.0, s * (3.0 / 1024.0)))
+    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.24).cgColor)
+    ctx.strokePath()
+    ctx.restoreGState()
 
     NSGraphicsContext.restoreGraphicsState()
     return rep
 }
 
 func pngData(px: Int) -> Data {
-    let rep = makeIconBitmap(px: px, roundedMask: true)
+    let rep = makeVectorMasterRep(px: px)
     return rep.representation(using: .png, properties: [:])!
 }
 

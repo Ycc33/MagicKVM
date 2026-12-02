@@ -39,6 +39,10 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
                 self.coordinator.beginScreenshotCapture()
                 return nil
             }
+            if self.coordinator.isCmdShiftAScreenshotEnabled && event.keyCode == 0 && flags == [.command, .shift] {
+                self.coordinator.beginScreenshotCapture()
+                return nil
+            }
             if self.coordinator.isF1ScreenshotEnabled && event.keyCode == 122 && flags.isEmpty {
                 self.coordinator.beginScreenshotCapture()
                 return nil
@@ -190,12 +194,13 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
             let contentView = MainView(coordinator: coordinator)
             let hosting = NSHostingController(rootView: contentView)
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+                contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
-            window.title = "MagicKVM — 局域网键鼠共享与文件直传"
+            window.minSize = NSSize(width: 860, height: 600)
+            window.title = "MagicKVM — 多设备跨屏控制 · 截图标注 · 文件直传"
             window.contentViewController = hosting
             window.isReleasedWhenClosed = false
             window.center()

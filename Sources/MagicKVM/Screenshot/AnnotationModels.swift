@@ -8,8 +8,10 @@ public enum AnnotationTool: String, CaseIterable, Sendable {
     case ellipse
     case arrow
     case pen
+    case highlighter
     case mosaic
     case text
+    case eraser
 
     public var title: String {
         switch self {
@@ -18,8 +20,10 @@ public enum AnnotationTool: String, CaseIterable, Sendable {
         case .ellipse: return "椭圆"
         case .arrow: return "箭头"
         case .pen: return "画笔"
+        case .highlighter: return "荧光笔"
         case .mosaic: return "马赛克"
         case .text: return "文字"
+        case .eraser: return "橡皮擦"
         }
     }
 
@@ -29,9 +33,11 @@ public enum AnnotationTool: String, CaseIterable, Sendable {
         case .rect: return "rectangle"
         case .ellipse: return "circle"
         case .arrow: return "arrow.up.right"
-        case .pen: return "pencil.tip"
+        case .pen: return "pencil"
+        case .highlighter: return "highlighter"
         case .mosaic: return "checkerboard.rectangle"
         case .text: return "textformat"
+        case .eraser: return "eraser"
         }
     }
 }
@@ -50,28 +56,118 @@ public struct AnnotationColorPreset: Equatable, Sendable {
         CGColor(srgbRed: red, green: green, blue: blue, alpha: 1.0)
     }
 
+    public func cgColor(alpha: CGFloat) -> CGColor {
+        CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+
     public static let presets: [AnnotationColorPreset] = [
         AnnotationColorPreset(name: "红", red: 0.96, green: 0.24, blue: 0.24),
         AnnotationColorPreset(name: "橙", red: 0.98, green: 0.58, blue: 0.14),
         AnnotationColorPreset(name: "黄", red: 0.98, green: 0.84, blue: 0.16),
         AnnotationColorPreset(name: "绿", red: 0.18, green: 0.82, blue: 0.42),
-        AnnotationColorPreset(name: "蓝", red: 0.18, green: 0.56, blue: 0.98),
+        AnnotationColorPreset(name: "青", red: 0.11, green: 0.78, blue: 0.92),
+        AnnotationColorPreset(name: "蓝", red: 0.125, green: 0.502, blue: 0.969),
+        AnnotationColorPreset(name: "紫", red: 0.58, green: 0.34, blue: 0.97),
         AnnotationColorPreset(name: "白", red: 0.98, green: 0.98, blue: 0.98)
     ]
 }
 
 /// 单个标注条目（坐标均使用相对于截图覆盖视图的左下角原点 point 坐标）
 public enum AnnotationItem: Equatable, Sendable {
-    case rect(origin: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat)
-    case ellipse(origin: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat)
+    case rect(origin: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat, isFilled: Bool)
+    case ellipse(origin: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat, isFilled: Bool)
     case arrow(start: CGPoint, end: CGPoint, color: AnnotationColorPreset, lineWidth: CGFloat)
     case pen(points: [CGPoint], color: AnnotationColorPreset, lineWidth: CGFloat)
+    case highlighter(points: [CGPoint], color: AnnotationColorPreset, lineWidth: CGFloat)
     case mosaic(points: [CGPoint], brushRadius: CGFloat)
     case text(content: String, position: CGPoint, color: AnnotationColorPreset, fontSize: CGFloat)
 }
 
 public enum AnnotationRenderer {
-    /// 将选区内的原图与所有标注合成为高清 PNG Data 与逻辑尺寸 NSImage
+    /// 将点坐标对齐到物理像素网格（1 / scale）
+    public static func alignToPixelGrid(_ value: CGFloat, scale: CGFloat) -> CGFloat {
+        let s = max(1.0, scale)
+        return (value * s).rounded() / s
+    }
+
+    public static func alignRectToPixelGrid(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        let x1 = alignToPixelGrid(rect.minX, scale: scale)
+        let y1 = alignToPixelGrid(rect.minY, scale: scale)
+        let x2 = alignToPixelGrid(rect.maxX, scale: scale)
+        let y2 = alignToPixelGrid(rect.maxY, scale: scale)
+        return CGRect(x: x1, y: y1, width: max(1.0 / max(1.0, scale), x2 - x1), height: max(1.0 / max(1.0, scale), y2 - y1))
+    }
+
+    /// 橡皮擦命中检测：判断点是否落在指定标注条目上
+    public static func hitTest(_ item: AnnotationItem, point: CGPoint, tolerance: CGFloat = 10.0) -> Bool {
+        switch item {
+        case .rect(let origin, let end, _, let lineWidth, let isFilled):
+            let r = normalizedRect(from: origin, to: end)
+            if isFilled {
+                return r.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+            }
+            let outer = r.insetBy(dx: -(tolerance + lineWidth * 0.5), dy: -(tolerance + lineWidth * 0.5))
+            let inner = r.insetBy(dx: (tolerance + lineWidth * 0.5), dy: (tolerance + lineWidth * 0.5))
+            return outer.contains(point) && (inner.isNull || inner.width <= 0 || inner.height <= 0 || !inner.contains(point))
+
+        case .ellipse(let origin, let end, _, let lineWidth, let isFilled):
+            let r = normalizedRect(from: origin, to: end)
+            let rx = max(1, r.width * 0.5)
+            let ry = max(1, r.height * 0.5)
+            let normX = (point.x - r.midX) / rx
+            let normY = (point.y - r.midY) / ry
+            let dist = hypot(normX, normY)
+            if isFilled {
+                return dist <= 1.0 + tolerance / min(rx, ry)
+            }
+            let margin = (tolerance + lineWidth * 0.5) / min(rx, ry)
+            return abs(dist - 1.0) <= margin
+
+        case .arrow(let start, let end, _, let lineWidth):
+            return distanceFromPoint(point, toSegmentStart: start, end: end) <= tolerance + lineWidth
+
+        case .pen(let points, _, let lineWidth):
+            return polylineHitTest(points, point: point, threshold: tolerance + lineWidth * 0.5)
+
+        case .highlighter(let points, _, let lineWidth):
+            return polylineHitTest(points, point: point, threshold: tolerance + lineWidth * 1.6)
+
+        case .mosaic(let points, let brushRadius):
+            return polylineHitTest(points, point: point, threshold: brushRadius + tolerance * 0.5)
+
+        case .text(let content, let position, _, let fontSize):
+            let approxW = max(24.0, CGFloat(content.count) * fontSize * 0.72)
+            let box = CGRect(x: position.x, y: position.y, width: approxW, height: fontSize * 1.35)
+            return box.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        }
+    }
+
+    private static func polylineHitTest(_ pts: [CGPoint], point: CGPoint, threshold: CGFloat) -> Bool {
+        guard !pts.isEmpty else { return false }
+        if pts.count == 1 {
+            return hypot(point.x - pts[0].x, point.y - pts[0].y) <= threshold
+        }
+        for i in 0..<(pts.count - 1) {
+            if distanceFromPoint(point, toSegmentStart: pts[i], end: pts[i + 1]) <= threshold {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func distanceFromPoint(_ p: CGPoint, toSegmentStart a: CGPoint, end b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        guard lenSq > 0.0001 else {
+            return hypot(p.x - a.x, p.y - a.y)
+        }
+        let t = min(1.0, max(0.0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        let proj = CGPoint(x: a.x + t * dx, y: a.y + t * dy)
+        return hypot(p.x - proj.x, p.y - proj.y)
+    }
+
+    /// 将选区内的原图与所有标注合成为 1:1 物理像素无损 PNG Data 与逻辑尺寸 NSImage
     public static func renderCroppedPNG(
         sourceCGImage: CGImage,
         viewSize: CGSize,
@@ -103,7 +199,10 @@ public enum AnnotationRenderer {
 
         let pxW = croppedCG.width
         let pxH = croppedCG.height
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = sourceCGImage.colorSpace
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
+
         guard let ctx = CGContext(
             data: nil,
             width: pxW,
@@ -116,7 +215,8 @@ public enum AnnotationRenderer {
             return nil
         }
 
-        // 先绘制裁剪后的底层高清原图（CGContext 默认原点在左下角，Y 向上，恰好与 NSView 方向一致）
+        // 1:1 无插值绘制底层原图
+        ctx.interpolationQuality = .none
         ctx.draw(croppedCG, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
 
         // 先执行马赛克像素打码（必须在矢量图形之下）
@@ -139,6 +239,7 @@ public enum AnnotationRenderer {
 
         // 将坐标系映射到相对于选区左下角的逻辑点空间，绘制高保真矢量标注与文字
         ctx.saveGState()
+        ctx.interpolationQuality = .high
         ctx.scaleBy(x: scaleX, y: scaleY)
         ctx.translateBy(x: -selectionRect.minX, y: -selectionRect.minY)
 
@@ -148,12 +249,13 @@ public enum AnnotationRenderer {
         ctx.restoreGState()
 
         guard let finalCG = ctx.makeImage() else { return nil }
+        let logicalSize = CGSize(width: CGFloat(pxW) / scaleX, height: CGFloat(pxH) / scaleY)
         let rep = NSBitmapImageRep(cgImage: finalCG)
-        rep.size = selectionRect.size
+        rep.size = logicalSize
         guard let pngData = rep.representation(using: .png, properties: [:]) else {
             return nil
         }
-        let nsImage = NSImage(cgImage: finalCG, size: selectionRect.size)
+        let nsImage = NSImage(cgImage: finalCG, size: logicalSize)
         return (nsImage, pngData)
     }
 
@@ -204,18 +306,28 @@ public enum AnnotationRenderer {
 
     public static func drawVectorAnnotation(_ item: AnnotationItem, in ctx: CGContext) {
         switch item {
-        case .rect(let origin, let end, let color, let width):
+        case .rect(let origin, let end, let color, let width, let isFilled):
             let r = normalizedRect(from: origin, to: end)
-            ctx.setStrokeColor(color.cgColor)
-            ctx.setLineWidth(width)
-            ctx.setLineJoin(.round)
-            ctx.stroke(r)
+            if isFilled {
+                ctx.setFillColor(color.cgColor)
+                ctx.fill(r)
+            } else {
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(width)
+                ctx.setLineJoin(.round)
+                ctx.stroke(r)
+            }
 
-        case .ellipse(let origin, let end, let color, let width):
+        case .ellipse(let origin, let end, let color, let width, let isFilled):
             let r = normalizedRect(from: origin, to: end)
-            ctx.setStrokeColor(color.cgColor)
-            ctx.setLineWidth(width)
-            ctx.strokeEllipse(in: r)
+            if isFilled {
+                ctx.setFillColor(color.cgColor)
+                ctx.fillEllipse(in: r)
+            } else {
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(width)
+                ctx.strokeEllipse(in: r)
+            }
 
         case .arrow(let start, let end, let color, let width):
             drawArrow(from: start, to: end, color: color.cgColor, lineWidth: width, in: ctx)
@@ -232,6 +344,21 @@ public enum AnnotationRenderer {
                 ctx.addLine(to: pt)
             }
             ctx.strokePath()
+
+        case .highlighter(let points, let color, let width):
+            guard points.count >= 2 else { return }
+            ctx.saveGState()
+            ctx.setStrokeColor(color.cgColor(alpha: 0.36))
+            ctx.setLineWidth(max(10.0, width * 3.4))
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.beginPath()
+            ctx.move(to: points[0])
+            for pt in points.dropFirst() {
+                ctx.addLine(to: pt)
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
 
         case .mosaic:
             break
@@ -321,7 +448,6 @@ public enum AnnotationRenderer {
             let radiusPx = radiusPt * scaleX
             for pt in points {
                 let cx = Int(((pt.x - selectionOrigin.x) * scaleX).rounded())
-                // CGContext data 内存第 0 行在顶部（与 CoreGraphics 像素排布一致）
                 let cyFromBottom = Int(((pt.y - selectionOrigin.y) * scaleY).rounded())
                 let cy = height - 1 - cyFromBottom
 
@@ -386,7 +512,6 @@ public enum AnnotationRenderer {
         let length = CFDataGetLength(data)
         guard offset + 4 <= length else { return nil }
 
-        // 常见 BGRA8888 (little-endian) 与 RGBA8888 兼容提取
         let info = cgImage.bitmapInfo
         let isLittle = info.contains(.byteOrder32Little)
         let r: CGFloat

@@ -59,10 +59,21 @@ public final class ClipboardBridge {
         lastHandledChangeCount = pasteboard.changeCount
     }
 
-    /// 接收对端发来的 PNG 图片写入本机剪贴板
-    public func applyRemoteImagePNG(_ pngData: Data) {
+    /// 接收对端发来的 PNG 图片写入本机剪贴板（保留 Retina 逻辑 DPI 尺寸，防止粘贴发虚或放大）
+    public func applyRemoteImagePNG(_ pngData: Data, logicalSize: NSSize? = nil) {
         pasteboard.clearContents()
         pasteboard.setData(pngData, forType: .png)
+        if let rep = NSBitmapImageRep(data: pngData) {
+            if let logicalSize, logicalSize.width > 0, logicalSize.height > 0 {
+                rep.size = logicalSize
+            } else if rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+                let scale = max(1.0, NSScreen.main?.backingScaleFactor ?? 2.0)
+                rep.size = NSSize(width: CGFloat(rep.pixelsWide) / scale, height: CGFloat(rep.pixelsHigh) / scale)
+            }
+            if let tiff = rep.tiffRepresentation {
+                pasteboard.setData(tiff, forType: .tiff)
+            }
+        }
         lastHandledChangeCount = pasteboard.changeCount
     }
 
