@@ -94,10 +94,16 @@ public final class NetworkManager: @unchecked Sendable {
     private var _activeHIDTargetPeerID: String?
     private var _fastActiveConnection: PeerConnection?
     private var _onFastHIDMessage: (@Sendable (WireMessage, String) -> Void)?
+    private var _onFastSessionControl: (@Sendable (WireMessage, String) -> Void)?
 
     public var onFastHIDMessage: (@Sendable (WireMessage, String) -> Void)? {
         get { fastLock.withLock { _onFastHIDMessage } }
         set { fastLock.withLock { _onFastHIDMessage = newValue } }
+    }
+
+    public var onFastSessionControl: (@Sendable (WireMessage, String) -> Void)? {
+        get { fastLock.withLock { _onFastSessionControl } }
+        set { fastLock.withLock { _onFastSessionControl = newValue } }
     }
 
     private var listener: NWListener?
@@ -523,6 +529,14 @@ public final class NetworkManager: @unchecked Sendable {
                     if let senderPeerID, let fastHandler {
                         fastHandler(msg, senderPeerID)
                         return
+                    }
+                case .enterRemote, .enterRemoteMulti, .leaveRemote, .leaveRemoteEdge:
+                    // 先在接收线程同步准备会话状态，确保严序排在同批后续 hidMouseMove 之前
+                    let (senderPeerID, controlHandler) = self.fastLock.withLock {
+                        (self.fastConnToPeerID[connID], self._onFastSessionControl)
+                    }
+                    if let senderPeerID, let controlHandler {
+                        controlHandler(msg, senderPeerID)
                     }
                 default:
                     break

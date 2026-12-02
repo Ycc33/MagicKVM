@@ -39,11 +39,26 @@ else
     exit 1
 fi
 
-echo "==> 4. 清理 AppleDouble (._*) 并进行 Ad-hoc 签名与校验..."
+echo "==> 4. 清理 AppleDouble (._*) 并进行代码签名与校验..."
 dot_clean -m "$APP_DIR" 2>/dev/null || true
 xattr -cr "$APP_DIR" 2>/dev/null || true
-codesign --force --deep --sign - "$APP_DIR"
+
+DEFAULT_CERT_SHA1="BC8ED1A600916A454CD61156524D532627C4FA56"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -q "$DEFAULT_CERT_SHA1"; then
+    SIGN_IDENTITY="$DEFAULT_CERT_SHA1"
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "使用固定开发者证书签名: $SIGN_IDENTITY"
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+else
+    echo "提示：未检测到指定开发者证书，回退为 Ad-hoc 签名"
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
 codesign --verify --deep --strict "$APP_DIR"
+codesign -dr - "$APP_DIR" 2>&1 || true
 plutil -lint "$CONTENTS_DIR/Info.plist"
 lipo -archs "$MACOS_DIR/MagicKVM"
 

@@ -46,6 +46,12 @@ public final class InputCapture: @unchecked Sendable {
         set { stateLock.withLock { _onDirectHIDSend = newValue } }
     }
 
+    /// 跨屏切入直通闭包：在 CGEventTap 线程同步发送 enterRemote 并绑定目标 Peer，严禁首帧鼠标移动抢跑
+    public var onDirectCrossToRemote: (@Sendable (ScreenEdge, Double) -> Bool)? {
+        get { stateLock.withLock { _onDirectCrossToRemote } }
+        set { stateLock.withLock { _onDirectCrossToRemote = newValue } }
+    }
+
     public var isConnected: Bool {
         get { stateLock.withLock { _isConnected } }
         set {
@@ -124,8 +130,13 @@ public final class InputCapture: @unchecked Sendable {
     private var _isF1ScreenshotEnabled: Bool = false
     private var _isCmdShiftAScreenshotEnabled: Bool = false
     private var _parkPoint: CGPoint = .zero
+    private var _warpOrigin: CGPoint = .zero
+    private var _expectWarpDelta: Bool = false
+    private var _isParkedAtCenter: Bool = false
+    private var _alreadyWarpedOnTap: Bool = false
     private var _remoteButtonMask: UInt8 = 0
     private var _onDirectHIDSend: (@Sendable (WireMessage) -> Void)?
+    private var _onDirectCrossToRemote: (@Sendable (ScreenEdge, Double) -> Bool)?
 
     // 独立捕获线程资源
     private var captureThread: Thread?
@@ -342,12 +353,19 @@ public final class InputCapture: @unchecked Sendable {
         if active {
             let mainBounds = displayGeometry.mainDisplayBounds
             let parkPt = Self.computeParkPoint(in: mainBounds)
-            let alreadyControlling = stateLock.withLock { () -> Bool in
+            let (alreadyControlling, didAlreadyWarp) = stateLock.withLock { () -> (Bool, Bool) in
                 let prev = _isControllingRemote
+                let warped = _alreadyWarpedOnTap
                 _isControllingRemote = true
                 _remoteButtonMask = 0
                 _parkPoint = parkPt
-                return prev
+                _alreadyWarpedOnTap = false
+                if !warped {
+                    _warpOrigin = parkPt
+                    _expectWarpDelta = false
+                    _isParkedAtCenter = true
+                }
+                return (prev, warped)
             }
             if alreadyControlling && isUIParkedForRemote {
                 return
@@ -370,13 +388,18 @@ public final class InputCapture: @unchecked Sendable {
                 NSCursor.hide()
                 isCursorHidden = true
             }
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
-            CGWarpMouseCursorPosition(parkPt)
+            if !didAlreadyWarp {
+                CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+                CGWarpMouseCursorPosition(parkPt)
+            }
         } else {
             let wasControlling = stateLock.withLock { () -> Bool in
                 let prev = _isControllingRemote
                 _isControllingRemote = false
                 _remoteButtonMask = 0
+                _alreadyWarpedOnTap = false
+                _expectWarpDelta = false
+                _isParkedAtCenter = false
                 return prev
             }
             let wasParked = isUIParkedForRemote
@@ -444,7 +467,7 @@ public final class InputCapture: @unchecked Sendable {
         guard mainBounds.width > 16, mainBounds.height > 16 else {
             return CGPoint(x: mainBounds.midX, y: mainBounds.midY)
         }
-        return CGPoint(x: mainBounds.maxX - 8, y: mainBounds.maxY - 8)
+        return CGPoint(x: mainBounds.midX, y: mainBounds.midY)
     }
 
     // MARK: - CGEventTap 主回调（运行在独立高优先级线程）
@@ -551,10 +574,10 @@ public final class InputCapture: @unchecked Sendable {
             let loc = event.location
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
-            let bounds = displayGeometry.unionDisplayBounds
             var crossedEdge: ScreenEdge?
             var crossedNormalized: Double = 0.5
             for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
+                let bounds = displayGeometry.edgeBounds(for: edge)
                 if let normalized = ScreenGeometry.checkEdgeCrossing(
                     point: loc,
                     delta: CGVector(dx: dx, dy: dy),
@@ -568,6 +591,19 @@ public final class InputCapture: @unchecked Sendable {
                 }
             }
             if let hitEdge = crossedEdge {
+                let (canEnter, directCross) = stateLock.withLock { () -> (Bool, (@Sendable (ScreenEdge, Double) -> Bool)?) in
+                    guard !_isControllingRemote, !_isBeingControlledByRemote, _isConnected else {
+                        return (false, nil)
+                    }
+                    return (true, _onDirectCrossToRemote)
+                }
+                guard canEnter else { return Unmanaged.passUnretained(event) }
+
+                // 先在当前事件线程同步发送 enterRemote 并绑定目标 Peer，严禁后续 hidMouseMove 抢跑
+                if let directCross, !directCross(hitEdge, crossedNormalized) {
+                    return Unmanaged.passUnretained(event)
+                }
+
                 let mainBounds = displayGeometry.mainDisplayBounds
                 let parkPt = Self.computeParkPoint(in: mainBounds)
                 let entered = stateLock.withLock { () -> Bool in
@@ -577,6 +613,10 @@ public final class InputCapture: @unchecked Sendable {
                     _isControllingRemote = true
                     _remoteButtonMask = 0
                     _parkPoint = parkPt
+                    _warpOrigin = loc
+                    _expectWarpDelta = true
+                    _isParkedAtCenter = false
+                    _alreadyWarpedOnTap = true
                     return true
                 }
                 if entered {
@@ -638,20 +678,63 @@ public final class InputCapture: @unchecked Sendable {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
-            let (mask, parkPt) = stateLock.withLock { (_remoteButtonMask, _parkPoint) }
-
-            // 协作式激活在首帧完成前可能产生光标偏移，若偏离停靠点则零抑制归位
             let loc = event.location
-            if abs(loc.x - parkPt.x) > 4.0 || abs(loc.y - parkPt.y) > 4.0 {
+
+            enum MoveDecision {
+                case swallow
+                case rewarp(CGPoint)
+                case forward(UInt8)
+            }
+
+            let decision = stateLock.withLock { () -> MoveDecision in
+                let mask = _remoteButtonMask
+                let parkPt = _parkPoint
+                let atCenter = abs(loc.x - parkPt.x) <= 4.0 && abs(loc.y - parkPt.y) <= 4.0
+                if atCenter {
+                    _isParkedAtCenter = true
+                }
+
+                if _expectWarpDelta {
+                    if WarpDeltaFilter.shouldSuppress(
+                        dx: dx,
+                        dy: dy,
+                        eventLocation: loc,
+                        parkPoint: parkPt,
+                        warpOrigin: _warpOrigin
+                    ) {
+                        _expectWarpDelta = false
+                        return .swallow
+                    }
+                    if atCenter {
+                        _expectWarpDelta = false
+                    }
+                }
+
+                // 仅在已经归位中心之后再次明显偏离时才重新归位，并直接吞掉该偏离帧
+                if _isParkedAtCenter && (abs(loc.x - parkPt.x) > 12.0 || abs(loc.y - parkPt.y) > 12.0) {
+                    _warpOrigin = loc
+                    _expectWarpDelta = true
+                    _isParkedAtCenter = false
+                    return .rewarp(parkPt)
+                }
+
+                return .forward(mask)
+            }
+
+            switch decision {
+            case .swallow:
+                return nil
+            case .rewarp(let parkPt):
                 DisplayGeometry.configureZeroEventSuppression()
                 CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
                 CGWarpMouseCursorPosition(parkPt)
+                return nil
+            case .forward(let mask):
+                if dx != 0 || dy != 0 {
+                    dispatchHID(.hidMouseMove(dx: dx, dy: dy, buttonMask: mask))
+                }
+                return nil
             }
-
-            if dx != 0 || dy != 0 {
-                dispatchHID(.hidMouseMove(dx: dx, dy: dy, buttonMask: mask))
-            }
-            return nil
 
         case .leftMouseDown:
             stateLock.withLock { _remoteButtonMask |= 0x01 }

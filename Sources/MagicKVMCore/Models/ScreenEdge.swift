@@ -145,3 +145,27 @@ public enum ScreenGeometry {
         min(max(value, 0.0), 1.0)
     }
 }
+
+/// 过滤由 CGWarpMouseCursorPosition 归位中心引起的合成假位移，保留真实鼠标位移
+public enum WarpDeltaFilter {
+    public static func shouldSuppress(
+        dx: Double,
+        dy: Double,
+        eventLocation: CGPoint,
+        parkPoint: CGPoint,
+        warpOrigin: CGPoint
+    ) -> Bool {
+        let mag = hypot(dx, dy)
+        let atPark = abs(eventLocation.x - parkPoint.x) <= 4.0 && abs(eventLocation.y - parkPoint.y) <= 4.0
+        if atPark && mag > 80.0 {
+            return true
+        }
+        guard mag >= 20.0 else { return false }
+        let expectedDX = Double(parkPoint.x - warpOrigin.x)
+        let expectedDY = Double(parkPoint.y - warpOrigin.y)
+        guard hypot(expectedDX, expectedDY) >= 20.0 else { return false }
+        let tolX = max(24.0, abs(expectedDX) * 0.35)
+        let tolY = max(24.0, abs(expectedDY) * 0.35)
+        return abs(dx - expectedDX) <= tolX && abs(dy - expectedDY) <= tolY
+    }
+}
