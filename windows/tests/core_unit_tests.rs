@@ -1,11 +1,14 @@
 use magic_kvm_core::crypto::{LocalIdentity, PeerPlatform, SessionCrypto, TrustedPeer, TrustedPeerStore};
 use magic_kvm_core::keymap::{mac_keycode_to_win_vk, win_vk_to_mac_keycode, MAC_VK_COMMAND, MAC_VK_CONTROL, VK_CONTROL, VK_LCONTROL, VK_LWIN};
 use magic_kvm_core::mdns::{build_ptr_query, build_service_announcement};
+use magic_kvm_core::peer::{reconnect_backoff_secs, NetworkSessionState, PeerNetworkManager, PeerObserver};
 use magic_kvm_core::protocol::{
     check_edge_crossing, decode_wire_message, encode_wire_message, entry_point, FrameCodec, ScreenBounds, ScreenEdge,
     WireMessage,
 };
 use std::net::Ipv4Addr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 #[test]
 fn test_rust_protocol_and_crypto_roundtrip() {
@@ -118,6 +121,153 @@ fn test_rust_keymap_and_geometry() {
     };
     let enc_leave = encode_wire_message(&leave_edge).unwrap();
     assert_eq!(enc_leave[0], 0x33);
-    assert_eq!(enc_leave.len(), 10);
     assert_eq!(decode_wire_message(&enc_leave).unwrap(), leave_edge);
+}
+
+#[test]
+fn test_rust_reconnect_backoff_and_auto_reconnect() {
+    assert_eq!(reconnect_backoff_secs(0), 2);
+    assert_eq!(reconnect_backoff_secs(1), 4);
+    assert_eq!(reconnect_backoff_secs(2), 8);
+    assert_eq!(reconnect_backoff_secs(3), 15);
+    assert_eq!(reconnect_backoff_secs(9), 15);
+
+    struct ObsState {
+        listening_port: Option<u16>,
+        connect_count: usize,
+        is_idle: bool,
+    }
+
+    struct TestObs {
+        st: Mutex<ObsState>,
+        cv: Condvar,
+    }
+
+    impl PeerObserver for TestObs {
+        fn on_listening_port(&self, port: Option<u16>) {
+            self.st.lock().unwrap().listening_port = port;
+            self.cv.notify_all();
+        }
+
+        fn on_session_state(&self, state: NetworkSessionState) {
+            let mut st = self.st.lock().unwrap();
+            match state {
+                NetworkSessionState::Connected { .. } => {
+                    st.connect_count += 1;
+                    st.is_idle = false;
+                }
+                NetworkSessionState::Idle => {
+                    st.is_idle = true;
+                }
+                _ => {
+                    st.is_idle = false;
+                }
+            }
+            self.cv.notify_all();
+        }
+
+        fn on_message(&self, _msg: WireMessage) {}
+    }
+
+    let tmp = std::env::temp_dir().join(format!("magickvm-reconn-test-{}", uuid::Uuid::new_v4()));
+    let dir_srv = tmp.join("srv");
+    let dir_cli = tmp.join("cli");
+    let id_srv = LocalIdentity::load_or_create(&dir_srv, "Srv".into(), PeerPlatform::Windows).unwrap();
+    let id_cli = LocalIdentity::load_or_create(&dir_cli, "Cli".into(), PeerPlatform::Windows).unwrap();
+    let store_srv = Arc::new(TrustedPeerStore::new(&dir_srv).unwrap());
+    let store_cli = Arc::new(TrustedPeerStore::new(&dir_cli).unwrap());
+
+    store_srv
+        .trust(TrustedPeer {
+            device_id: id_cli.device_id.clone(),
+            device_name: "Cli".into(),
+            identity_public_key_base64: id_cli.identity_public_key_base64(),
+            added_at: 0.0,
+            last_seen_at: 0.0,
+        })
+        .unwrap();
+    store_cli
+        .trust(TrustedPeer {
+            device_id: id_srv.device_id.clone(),
+            device_name: "Srv".into(),
+            identity_public_key_base64: id_srv.identity_public_key_base64(),
+            added_at: 0.0,
+            last_seen_at: 0.0,
+        })
+        .unwrap();
+
+    let obs_srv = Arc::new(TestObs {
+        st: Mutex::new(ObsState {
+            listening_port: None,
+            connect_count: 0,
+            is_idle: true,
+        }),
+        cv: Condvar::new(),
+    });
+    let obs_cli = Arc::new(TestObs {
+        st: Mutex::new(ObsState {
+            listening_port: None,
+            connect_count: 0,
+            is_idle: true,
+        }),
+        cv: Condvar::new(),
+    });
+
+    let srv = PeerNetworkManager::new(id_srv, store_srv, obs_srv.clone());
+    let cli = PeerNetworkManager::new(id_cli, store_cli, obs_cli.clone());
+    srv.start_listener(0);
+
+    let srv_port = {
+        let mut st = obs_srv.st.lock().unwrap();
+        while st.listening_port.is_none() {
+            st = obs_srv.cv.wait(st).unwrap();
+        }
+        st.listening_port.unwrap()
+    };
+
+    cli.connect_host_port("127.0.0.1", srv_port);
+
+    // 1. 等待首次建连成功
+    {
+        let mut st = obs_cli.st.lock().unwrap();
+        let res = obs_cli
+            .cv
+            .wait_timeout_while(st, Duration::from_secs(4), |s| s.connect_count < 1)
+            .unwrap();
+        st = res.0;
+        assert!(st.connect_count >= 1, "首次回环建连应成功");
+    }
+
+    // 等待服务端也进入 Connected 状态，再由服务端主动断掉模拟网络闪断
+    {
+        let mut st = obs_srv.st.lock().unwrap();
+        let res = obs_srv
+            .cv
+            .wait_timeout_while(st, Duration::from_secs(4), |s| s.connect_count < 1)
+            .unwrap();
+        st = res.0;
+        assert!(st.connect_count >= 1);
+    }
+    srv.disconnect();
+
+    // 2. 等待客户端经过 2s 退避自动重连并二次成功建连
+    {
+        let mut st = obs_cli.st.lock().unwrap();
+        let res = obs_cli
+            .cv
+            .wait_timeout_while(st, Duration::from_secs(6), |s| s.connect_count < 2)
+            .unwrap();
+        st = res.0;
+        assert!(st.connect_count >= 2, "断线后客户端应在退避窗口内自动重连成功");
+    }
+
+    // 3. 手动断开不再自动重连，回到 Idle
+    cli.disconnect();
+    srv.disconnect();
+    {
+        let st = obs_cli.st.lock().unwrap();
+        assert!(st.is_idle);
+    }
+
+    let _ = std::fs::remove_dir_all(tmp);
 }

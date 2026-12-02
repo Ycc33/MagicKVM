@@ -483,6 +483,7 @@ public struct DeskflowGridView: View {
 
                 Toggle("自动同步剪贴板（文本 / 高清截图 / 复制的文件）", isOn: $coordinator.isClipboardSyncEnabled)
                 Toggle("Mac ↔ Windows 自动互映 ⌘ Command 与 Ctrl 快捷键", isOn: $coordinator.isSmartModifierMappingEnabled)
+                Toggle("断线后自动重连（网络恢复或设备上线时自动拉回）", isOn: $coordinator.isAutoReconnectEnabled)
 
                 Divider()
 

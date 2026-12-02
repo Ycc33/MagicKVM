@@ -148,8 +148,8 @@ public struct MainView: View {
                 .tint(.orange)
             }
 
-            if !coordinator.connectedPeers.isEmpty {
-                Button("全部断开") {
+            if !coordinator.connectedPeers.isEmpty || isSessionConnecting {
+                Button(coordinator.connectedPeers.isEmpty ? "取消连接" : "全部断开") {
                     coordinator.disconnect()
                 }
                 .buttonStyle(.bordered)
@@ -592,6 +592,11 @@ public struct MainView: View {
     }
 
     // MARK: - 状态指示
+
+    private var isSessionConnecting: Bool {
+        if case .connecting = coordinator.sessionState { return true }
+        return false
+    }
 
     private var statusColor: Color {
         switch coordinator.kvmRole {

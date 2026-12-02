@@ -2,6 +2,17 @@ import Darwin
 import Foundation
 import Network
 
+/// 断线自动重连指数退避策略（2s -> 4s -> 8s -> 15s 上限）
+public enum ReconnectBackoff {
+    public static let delaysSeconds: [Int] = [2, 4, 8, 15]
+
+    public static func delaySeconds(forAttempt attempt: Int) -> Int {
+        guard !delaysSeconds.isEmpty else { return 2 }
+        let clamped = min(max(attempt, 0), delaysSeconds.count - 1)
+        return delaysSeconds[clamped]
+    }
+}
+
 public struct DiscoveredPeer: Identifiable, Equatable, Sendable {
     public let id: String
     public let deviceName: String
@@ -82,9 +93,91 @@ public final class NetworkManager: @unchecked Sendable {
         case connected(info: ConnectedPeerInfo, publicKey: String)
     }
 
+    private enum OutgoingTarget: Sendable, Equatable {
+        case bonjour(deviceID: String?, endpoint: NWEndpoint, name: String)
+        case hostPort(deviceID: String?, host: String, port: UInt16, name: String)
+
+        var key: String {
+            switch self {
+            case .bonjour(let deviceID, let endpoint, _):
+                if let deviceID, !deviceID.isEmpty {
+                    return "dev:\(deviceID)"
+                }
+                return "ep:\(endpoint.debugDescription)"
+            case .hostPort(let deviceID, let host, let port, _):
+                if let deviceID, !deviceID.isEmpty {
+                    return "dev:\(deviceID)"
+                }
+                return "hp:\(host):\(port)"
+            }
+        }
+
+        var deviceID: String? {
+            switch self {
+            case .bonjour(let deviceID, _, _): return deviceID
+            case .hostPort(let deviceID, _, _, _): return deviceID
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .bonjour(_, _, let name): return name
+            case .hostPort(_, _, _, let name): return name
+            }
+        }
+
+        func withDeviceID(_ newID: String, name: String? = nil) -> OutgoingTarget {
+            switch self {
+            case .bonjour(_, let endpoint, let oldName):
+                return .bonjour(deviceID: newID, endpoint: endpoint, name: name ?? oldName)
+            case .hostPort(_, let host, let port, let oldName):
+                return .hostPort(deviceID: newID, host: host, port: port, name: name ?? oldName)
+            }
+        }
+
+        func matches(_ other: OutgoingTarget) -> Bool {
+            if key == other.key {
+                return true
+            }
+            if let d1 = deviceID, let d2 = other.deviceID, d1 == d2 {
+                return true
+            }
+            switch (self, other) {
+            case (.hostPort(_, let h1, let p1, _), .hostPort(_, let h2, let p2, _)):
+                return h1 == h2 && p1 == p2
+            case (.bonjour(_, let e1, _), .bonjour(_, let e2, _)):
+                return e1 == e2
+            default:
+                return false
+            }
+        }
+    }
+
+    private final class PendingReconnect {
+        let key: String
+        var target: OutgoingTarget
+        var attempt: Int
+        var timer: DispatchSourceTimer?
+
+        init(key: String, target: OutgoingTarget, attempt: Int) {
+            self.key = key
+            self.target = target
+            self.attempt = attempt
+        }
+
+        func cancelTimer() {
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
     private struct PeerSlot {
         let conn: PeerConnection
         var phase: SlotPhase
+        var outgoingTarget: OutgoingTarget?
+        var wasEverConnected: Bool = false
+        var isAutoReconnectAttempt: Bool = false
+        var reconnectAttempt: Int = 0
     }
 
     private let queue = DispatchQueue(label: "com.magickvm.networkmanager", qos: .userInitiated)
@@ -95,6 +188,21 @@ public final class NetworkManager: @unchecked Sendable {
     private var _fastActiveConnection: PeerConnection?
     private var _onFastHIDMessage: (@Sendable (WireMessage, String) -> Void)?
     private var _onFastSessionControl: (@Sendable (WireMessage, String) -> Void)?
+    private var _isAutoReconnectEnabled: Bool = true
+
+    public var isAutoReconnectEnabled: Bool {
+        get { fastLock.withLock { _isAutoReconnectEnabled } }
+        set {
+            fastLock.withLock { _isAutoReconnectEnabled = newValue }
+            if !newValue {
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    self.cancelAllReconnectsLocked()
+                    self.publishStateLocked()
+                }
+            }
+        }
+    }
 
     public var onFastHIDMessage: (@Sendable (WireMessage, String) -> Void)? {
         get { fastLock.withLock { _onFastHIDMessage } }
@@ -108,8 +216,12 @@ public final class NetworkManager: @unchecked Sendable {
 
     private var listener: NWListener?
     private var browser: NWBrowser?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathStatus: NWPath.Status?
     private var slots: [UUID: PeerSlot] = [:]
     private var slotOrder: [UUID] = []
+    private var pendingReconnects: [String: PendingReconnect] = [:]
+    private var discoveredByDeviceID: [String: DiscoveredPeer] = [:]
     private var peerBulkProducer: (@Sendable (String) -> WireMessage?)?
     private var singleBulkProducer: (() -> WireMessage?)?
     private var lastNonConnectedError: String?
@@ -132,21 +244,27 @@ public final class NetworkManager: @unchecked Sendable {
         queue.async {
             self.startListener(port: NWEndpoint.Port(rawValue: preferredPort) ?? .any, allowFallbackToAny: true)
             self.startBrowser()
+            self.startPathMonitorLocked()
         }
     }
 
     public func stop() {
         queue.async {
+            self.cancelAllReconnectsLocked()
             for (_, slot) in self.slots {
                 slot.conn.close()
             }
             self.slots.removeAll()
             self.slotOrder.removeAll()
+            self.discoveredByDeviceID.removeAll()
             self.syncFastMapLocked()
             self.listener?.cancel()
             self.listener = nil
             self.browser?.cancel()
             self.browser = nil
+            self.pathMonitor?.cancel()
+            self.pathMonitor = nil
+            self.lastPathStatus = nil
             self.lastNonConnectedError = nil
             self.delegate?.networkManager(self, didUpdateConnectedPeers: [])
             self.sessionState = .idle
@@ -157,8 +275,10 @@ public final class NetworkManager: @unchecked Sendable {
     public func connect(to peer: DiscoveredPeer) {
         queue.async {
             self.lastNonConnectedError = nil
+            let target = OutgoingTarget.bonjour(deviceID: peer.deviceID, endpoint: peer.endpoint, name: peer.deviceName)
+            self.cancelMatchingReconnectLocked(target: target)
             let conn = NWConnection(to: peer.endpoint, using: PeerConnection.makeTCPParameters())
-            self.establishConnection(conn, isOutgoing: true, targetName: peer.deviceName)
+            self.establishConnection(conn, isOutgoing: true, targetName: peer.deviceName, outgoingTarget: target)
         }
     }
 
@@ -171,8 +291,10 @@ public final class NetworkManager: @unchecked Sendable {
             }
             self.lastNonConnectedError = nil
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(trimmed), port: nwPort)
+            let target = OutgoingTarget.hostPort(deviceID: nil, host: trimmed, port: port, name: "\(trimmed):\(port)")
+            self.cancelMatchingReconnectLocked(target: target)
             let conn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters())
-            self.establishConnection(conn, isOutgoing: true, targetName: "\(trimmed):\(port)")
+            self.establishConnection(conn, isOutgoing: true, targetName: "\(trimmed):\(port)", outgoingTarget: target)
         }
     }
 
@@ -182,6 +304,7 @@ public final class NetworkManager: @unchecked Sendable {
 
     public func disconnectAll() {
         queue.async {
+            self.cancelAllReconnectsLocked()
             for (_, slot) in self.slots {
                 slot.conn.close()
             }
@@ -195,6 +318,7 @@ public final class NetworkManager: @unchecked Sendable {
 
     public func disconnect(peerID: String) {
         queue.async {
+            self.cancelReconnectsForDeviceLocked(peerID)
             let matchingIDs = self.slots.compactMap { connID, slot -> UUID? in
                 switch slot.phase {
                 case .connected(let info, _) where info.deviceID == peerID:
@@ -207,6 +331,9 @@ public final class NetworkManager: @unchecked Sendable {
             }
             for cid in matchingIDs {
                 if let removed = self.slots.removeValue(forKey: cid) {
+                    if let target = removed.outgoingTarget {
+                        self.cancelMatchingReconnectLocked(target: target)
+                    }
                     removed.conn.close()
                 }
                 self.slotOrder.removeAll { $0 == cid }
@@ -291,9 +418,13 @@ public final class NetworkManager: @unchecked Sendable {
             slot.conn.send(.pairingDecision(accepted: accepted))
 
             if !accepted {
-                slot.conn.close()
                 self.slots.removeValue(forKey: cid)
                 self.slotOrder.removeAll { $0 == cid }
+                if let target = slot.outgoingTarget {
+                    self.cancelMatchingReconnectLocked(target: target)
+                }
+                self.cancelReconnectsForDeviceLocked(remoteID)
+                slot.conn.close()
                 self.syncFastMapLocked()
                 self.emitErrorLocked("已拒绝与 \(remoteName) 配对", peerID: remoteID)
                 return
@@ -499,6 +630,7 @@ public final class NetworkManager: @unchecked Sendable {
                 ))
             }
             peers.sort { $0.deviceName.localizedCaseInsensitiveCompare($1.deviceName) == .orderedAscending }
+            self.handleDiscoveredPeersUpdatedLocked(peers)
             self.delegate?.networkManager(self, didUpdateDiscoveredPeers: peers)
         }
 
@@ -506,7 +638,14 @@ public final class NetworkManager: @unchecked Sendable {
         self.browser = newBrowser
     }
 
-    private func establishConnection(_ nwConn: NWConnection, isOutgoing: Bool, targetName: String) {
+    private func establishConnection(
+        _ nwConn: NWConnection,
+        isOutgoing: Bool,
+        targetName: String,
+        outgoingTarget: OutgoingTarget? = nil,
+        isAutoReconnectAttempt: Bool = false,
+        reconnectAttempt: Int = 0
+    ) {
         let peerConn = PeerConnection(
             connection: nwConn,
             isOutgoing: isOutgoing,
@@ -514,7 +653,14 @@ public final class NetworkManager: @unchecked Sendable {
             trustedStore: trustedStore
         )
         let connID = peerConn.id
-        slots[connID] = PeerSlot(conn: peerConn, phase: .connecting(targetName: targetName))
+        slots[connID] = PeerSlot(
+            conn: peerConn,
+            phase: .connecting(targetName: targetName),
+            outgoingTarget: outgoingTarget,
+            wasEverConnected: false,
+            isAutoReconnectAttempt: isAutoReconnectAttempt,
+            reconnectAttempt: reconnectAttempt
+        )
         slotOrder.append(connID)
         publishStateLocked()
 
@@ -597,12 +743,21 @@ public final class NetworkManager: @unchecked Sendable {
             slots.removeValue(forKey: connID)
             slotOrder.removeAll { $0 == connID }
             syncFastMapLocked()
-            emitErrorLocked(errMsg, peerID: failedPeerID)
+            if maybeScheduleReconnectAfterDropLocked(slot: slot, droppedPeerID: failedPeerID) {
+                lastNonConnectedError = nil
+                publishStateLocked()
+            } else {
+                emitErrorLocked(errMsg, peerID: failedPeerID)
+            }
 
         case .closed:
+            let closedPeerID = peerID(for: slot.phase)
             slots.removeValue(forKey: connID)
             slotOrder.removeAll { $0 == connID }
             syncFastMapLocked()
+            if maybeScheduleReconnectAfterDropLocked(slot: slot, droppedPeerID: closedPeerID) {
+                lastNonConnectedError = nil
+            }
             publishStateLocked()
         }
     }
@@ -623,9 +778,13 @@ public final class NetworkManager: @unchecked Sendable {
             return
         }
         if !accepted {
-            slot.conn.close()
             slots.removeValue(forKey: connID)
             slotOrder.removeAll { $0 == connID }
+            if let target = slot.outgoingTarget {
+                cancelMatchingReconnectLocked(target: target)
+            }
+            cancelReconnectsForDeviceLocked(remoteID)
+            slot.conn.close()
             syncFastMapLocked()
             emitErrorLocked("对端 \(remoteName) 拒绝了配对请求", peerID: remoteID)
             return
@@ -694,6 +853,15 @@ public final class NetworkManager: @unchecked Sendable {
                 connectionID: connID
             )
             slot.phase = .connected(info: info, publicKey: remoteKey)
+            slot.wasEverConnected = true
+            slot.isAutoReconnectAttempt = false
+            slot.reconnectAttempt = 0
+            if let existingTarget = slot.outgoingTarget {
+                let upgraded = existingTarget.withDeviceID(remoteID, name: remoteName)
+                slot.outgoingTarget = upgraded
+                cancelMatchingReconnectLocked(target: upgraded)
+            }
+            cancelReconnectsForDeviceLocked(remoteID)
             slot.conn.setBulkProducer { [weak self] in
                 if let peerProd = self?.peerBulkProducer {
                     return peerProd(remoteID)
@@ -819,10 +987,179 @@ public final class NetworkManager: @unchecked Sendable {
             sessionState = firstConnectedState
         } else if let connectingState {
             sessionState = connectingState
+        } else if let reconnectTarget = pendingReconnects.values.sorted(by: { $0.key < $1.key }).first {
+            sessionState = .connecting(targetName: "正在重连 \(reconnectTarget.target.displayName)…")
         } else if let err = lastNonConnectedError {
             sessionState = .error(err)
         } else {
             sessionState = .idle
+        }
+    }
+
+    // MARK: - 断线自动重连（事件驱动 + 指数退避）
+
+    private func startPathMonitorLocked() {
+        pathMonitor?.cancel()
+        lastPathStatus = nil
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let prev = self.lastPathStatus
+            self.lastPathStatus = path.status
+            if path.status == .satisfied, let prev, prev != .satisfied {
+                self.triggerImmediateReconnectsLocked()
+            }
+        }
+        monitor.start(queue: queue)
+        pathMonitor = monitor
+    }
+
+    private func handleDiscoveredPeersUpdatedLocked(_ peers: [DiscoveredPeer]) {
+        var nextMap: [String: DiscoveredPeer] = [:]
+        for peer in peers {
+            if let did = peer.deviceID {
+                nextMap[did] = peer
+            }
+        }
+        discoveredByDeviceID = nextMap
+
+        guard isAutoReconnectEnabled, !pendingReconnects.isEmpty else { return }
+        for peer in peers {
+            guard let did = peer.deviceID,
+                  let pending = pendingReconnects["dev:\(did)"],
+                  !isPeerConnectedOrConnectingLocked(deviceID: did)
+            else {
+                continue
+            }
+            if case .bonjour = pending.target {
+                pending.target = .bonjour(deviceID: did, endpoint: peer.endpoint, name: peer.deviceName)
+            }
+            fireReconnectLocked(key: pending.key, resetAttempt: true)
+        }
+    }
+
+    private func maybeScheduleReconnectAfterDropLocked(slot: PeerSlot, droppedPeerID: String?) -> Bool {
+        guard isAutoReconnectEnabled else { return false }
+        guard slot.wasEverConnected || slot.isAutoReconnectAttempt else { return false }
+
+        var resolvedTarget: OutgoingTarget? = slot.outgoingTarget
+        if resolvedTarget == nil,
+           let did = droppedPeerID,
+           let discovered = discoveredByDeviceID[did],
+           let trusted = trustedStore.allPeers().first(where: { $0.deviceID == did }) {
+            resolvedTarget = .bonjour(deviceID: did, endpoint: discovered.endpoint, name: trusted.deviceName)
+        } else if let did = resolvedTarget?.deviceID ?? droppedPeerID,
+                  let discovered = discoveredByDeviceID[did],
+                  case .bonjour = resolvedTarget {
+            resolvedTarget = .bonjour(deviceID: did, endpoint: discovered.endpoint, name: discovered.deviceName)
+        }
+
+        guard let finalTarget = resolvedTarget else { return false }
+        if let did = finalTarget.deviceID ?? droppedPeerID,
+           isPeerConnectedOrConnectingLocked(deviceID: did) {
+            return false
+        }
+
+        let nextAttempt = slot.wasEverConnected ? 0 : slot.reconnectAttempt
+        scheduleReconnectLocked(target: finalTarget, attempt: nextAttempt)
+        return true
+    }
+
+    private func scheduleReconnectLocked(target: OutgoingTarget, attempt: Int) {
+        let key = target.key
+        if let existing = pendingReconnects.removeValue(forKey: key) {
+            existing.cancelTimer()
+        }
+
+        let delaySec = ReconnectBackoff.delaySeconds(forAttempt: attempt)
+        let pending = PendingReconnect(key: key, target: target, attempt: attempt)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(delaySec))
+        timer.setEventHandler { [weak self] in
+            self?.fireReconnectLocked(key: key, resetAttempt: false)
+        }
+        pending.timer = timer
+        pendingReconnects[key] = pending
+        timer.resume()
+    }
+
+    private func fireReconnectLocked(key: String, resetAttempt: Bool) {
+        guard let pending = pendingReconnects.removeValue(forKey: key) else { return }
+        pending.cancelTimer()
+        guard isAutoReconnectEnabled else { return }
+
+        if let did = pending.target.deviceID, isPeerConnectedOrConnectingLocked(deviceID: did) {
+            return
+        }
+
+        let currentAttempt = resetAttempt ? 0 : pending.attempt
+        var target = pending.target
+        if let did = target.deviceID,
+           let discovered = discoveredByDeviceID[did],
+           case .bonjour = target {
+            target = .bonjour(deviceID: did, endpoint: discovered.endpoint, name: discovered.deviceName)
+        }
+
+        let nwConn: NWConnection
+        switch target {
+        case .bonjour(_, let endpoint, _):
+            nwConn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters())
+        case .hostPort(_, let host, let port, _):
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+            let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+            nwConn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters())
+        }
+
+        establishConnection(
+            nwConn,
+            isOutgoing: true,
+            targetName: "正在重连 \(target.displayName)…",
+            outgoingTarget: target,
+            isAutoReconnectAttempt: true,
+            reconnectAttempt: currentAttempt + 1
+        )
+    }
+
+    private func triggerImmediateReconnectsLocked() {
+        guard isAutoReconnectEnabled, !pendingReconnects.isEmpty else { return }
+        let keys = Array(pendingReconnects.keys)
+        for key in keys {
+            fireReconnectLocked(key: key, resetAttempt: true)
+        }
+    }
+
+    private func cancelMatchingReconnectLocked(target: OutgoingTarget) {
+        let matchingKeys = pendingReconnects.compactMap { key, pending in
+            pending.target.matches(target) ? key : nil
+        }
+        for key in matchingKeys {
+            if let removed = pendingReconnects.removeValue(forKey: key) {
+                removed.cancelTimer()
+            }
+        }
+    }
+
+    private func cancelReconnectsForDeviceLocked(_ deviceID: String) {
+        let matchingKeys = pendingReconnects.compactMap { key, pending in
+            (key == "dev:\(deviceID)" || pending.target.deviceID == deviceID) ? key : nil
+        }
+        for key in matchingKeys {
+            if let removed = pendingReconnects.removeValue(forKey: key) {
+                removed.cancelTimer()
+            }
+        }
+    }
+
+    private func cancelAllReconnectsLocked() {
+        for (_, pending) in pendingReconnects {
+            pending.cancelTimer()
+        }
+        pendingReconnects.removeAll()
+    }
+
+    private func isPeerConnectedOrConnectingLocked(deviceID: String) -> Bool {
+        slots.values.contains { slot in
+            peerID(for: slot.phase) == deviceID || slot.outgoingTarget?.deviceID == deviceID
         }
     }
 }

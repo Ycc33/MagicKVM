@@ -225,6 +225,12 @@ public final class AppCoordinator: ObservableObject {
             inputInjector.isSmartModifierMappingEnabled = isSmartModifierMappingEnabled
         }
     }
+    @Published public var isAutoReconnectEnabled: Bool {
+        didSet {
+            defaults.set(isAutoReconnectEnabled, forKey: Keys.autoReconnectEnabled)
+            networkManager.isAutoReconnectEnabled = isAutoReconnectEnabled
+        }
+    }
     @Published public var isF1ScreenshotEnabled: Bool {
         didSet {
             defaults.set(isF1ScreenshotEnabled, forKey: Keys.f1ScreenshotEnabled)
@@ -295,6 +301,7 @@ public final class AppCoordinator: ObservableObject {
         static let edgeDropEnabled = "MagicKVM.edgeDropEnabled"
         static let clipboardSyncEnabled = "MagicKVM.clipboardSyncEnabled"
         static let smartModifierMappingEnabled = "MagicKVM.smartModifierMappingEnabled"
+        static let autoReconnectEnabled = "MagicKVM.autoReconnectEnabled"
         static let f1ScreenshotEnabled = "MagicKVM.f1ScreenshotEnabled"
         static let cmdShiftAScreenshotEnabled = "MagicKVM.cmdShiftAScreenshotEnabled"
         static let autoPinRemoteScreenshotEnabled = "MagicKVM.autoPinRemoteScreenshotEnabled"
@@ -324,6 +331,7 @@ public final class AppCoordinator: ObservableObject {
         let initialDropEnabled = defaults.object(forKey: Keys.edgeDropEnabled) as? Bool ?? true
         let initialClipboardEnabled = defaults.object(forKey: Keys.clipboardSyncEnabled) as? Bool ?? true
         let initialSmartModifier = defaults.object(forKey: Keys.smartModifierMappingEnabled) as? Bool ?? true
+        let initialAutoReconnect = defaults.object(forKey: Keys.autoReconnectEnabled) as? Bool ?? true
         let initialF1Screenshot = defaults.object(forKey: Keys.f1ScreenshotEnabled) as? Bool ?? false
         let initialCmdShiftAScreenshot = defaults.object(forKey: Keys.cmdShiftAScreenshotEnabled) as? Bool ?? false
         let initialAutoPinRemote = defaults.object(forKey: Keys.autoPinRemoteScreenshotEnabled) as? Bool ?? true
@@ -363,6 +371,7 @@ public final class AppCoordinator: ObservableObject {
         self.isEdgeDropEnabled = initialDropEnabled
         self.isClipboardSyncEnabled = initialClipboardEnabled
         self.isSmartModifierMappingEnabled = initialSmartModifier
+        self.isAutoReconnectEnabled = initialAutoReconnect
         self.isF1ScreenshotEnabled = initialF1Screenshot
         self.isCmdShiftAScreenshotEnabled = initialCmdShiftAScreenshot
         self.isAutoPinRemoteScreenshotEnabled = initialAutoPinRemote
@@ -376,6 +385,7 @@ public final class AppCoordinator: ObservableObject {
         self.trustedPeers = store.allPeers()
 
         self.networkManager = NetworkManager(localIdentity: identity, trustedStore: store)
+        self.networkManager.isAutoReconnectEnabled = initialAutoReconnect
         self.fileTransferEngine = FileTransferEngine(dropDirectoryURL: savedDropDir)
         self.inputCapture = InputCapture(displayGeometry: displayGeometry)
         self.inputInjector = InputInjector(displayGeometry: displayGeometry)

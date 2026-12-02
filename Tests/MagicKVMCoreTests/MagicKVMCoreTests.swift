@@ -560,4 +560,129 @@ final class MagicKVMCoreTests: XCTestCase {
             warpOrigin: leftOrigin
         ))
     }
+
+    // MARK: - 8. 断线自动重连（指数退避 + 回环 TCP 实测）
+
+    func testReconnectBackoffAndLoopbackAutoReconnect() throws {
+        XCTAssertEqual(ReconnectBackoff.delaysSeconds, [2, 4, 8, 15])
+        XCTAssertEqual(ReconnectBackoff.delaySeconds(forAttempt: 0), 2)
+        XCTAssertEqual(ReconnectBackoff.delaySeconds(forAttempt: 1), 4)
+        XCTAssertEqual(ReconnectBackoff.delaySeconds(forAttempt: 2), 8)
+        XCTAssertEqual(ReconnectBackoff.delaySeconds(forAttempt: 3), 15)
+        XCTAssertEqual(ReconnectBackoff.delaySeconds(forAttempt: 10), 15)
+
+        let dirServer = try makeTempDir()
+        let dirClient = try makeTempDir()
+        let serverID = try LocalIdentity.loadOrCreate(in: dirServer, deviceName: "TestServer")
+        let clientID = try LocalIdentity.loadOrCreate(in: dirClient, deviceName: "TestClient")
+        let serverStore = try TrustedPeerStore(directoryURL: dirServer)
+        let clientStore = try TrustedPeerStore(directoryURL: dirClient)
+
+        try serverStore.trust(TrustedPeer(
+            deviceID: clientID.deviceID,
+            deviceName: clientID.deviceName,
+            identityPublicKeyBase64: clientID.identityPublicKeyBase64
+        ))
+        try clientStore.trust(TrustedPeer(
+            deviceID: serverID.deviceID,
+            deviceName: serverID.deviceName,
+            identityPublicKeyBase64: serverID.identityPublicKeyBase64
+        ))
+
+        let listenerQueue = DispatchQueue(label: "test.reconnect.listener")
+        let listener = try NWListener(using: PeerConnection.makeTCPParameters(), on: .any)
+        let listenerReady = expectation(description: "Listener ready")
+        let lock = NSLock()
+        var acceptedPeers: [PeerConnection] = []
+
+        listener.stateUpdateHandler = { state in
+            if case .ready = state {
+                listenerReady.fulfill()
+            }
+        }
+        listener.newConnectionHandler = { nwConn in
+            let peer = PeerConnection(
+                connection: nwConn,
+                isOutgoing: false,
+                localIdentity: serverID,
+                trustedStore: serverStore
+            )
+            lock.withLock { acceptedPeers.append(peer) }
+            peer.start { event in
+                if case .handshakeCompleted(_, _, let autoTrusted) = event, autoTrusted {
+                    peer.send(.pairingDecision(accepted: true))
+                }
+            }
+        }
+        listener.start(queue: listenerQueue)
+        wait(for: [listenerReady], timeout: 3.0)
+        let port = try XCTUnwrap(listener.port?.rawValue)
+
+        final class ReconnectTestDelegate: NetworkManagerDelegate, @unchecked Sendable {
+            let firstConnected: XCTestExpectation
+            let reconnected: XCTestExpectation
+            let disconnectedIdle: XCTestExpectation
+            let lock = NSLock()
+            var connectCount = 0
+            var expectIdleAfterManualDisconnect = false
+
+            init(first: XCTestExpectation, second: XCTestExpectation, idle: XCTestExpectation) {
+                self.firstConnected = first
+                self.reconnected = second
+                self.disconnectedIdle = idle
+            }
+
+            func networkManager(_ manager: NetworkManager, didUpdateListeningPort port: UInt16?) {}
+            func networkManager(_ manager: NetworkManager, didUpdateDiscoveredPeers peers: [DiscoveredPeer]) {}
+            func networkManager(_ manager: NetworkManager, didUpdateConnectedPeers peers: [ConnectedPeerInfo]) {}
+            func networkManager(_ manager: NetworkManager, didReceiveMessage message: WireMessage, fromPeer peerID: String) {}
+            func networkManager(_ manager: NetworkManager, didEncounterError message: String, forPeer peerID: String?) {}
+
+            func networkManager(_ manager: NetworkManager, didChangeSessionState state: NetworkSessionState) {
+                lock.withLock {
+                    switch state {
+                    case .connected:
+                        connectCount += 1
+                        if connectCount == 1 {
+                            firstConnected.fulfill()
+                        } else if connectCount == 2 {
+                            reconnected.fulfill()
+                        }
+                    case .idle:
+                        if expectIdleAfterManualDisconnect {
+                            expectIdleAfterManualDisconnect = false
+                            disconnectedIdle.fulfill()
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+
+        let firstExp = expectation(description: "Initial connect succeeded")
+        let secondExp = expectation(description: "Auto reconnect succeeded after drop")
+        let idleExp = expectation(description: "Manual disconnect reached idle")
+        let delegate = ReconnectTestDelegate(first: firstExp, second: secondExp, idle: idleExp)
+
+        let clientMgr = NetworkManager(localIdentity: clientID, trustedStore: clientStore)
+        clientMgr.delegate = delegate
+        clientMgr.connect(host: "127.0.0.1", port: port)
+        wait(for: [firstExp], timeout: 4.0)
+
+        // 模拟服务端连接意外中断
+        let firstServerPeer = lock.withLock { acceptedPeers.first }
+        firstServerPeer?.close()
+
+        // 客户端应在首个退避窗口（2 秒）后自动重连成功
+        wait(for: [secondExp], timeout: 6.0)
+
+        delegate.lock.withLock { delegate.expectIdleAfterManualDisconnect = true }
+        clientMgr.disconnectAll()
+        wait(for: [idleExp], timeout: 3.0)
+
+        lock.withLock { acceptedPeers }.forEach { $0.close() }
+        listener.cancel()
+        clientMgr.stop()
+    }
 }
