@@ -38,6 +38,22 @@ public struct StatusMenuView: View {
                 .buttonStyle(.borderedProminent)
             }
 
+            HStack {
+                Button("区域截图 (⌃⌥A)") {
+                    coordinator.beginScreenshotCapture()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                if coordinator.pinnedScreenshotCount > 0 {
+                    Button("关闭贴图 (\(coordinator.pinnedScreenshotCount))") {
+                        coordinator.closeAllPinnedScreenshots()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
             if coordinator.kvmRole != .idle {
                 Button("切回本机控制 (⌃⌥Esc)") {
                     coordinator.forceReturnLocalControl()

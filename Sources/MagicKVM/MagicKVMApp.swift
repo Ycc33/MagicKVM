@@ -21,8 +21,30 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
     private var popover: NSPopover?
     private var mainWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
+    private var localKeyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        coordinator.excludedCaptureWindowNumbersProvider = { [weak self] in
+            var ids = Set<Int>()
+            if let num = self?.mainWindow?.windowNumber, num > 0 { ids.insert(num) }
+            if let popNum = self?.popover?.contentViewController?.view.window?.windowNumber, popNum > 0 {
+                ids.insert(popNum)
+            }
+            return ids
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if event.keyCode == 0 && flags == [.control, .option] {
+                self.coordinator.beginScreenshotCapture()
+                return nil
+            }
+            if self.coordinator.isF1ScreenshotEnabled && event.keyCode == 122 && flags.isEmpty {
+                self.coordinator.beginScreenshotCapture()
+                return nil
+            }
+            return event
+        }
         setupStatusBar()
         setupMainMenu()
         showMainWindow()
@@ -38,6 +60,10 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let mon = localKeyMonitor {
+            NSEvent.removeMonitor(mon)
+            localKeyMonitor = nil
+        }
         coordinator.stopServices()
     }
 
@@ -80,6 +106,11 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
             withTitle: "打开主控制台",
             action: #selector(openConsoleFromMenu),
             keyEquivalent: "0"
+        )
+        appMenu.addItem(
+            withTitle: "区域截图标注",
+            action: #selector(triggerScreenshotFromMenu),
+            keyEquivalent: ""
         )
         appMenu.addItem(.separator())
         appMenu.addItem(
@@ -138,6 +169,10 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openConsoleFromMenu() {
         showMainWindow()
+    }
+
+    @objc private func triggerScreenshotFromMenu() {
+        coordinator.beginScreenshotCapture()
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {

@@ -69,17 +69,19 @@ let doneSemaphore = DispatchSemaphore(value: 0)
 let stateLock = NSLock()
 var sawMouse = false
 var sawClipboard = false
+var sawSharedScreenshot = false
 var sawTransfer = false
 var sentReply = false
 
 @Sendable func maybeSendReply() {
     stateLock.lock()
-    let ready = sawMouse && sawClipboard && sawTransfer && !sentReply
+    let ready = sawMouse && sawClipboard && sawSharedScreenshot && sawTransfer && !sentReply
     if ready { sentReply = true }
     stateLock.unlock()
 
     guard ready else { return }
     transport.sendControlMessage(.clipboardText("ACK_FROM_SWIFT"))
+    transport.sendControlMessage(.sharedScreenshot(pngData: Data([0x89, 0x50, 0x4E, 0x47, 0x11, 0x22, 0x33]), autoPin: true))
     let fileURL = replySourceDir.appendingPathComponent("from_mac.txt")
     let dirURL = replySourceDir.appendingPathComponent("MacFolder", isDirectory: true)
     _ = try? transferEngine.enqueueSend(urls: [fileURL, dirURL], purpose: .dropZone)
@@ -134,6 +136,11 @@ listener.newConnectionHandler = { nwConn in
             case .clipboardText(let text) where text == "HELLO_FROM_RUST":
                 stateLock.lock()
                 sawClipboard = true
+                stateLock.unlock()
+                maybeSendReply()
+            case .sharedScreenshot(let pngData, let autoPin) where autoPin && pngData == Data([0x89, 0x50, 0x4E, 0x47, 0xAA, 0xBB, 0xCC]):
+                stateLock.lock()
+                sawSharedScreenshot = true
                 stateLock.unlock()
                 maybeSendReply()
             case .transferManifest, .transferChunk, .transferItemFinish, .transferBatchComplete, .transferError:

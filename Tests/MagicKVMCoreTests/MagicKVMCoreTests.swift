@@ -458,5 +458,12 @@ final class MagicKVMCoreTests: XCTestCase {
         )
         XCTAssertEqual(unchanged.keyCode, CrossPlatformKeyMap.macLeftControl)
         XCTAssertEqual(unchanged.flags, ctrlFlag)
+
+        // 局域网截图共享帧编解码测试 (Tag 0x31)
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
+        let shotMsg = WireMessage.sharedScreenshot(pngData: fakePNG, autoPin: true)
+        let encodedShot = try WireMessageCodec.encode(shotMsg)
+        XCTAssertEqual(encodedShot.first, 0x31)
+        XCTAssertEqual(try WireMessageCodec.decode(encodedShot), shotMsg)
     }
 }

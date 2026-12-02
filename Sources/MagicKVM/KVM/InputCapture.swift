@@ -8,6 +8,7 @@ import MagicKVMCore
 public protocol InputCaptureDelegate: AnyObject {
     func inputCaptureDidCrossToRemote(normalizedOffset: Double)
     func inputCaptureDidTriggerEmergencyReturn()
+    func inputCaptureDidTriggerScreenshot()
     func inputCapture(_ capture: InputCapture, didSendRemoteHID message: WireMessage)
     func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover isNearEdge: Bool)
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
@@ -43,6 +44,7 @@ public final class InputCapture {
     }
     public var edgeTowardsPeer: ScreenEdge = .right
     public var isEdgeDropEnabled: Bool = true
+    public var isF1ScreenshotEnabled: Bool = false
 
     public private(set) var isControllingRemote: Bool = false
     public private(set) var isTapRunning: Bool = false
@@ -251,6 +253,24 @@ public final class InputCapture {
     }
 
     private func handleLocalModeEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .keyDown {
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = event.flags
+            let isCtrlOptA = keyCode == 0
+                && flags.contains(.maskControl)
+                && flags.contains(.maskAlternate)
+                && !flags.contains(.maskCommand)
+            let isPlainF1 = isF1ScreenshotEnabled
+                && keyCode == 122
+                && !flags.contains(.maskControl)
+                && !flags.contains(.maskAlternate)
+                && !flags.contains(.maskCommand)
+            if isCtrlOptA || isPlainF1 {
+                delegate?.inputCaptureDidTriggerScreenshot()
+                return nil
+            }
+        }
+
         guard isConnected else { return Unmanaged.passUnretained(event) }
 
         switch type {

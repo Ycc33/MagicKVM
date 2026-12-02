@@ -22,6 +22,7 @@ struct InteropState {
     connected: bool,
     error: Option<String>,
     received_ack_clipboard: bool,
+    received_shared_screenshot: bool,
     received_files: Vec<PathBuf>,
     transfer_done: bool,
 }
@@ -58,6 +59,13 @@ impl PeerObserver for TestBridge {
             WireMessage::ClipboardText(text) if text == "ACK_FROM_SWIFT" => {
                 let mut s = self.st.lock().unwrap();
                 s.received_ack_clipboard = true;
+                self.cv.notify_all();
+            }
+            WireMessage::SharedScreenshot { png_data, auto_pin }
+                if auto_pin && png_data == vec![0x89, 0x50, 0x4E, 0x47, 0x11, 0x22, 0x33] =>
+            {
+                let mut s = self.st.lock().unwrap();
+                s.received_shared_screenshot = true;
                 self.cv.notify_all();
             }
             WireMessage::TransferManifest(_)
@@ -174,6 +182,7 @@ fn test_swift_and_rust_real_tcp_interop() {
             connected: false,
             error: None,
             received_ack_clipboard: false,
+            received_shared_screenshot: false,
             received_files: Vec::new(),
             transfer_done: false,
         }),
@@ -216,12 +225,16 @@ fn test_swift_and_rust_real_tcp_interop() {
         });
     }
     net.send(WireMessage::ClipboardText("HELLO_FROM_RUST".into()));
+    net.send(WireMessage::SharedScreenshot {
+        png_data: vec![0x89, 0x50, 0x4E, 0x47, 0xAA, 0xBB, 0xCC],
+        auto_pin: true,
+    });
     eng.enqueue_send(&[rust_big, rust_dir], TransferPurpose::DropZone)
         .unwrap();
 
     {
         let mut st = bridge.st.lock().unwrap();
-        while (!st.received_ack_clipboard || !st.transfer_done) && st.error.is_none() {
+        while (!st.received_ack_clipboard || !st.received_shared_screenshot || !st.transfer_done) && st.error.is_none() {
             st = bridge.cv.wait(st).unwrap();
         }
         assert_eq!(st.error, None);

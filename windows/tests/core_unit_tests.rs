@@ -88,4 +88,13 @@ fn test_rust_keymap_and_geometry() {
     assert!(q.len() > 20);
     let ann = build_service_announcement(0, "MyWinPC", "DEV123", PeerPlatform::Windows, 52525, Ipv4Addr::new(192, 168, 1, 50));
     assert!(ann.len() > 60);
+
+    // SharedScreenshot 二进制编解码测试 (Tag 0x31)
+    let shot = WireMessage::SharedScreenshot {
+        png_data: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7],
+        auto_pin: true,
+    };
+    let enc = encode_wire_message(&shot).unwrap();
+    assert_eq!(enc[0], 0x31);
+    assert_eq!(decode_wire_message(&enc).unwrap(), shot);
 }

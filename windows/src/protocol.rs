@@ -258,6 +258,10 @@ pub enum WireMessage {
     },
     ClipboardText(String),
     ClipboardImagePNG(Vec<u8>),
+    SharedScreenshot {
+        png_data: Vec<u8>,
+        auto_pin: bool,
+    },
     TransferManifest(TransferManifest),
     TransferChunk {
         batch_id: String,
@@ -347,6 +351,7 @@ const TAG_HID_KEY: u8 = 0x13;
 const TAG_HID_FLAGS_CHANGED: u8 = 0x14;
 const TAG_TRANSFER_CHUNK: u8 = 0x20;
 const TAG_CLIPBOARD_IMAGE_PNG: u8 = 0x30;
+const TAG_SHARED_SCREENSHOT: u8 = 0x31;
 
 pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, String> {
     match msg {
@@ -430,6 +435,14 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, String> {
         WireMessage::ClipboardImagePNG(png_data) => {
             let mut out = Vec::with_capacity(5 + png_data.len());
             out.push(TAG_CLIPBOARD_IMAGE_PNG);
+            out.extend_from_slice(&(png_data.len() as u32).to_be_bytes());
+            out.extend_from_slice(png_data);
+            Ok(out)
+        }
+        WireMessage::SharedScreenshot { png_data, auto_pin } => {
+            let mut out = Vec::with_capacity(6 + png_data.len());
+            out.push(TAG_SHARED_SCREENSHOT);
+            out.push(if *auto_pin { 1 } else { 0 });
             out.extend_from_slice(&(png_data.len() as u32).to_be_bytes());
             out.extend_from_slice(png_data);
             Ok(out)
@@ -609,6 +622,12 @@ pub fn decode_wire_message(data: &[u8]) -> Result<WireMessage, String> {
             let len = r.read_u32()? as usize;
             let png = r.read_bytes(len)?.to_vec();
             Ok(WireMessage::ClipboardImagePNG(png))
+        }
+        TAG_SHARED_SCREENSHOT => {
+            let auto_pin = r.read_u8()? != 0;
+            let len = r.read_u32()? as usize;
+            let png_data = r.read_bytes(len)?.to_vec();
+            Ok(WireMessage::SharedScreenshot { png_data, auto_pin })
         }
         other => Err(format!("未知协议消息标识: {other}")),
     }
