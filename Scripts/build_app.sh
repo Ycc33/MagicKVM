@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export COPYFILE_DISABLE=1
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -38,7 +39,9 @@ else
     exit 1
 fi
 
-echo "==> 4. Ad-hoc 签名与校验..."
+echo "==> 4. 清理 AppleDouble (._*) 并进行 Ad-hoc 签名与校验..."
+dot_clean -m "$APP_DIR" 2>/dev/null || true
+xattr -cr "$APP_DIR" 2>/dev/null || true
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 plutil -lint "$CONTENTS_DIR/Info.plist"

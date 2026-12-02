@@ -43,6 +43,15 @@ public final class NetworkManager: @unchecked Sendable {
     public weak var delegate: NetworkManagerDelegate?
 
     private let queue = DispatchQueue(label: "com.magickvm.networkmanager", qos: .userInitiated)
+    private let fastLock = NSLock()
+    private var fastActiveConnection: PeerConnection?
+    private var _onFastHIDMessage: (@Sendable (WireMessage) -> Void)?
+
+    public var onFastHIDMessage: (@Sendable (WireMessage) -> Void)? {
+        get { fastLock.withLock { _onFastHIDMessage } }
+        set { fastLock.withLock { _onFastHIDMessage = newValue } }
+    }
+
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var activeConnection: PeerConnection?
@@ -50,6 +59,15 @@ public final class NetworkManager: @unchecked Sendable {
 
     private var sessionState: NetworkSessionState = .idle {
         didSet {
+            if case .connected = sessionState {
+                fastLock.withLock {
+                    fastActiveConnection = activeConnection
+                }
+            } else {
+                fastLock.withLock {
+                    fastActiveConnection = nil
+                }
+            }
             delegate?.networkManager(self, didChangeSessionState: sessionState)
         }
     }
@@ -147,6 +165,10 @@ public final class NetworkManager: @unchecked Sendable {
     }
 
     public func send(_ message: WireMessage) {
+        if let conn = fastLock.withLock({ fastActiveConnection }) {
+            conn.send(message)
+            return
+        }
         queue.async {
             guard case .connected = self.sessionState else { return }
             self.activeConnection?.send(message)
@@ -321,6 +343,20 @@ public final class NetworkManager: @unchecked Sendable {
 
         peerConn.start { [weak self] event in
             guard let self else { return }
+            if case .message(let msg) = event {
+                switch msg {
+                case .hidMouseMove, .hidMouseButton, .hidScroll, .hidKey, .hidFlagsChanged:
+                    let (fastConn, fastHandler) = self.fastLock.withLock {
+                        (self.fastActiveConnection, self._onFastHIDMessage)
+                    }
+                    if fastConn?.id == connID, let fastHandler {
+                        fastHandler(msg)
+                        return
+                    }
+                default:
+                    break
+                }
+            }
             self.queue.async {
                 guard self.activeConnection?.id == connID else { return }
                 self.handlePeerEvent(event, conn: peerConn)

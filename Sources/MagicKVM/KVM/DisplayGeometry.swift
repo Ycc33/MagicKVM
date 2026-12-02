@@ -3,12 +3,24 @@ import CoreGraphics
 import Foundation
 import MagicKVMCore
 
-/// 负责查询 macOS 活跃显示器边界（Quartz 全局坐标系）并提供 Quartz <-> AppKit 坐标转换
-@MainActor
-public final class DisplayGeometry {
-    public private(set) var mainDisplayBounds: CGRect = .zero
-    public private(set) var unionDisplayBounds: CGRect = .zero
-    public private(set) var activeDisplayBounds: [CGRect] = []
+/// 负责查询 macOS 活跃显示器边界（Quartz 全局坐标系）并提供线程安全读取与零抑制间隔配置
+public final class DisplayGeometry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _mainDisplayBounds: CGRect = .zero
+    private var _unionDisplayBounds: CGRect = .zero
+    private var _activeDisplayBounds: [CGRect] = []
+
+    public var mainDisplayBounds: CGRect {
+        lock.withLock { _mainDisplayBounds }
+    }
+
+    public var unionDisplayBounds: CGRect {
+        lock.withLock { _unionDisplayBounds }
+    }
+
+    public var activeDisplayBounds: [CGRect] {
+        lock.withLock { _activeDisplayBounds }
+    }
 
     private var screenObserver: NSObjectProtocol?
 
@@ -19,9 +31,7 @@ public final class DisplayGeometry {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                self?.refresh()
-            }
+            self?.refresh()
         }
     }
 
@@ -31,50 +41,84 @@ public final class DisplayGeometry {
         }
     }
 
+    /// 消除 macOS 调用 CGWarpMouseCursorPosition / CGEvent.post 时默认的 250ms 本地硬件抑制间隔
+    public static func configureZeroEventSuppression(extraSource: CGEventSource? = nil) {
+        let allEventClasses: CGEventSuppressionState = .eventSuppressionStateSuppressionInterval
+        let dragSuppressionState: CGEventSuppressionState = .eventSuppressionStateRemoteMouseDrag
+        let permitAllMask: CGEventFilterMask = [
+            .permitLocalMouseEvents,
+            .permitLocalKeyboardEvents,
+            .permitSystemDefinedEvents
+        ]
+
+        let sources: [CGEventSource?] = [
+            CGEventSource(stateID: .combinedSessionState),
+            CGEventSource(stateID: .hidSystemState),
+            extraSource
+        ]
+
+        for case let source? in sources {
+            source.localEventsSuppressionInterval = 0.0
+            source.setLocalEventsFilterDuringSuppressionState(permitAllMask, state: allEventClasses)
+            source.setLocalEventsFilterDuringSuppressionState(permitAllMask, state: dragSuppressionState)
+        }
+    }
+
     public func refresh() {
         var displayCount: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
             let fallback = CGDisplayBounds(CGMainDisplayID())
-            mainDisplayBounds = fallback
-            unionDisplayBounds = fallback
-            activeDisplayBounds = [fallback]
+            lock.withLock {
+                _mainDisplayBounds = fallback
+                _unionDisplayBounds = fallback
+                _activeDisplayBounds = [fallback]
+            }
             return
         }
 
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
         guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
             let fallback = CGDisplayBounds(CGMainDisplayID())
-            mainDisplayBounds = fallback
-            unionDisplayBounds = fallback
-            activeDisplayBounds = [fallback]
+            lock.withLock {
+                _mainDisplayBounds = fallback
+                _unionDisplayBounds = fallback
+                _activeDisplayBounds = [fallback]
+            }
             return
         }
 
         let boundsList = displays.prefix(Int(displayCount)).map { CGDisplayBounds($0) }
-        mainDisplayBounds = CGDisplayBounds(CGMainDisplayID())
-        activeDisplayBounds = boundsList
-        unionDisplayBounds = boundsList.reduce(CGRect.null) { partial, next in
+        let main = CGDisplayBounds(CGMainDisplayID())
+        let union = boundsList.reduce(CGRect.null) { partial, next in
             partial.union(next)
+        }
+        lock.withLock {
+            _mainDisplayBounds = main
+            _activeDisplayBounds = boundsList
+            _unionDisplayBounds = union
         }
     }
 
     /// 查找包含指定 Quartz 坐标点的显示器边界，找不到则返回主显示器边界
     public func displayBounds(containing point: CGPoint) -> CGRect {
-        if let match = activeDisplayBounds.first(where: { $0.contains(point) }) {
-            return match
+        lock.withLock {
+            if let match = _activeDisplayBounds.first(where: { $0.contains(point) }) {
+                return match
+            }
+            return _mainDisplayBounds
         }
-        return mainDisplayBounds
     }
 
     /// 将点钳制在活跃显示器集合内（优先保留当前所在屏幕或最近屏幕）
     public func clampToActiveDisplays(_ point: CGPoint) -> CGPoint {
-        if activeDisplayBounds.contains(where: { $0.contains(point) }) {
+        let (boundsList, main) = lock.withLock { (_activeDisplayBounds, _mainDisplayBounds) }
+        if boundsList.contains(where: { $0.contains(point) }) {
             return point
         }
         // 找到距离最近的显示器并钳制进去，避免多屏非矩形排列出现死角
-        var bestBounds = mainDisplayBounds
+        var bestBounds = main
         var bestDist = CGFloat.greatestFiniteMagnitude
-        for rect in activeDisplayBounds {
+        for rect in boundsList {
             let clamped = ScreenGeometry.clampPoint(point, to: rect)
             let dx = clamped.x - point.x
             let dy = clamped.y - point.y
@@ -88,8 +132,10 @@ public final class DisplayGeometry {
     }
 
     /// 将 Quartz 全局坐标矩形（左上角原点，Y 向下）转换为 AppKit 屏幕坐标矩形（主屏左下角原点，Y 向上）
+    @MainActor
     public func quartzToAppKitRect(_ quartzRect: CGRect) -> NSRect {
-        let mainHeight = mainDisplayBounds.height > 0 ? mainDisplayBounds.height : (NSScreen.main?.frame.height ?? 0)
+        let currentMain = mainDisplayBounds
+        let mainHeight = currentMain.height > 0 ? currentMain.height : (NSScreen.main?.frame.height ?? 0)
         let appKitY = mainHeight - quartzRect.maxY
         return NSRect(
             x: quartzRect.origin.x,

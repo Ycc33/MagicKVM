@@ -28,8 +28,8 @@
 
 ### 直接下载安装包
 前往本仓库的 [Releases 页面](https://github.com/Ycc33/MagicKVM/releases) 下载对应平台压缩包：
-- **macOS (`MagicKVM-v1.1.0-macOS-universal.zip`)**：解压后将 `MagicKVM.app` 拖入「应用程序」目录（支持 Apple Silicon 与 Intel）。
-- **Windows (`MagicKVM-v1.1.0-Windows-x64.zip`)**：解压后直接双击 `MagicKVM-Windows-x64.exe` 运行，免安装、零外部依赖。
+- **macOS (`MagicKVM-v1.1.1-macOS-universal.zip`)**：解压后将 `MagicKVM.app` 拖入「应用程序」目录（支持 Apple Silicon 与 Intel）。
+- **Windows (`MagicKVM-v1.1.1-Windows-x64.zip`)**：解压后直接双击 `MagicKVM-Windows-x64.exe` 运行，免安装、零外部依赖。
 
 ### 首次运行权限说明
 - **macOS**：

@@ -274,6 +274,7 @@ impl PeerConnection {
                             break;
                         }
                     };
+                    let mut batch_msgs: Vec<WireMessage> = Vec::with_capacity(frames.len());
                     for frame in frames {
                         if frame.channel == FrameChannel::Handshake {
                             if handshake_done {
@@ -331,7 +332,7 @@ impl PeerConnection {
                                 }
                             };
                             match decode_wire_message(&plaintext) {
-                                Ok(msg) => on_message(msg),
+                                Ok(msg) => push_coalescing_hid(&mut batch_msgs, msg),
                                 Err(e) => {
                                     exit_err = Some(format!("消息解码失败: {e}"));
                                     break;
@@ -341,6 +342,9 @@ impl PeerConnection {
                     }
                     if exit_err.is_some() {
                         break;
+                    }
+                    for msg in batch_msgs {
+                        on_message(msg);
                     }
                 }
                 Err(e) => {
@@ -355,6 +359,49 @@ impl PeerConnection {
         self.close();
         on_closed(exit_err);
     }
+}
+
+fn push_coalescing_hid(batch: &mut Vec<WireMessage>, msg: WireMessage) {
+    if let Some(last) = batch.last_mut() {
+        match (last, &msg) {
+            (
+                WireMessage::HidMouseMove {
+                    dx: ldx,
+                    dy: ldy,
+                    button_mask: lm,
+                },
+                WireMessage::HidMouseMove {
+                    dx,
+                    dy,
+                    button_mask: m,
+                },
+            ) if lm == m => {
+                *ldx += dx;
+                *ldy += dy;
+                return;
+            }
+            (
+                WireMessage::HidScroll {
+                    dx: ldx,
+                    dy: ldy,
+                    is_continuous: lc,
+                    flags: lf,
+                },
+                WireMessage::HidScroll {
+                    dx,
+                    dy,
+                    is_continuous: c,
+                    flags: f,
+                },
+            ) if lc == c && lf == f => {
+                *ldx += dx;
+                *ldy += dy;
+                return;
+            }
+            _ => {}
+        }
+    }
+    batch.push(msg);
 }
 
 struct ManagerInner {
