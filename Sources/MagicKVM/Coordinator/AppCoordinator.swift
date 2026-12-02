@@ -289,6 +289,7 @@ public final class AppCoordinator: ObservableObject {
     public var excludedCaptureWindowNumbersProvider: (() -> Set<Int>)?
 
     private var activeObserver: NSObjectProtocol?
+    private var workspaceAppObserver: NSObjectProtocol?
     private var outgoingInitiatedPeerCount = 0
     private var isApplyingRemoteEdgeSync = false
     private var hasPromptedAccessibilityOnRemoteRequest = false
@@ -520,6 +521,16 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
+        self.workspaceAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.pushClipboardIfChanged()
+            }
+        }
+
         syncInputCaptureLocalEdges()
     }
 
@@ -536,6 +547,9 @@ public final class AppCoordinator: ObservableObject {
     deinit {
         if let observer = activeObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let wsObserver = workspaceAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wsObserver)
         }
     }
 
@@ -828,7 +842,11 @@ public final class AppCoordinator: ObservableObject {
             lastStatusNotice = "尚未连接对端设备"
             return
         }
-        pushClipboardIfChanged()
+        if pushClipboardIfChanged(force: true) {
+            lastStatusNotice = "已立即同步当前剪贴板到所有已连接设备"
+        } else {
+            lastStatusNotice = "当前剪贴板无文本、图片或文件可同步"
+        }
     }
 
     public func clearCompletedTransfers() {
@@ -857,6 +875,7 @@ public final class AppCoordinator: ObservableObject {
             inputInjector.endRemoteSession()
         }
         kvmRole = .idle
+        pushClipboardIfChanged()
     }
 
     // MARK: - 拓扑计算与内部联动
@@ -930,9 +949,14 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func pushClipboardIfChanged() {
-        guard isClipboardSyncEnabled, !connectedPeers.isEmpty else { return }
-        clipboardBridge.syncChangesToPeerIfNeeded(
+    @discardableResult
+    private func pushClipboardIfChanged(force: Bool = false) -> Bool {
+        guard !connectedPeers.isEmpty else { return false }
+        if !force && !isClipboardSyncEnabled {
+            return false
+        }
+        return clipboardBridge.syncChangesToPeerIfNeeded(
+            force: force,
             sendText: { [weak self] text in
                 self?.networkManager.broadcast(.clipboardText(text))
             },
@@ -940,8 +964,14 @@ public final class AppCoordinator: ObservableObject {
                 self?.networkManager.broadcast(.clipboardImagePNG(pngData))
             },
             sendFiles: { [weak self] fileURLs in
-                guard let self, let firstID = self.activeControlledPeerID ?? self.connectedPeers.first?.deviceID else { return }
-                _ = try? self.fileTransferEngine.enqueueSend(urls: fileURLs, purpose: .clipboardSync, targetPeerID: firstID)
+                guard let self else { return }
+                for peer in self.connectedPeers {
+                    _ = try? self.fileTransferEngine.enqueueSend(
+                        urls: fileURLs,
+                        purpose: .clipboardSync,
+                        targetPeerID: peer.deviceID
+                    )
+                }
             }
         )
     }
@@ -1162,6 +1192,7 @@ extension AppCoordinator: NetworkManagerDelegate {
                    let nextPeer = connectedPeers.first(where: { $0.deviceID == fastNextID }) {
                     activeControlledPeerID = nextPeer.deviceID
                     kvmRole = .controllingPeer(peerName: nextPeer.deviceName)
+                    pushClipboardIfChanged()
                     return
                 }
 
@@ -1186,6 +1217,7 @@ extension AppCoordinator: NetworkManagerDelegate {
                             to: nextPeer.deviceID
                         )
                     }
+                    pushClipboardIfChanged()
                     return
                 }
 
@@ -1215,12 +1247,16 @@ extension AppCoordinator: NetworkManagerDelegate {
 
         case .clipboardText(let text):
             if isClipboardSyncEnabled {
-                clipboardBridge.applyRemoteText(text)
+                if clipboardBridge.applyRemoteText(text), connectedPeers.count > 1 {
+                    networkManager.broadcast(.clipboardText(text), excludingPeerID: peerID)
+                }
             }
 
         case .clipboardImagePNG(let pngData):
             if isClipboardSyncEnabled {
-                clipboardBridge.applyRemoteImagePNG(pngData)
+                if clipboardBridge.applyRemoteImagePNG(pngData), connectedPeers.count > 1 {
+                    networkManager.broadcast(.clipboardImagePNG(pngData), excludingPeerID: peerID)
+                }
             }
 
         case .sharedScreenshot(let pngData, let autoPin):
@@ -1384,6 +1420,10 @@ extension AppCoordinator: InputCaptureDelegate {
     public func inputCaptureDidEndFileDrag(_ capture: InputCapture) {
         edgeDropPanel.hidePanel()
     }
+
+    public func inputCaptureDidObserveLocalClipboardActivity() {
+        pushClipboardIfChanged()
+    }
 }
 
 // MARK: - InputInjectorDelegate
@@ -1402,6 +1442,10 @@ extension AppCoordinator: InputInjectorDelegate {
                 networkManager.send(.leaveRemote(normalizedPos: normalizedOffset), to: controllerID)
             }
         }
+        pushClipboardIfChanged()
+    }
+
+    public func inputInjectorDidObserveRemoteCopyActivity() {
         pushClipboardIfChanged()
     }
 }
@@ -1431,7 +1475,12 @@ extension AppCoordinator: ScreenshotManagerDelegate {
 
     public func screenshotManager(_ manager: ScreenshotManager, didCopyColorHex hex: String) {
         clipboardBridge.applyRemoteText(hex)
-        lastStatusNotice = "已复制像素色值 \(hex) 到剪贴板"
+        if !connectedPeers.isEmpty, isClipboardSyncEnabled {
+            networkManager.broadcast(.clipboardText(hex))
+            lastStatusNotice = "已复制像素色值 \(hex) 到本机与已连接对端剪贴板"
+        } else {
+            lastStatusNotice = "已复制像素色值 \(hex) 到剪贴板"
+        }
     }
 
     public func screenshotManager(_ manager: ScreenshotManager, didSharePNGToPeer pngData: Data) {

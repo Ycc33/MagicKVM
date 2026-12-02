@@ -6,6 +6,7 @@ import MagicKVMCore
 @MainActor
 public protocol InputInjectorDelegate: AnyObject {
     func inputInjector(_ injector: InputInjector, didCrossExitEdge edge: ScreenEdge, isMultiProtocol: Bool, normalizedOffset: Double)
+    func inputInjectorDidObserveRemoteCopyActivity()
 }
 
 /// 在被控端独立 .userInteractive 队列上高速还原远端键鼠事件：
@@ -38,6 +39,7 @@ public final class InputInjector: @unchecked Sendable {
 
     // 独立注入串行队列（完全脱离 UI 主线程）
     private let queue = DispatchQueue(label: "com.magickvm.hid.injector", qos: .userInteractive)
+    private var pendingRemoteCopyKey: Bool = false
 
     // 高频位移合并器状态（moveLock 保护）
     private let moveLock = NSLock()
@@ -314,6 +316,11 @@ public final class InputInjector: @unchecked Sendable {
             ev.flags = CGEventFlags(rawValue: mappedFlags)
             post(ev)
         }
+        if button == 0 && !isDown {
+            Task { @MainActor [weak self] in
+                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
+            }
+        }
     }
 
     private func handleScrollOnQueue(dx: Double, dy: Double, isContinuous: Bool, flags: UInt64) {
@@ -362,6 +369,17 @@ public final class InputInjector: @unchecked Sendable {
             ev.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
             post(ev)
         }
+        let mappedFlags = CGEventFlags(rawValue: mapped.flags)
+        if isDown {
+            if (mapped.keyCode == 8 || mapped.keyCode == 7) && mappedFlags.contains(.maskCommand) {
+                pendingRemoteCopyKey = true
+            }
+        } else if pendingRemoteCopyKey && (mapped.keyCode == 8 || mapped.keyCode == 7) {
+            pendingRemoteCopyKey = false
+            Task { @MainActor [weak self] in
+                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
+            }
+        }
     }
 
     private func handleFlagsChangedOnQueue(keyCode: UInt16, flags: UInt64) {
@@ -376,6 +394,12 @@ public final class InputInjector: @unchecked Sendable {
             ev.type = .flagsChanged
             ev.flags = CGEventFlags(rawValue: mapped.flags)
             post(ev)
+        }
+        if pendingRemoteCopyKey && !CGEventFlags(rawValue: mapped.flags).contains(.maskCommand) {
+            pendingRemoteCopyKey = false
+            Task { @MainActor [weak self] in
+                self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
+            }
         }
     }
 

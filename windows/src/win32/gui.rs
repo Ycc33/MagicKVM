@@ -7,6 +7,7 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, GetStockObject, UpdateWindow, HFONT, WHITE_BRUSH,
 };
+use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::OleInitialize;
 use windows_sys::Win32::UI::Controls::{
@@ -30,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, IDC_ARROW, IDI_APPLICATION,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, MF_SEPARATOR, MF_STRING, MSG,
     SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_CREATE, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK,
     WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -219,6 +220,7 @@ pub fn run_gui() {
         *cell.lock().unwrap() = Some(state);
 
         coord.set_ui_hwnd(hwnd);
+        let _ = AddClipboardFormatListener(hwnd);
         add_tray_icon(hwnd);
         refresh_ui();
 
@@ -680,6 +682,14 @@ unsafe extern "system" fn main_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => 0,
+        WM_CLIPBOARDUPDATE => {
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_ref() {
+                    st.coord.on_local_clipboard_changed();
+                }
+            }
+            0
+        }
         WM_APP_STATE_CHANGED => {
             refresh_ui();
             0
@@ -788,6 +798,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_DESTROY => {
+            let _ = RemoveClipboardFormatListener(hwnd);
             PostQuitMessage(0);
             0
         }
@@ -838,7 +849,7 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
         ID_BTN_REFRESH_NET => coord.refresh_network_discovery(),
         ID_BTN_COPY_IP => {
             if let Some(ip) = first_ip {
-                crate::win32::clipboard::ClipboardBridge::new().apply_remote_text(&ip);
+                coord.copy_local_text_to_clipboard(&ip);
             }
         }
         ID_BTN_CONNECT_PEER => {

@@ -792,4 +792,26 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(sq.x, 10, accuracy: 0.001)
         XCTAssertEqual(sq.y, 10, accuracy: 0.001)
     }
+
+    func testClipboardDeduplicatorPreventsEchoLoopsAndAllowsUpdates() {
+        var dedup = ClipboardDeduplicator()
+
+        // 首次文本放行，相同文本回传拦截，新文本再次放行
+        XCTAssertTrue(dedup.shouldAcceptAndMark(text: "Hello MagicKVM"))
+        XCTAssertFalse(dedup.shouldAcceptAndMark(text: "Hello MagicKVM"))
+        XCTAssertTrue(dedup.shouldAcceptAndMark(text: "Updated Text"))
+        XCTAssertFalse(dedup.shouldAcceptAndMark(text: ""))
+
+        // 本端发出标记后，对端原样回传必须拦截
+        XCTAssertTrue(dedup.markSent(text: "Local Copied"))
+        XCTAssertFalse(dedup.shouldAcceptAndMark(text: "Local Copied"))
+
+        // 图片 PNG 同理去重
+        let img1 = Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02])
+        let img2 = Data([0x89, 0x50, 0x4E, 0x47, 0x03, 0x04])
+        XCTAssertTrue(dedup.markSent(imagePNG: img1))
+        XCTAssertFalse(dedup.shouldAcceptAndMark(imagePNG: img1))
+        XCTAssertTrue(dedup.shouldAcceptAndMark(imagePNG: img2))
+        XCTAssertFalse(dedup.shouldAcceptAndMark(imagePNG: img2))
+    }
 }
