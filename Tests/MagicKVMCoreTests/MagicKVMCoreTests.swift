@@ -521,4 +521,43 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(encLeave.count, 10)
         XCTAssertEqual(try WireMessageCodec.decode(encLeave), leaveEdge)
     }
+
+    func testWarpDeltaFilter() {
+        let center = CGPoint(x: 1280, y: 720)
+        let leftOrigin = CGPoint(x: 0, y: 500)
+
+        // 1. Warp 到屏幕中心引起的合成大跳变应被吞掉
+        XCTAssertTrue(WarpDeltaFilter.shouldSuppress(
+            dx: 1280,
+            dy: 220,
+            eventLocation: center,
+            parkPoint: center,
+            warpOrigin: leftOrigin
+        ))
+
+        // 2. 光标已停在中心点且出现大跳变也应被吞掉
+        XCTAssertTrue(WarpDeltaFilter.shouldSuppress(
+            dx: -420,
+            dy: 510,
+            eventLocation: CGPoint(x: 1281, y: 719),
+            parkPoint: center,
+            warpOrigin: CGPoint(x: 1700, y: 210)
+        ))
+
+        // 3. 真实正常移动（幅值较小或与 Warp 方向不同）必须保留
+        XCTAssertFalse(WarpDeltaFilter.shouldSuppress(
+            dx: 12,
+            dy: -5,
+            eventLocation: center,
+            parkPoint: center,
+            warpOrigin: leftOrigin
+        ))
+        XCTAssertFalse(WarpDeltaFilter.shouldSuppress(
+            dx: -180,
+            dy: 10,
+            eventLocation: CGPoint(x: 10, y: 500),
+            parkPoint: center,
+            warpOrigin: leftOrigin
+        ))
+    }
 }

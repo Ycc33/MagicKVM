@@ -98,7 +98,7 @@ impl InputInjector {
         normalized_offset: f64,
     ) {
         let bounds = self.display.virtual_bounds();
-        let (sx, sy) = entry_point(return_edge, normalized_offset, bounds, 12.0);
+        let (sx, sy) = entry_point(return_edge, normalized_offset, bounds, 6.0);
         let (cx, cy) = self.display.clamp_to_virtual(sx, sy);
 
         {

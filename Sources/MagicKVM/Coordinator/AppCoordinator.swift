@@ -10,16 +10,158 @@ public enum KVMControlRole: Equatable {
     case controlledByPeer(peerName: String)
 }
 
-private final class FastControllerBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var peerID: String?
+private struct FastPeerTarget: Sendable {
+    let peerID: String
+    let protocolVersion: Int
+    let exitEdgesMask: UInt8
+}
 
-    func get() -> String? {
-        lock.withLock { peerID }
+private final class FastRoutingState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var edgeTargets: [ScreenEdge: FastPeerTarget] = [:]
+    private var peerPlatforms: [String: PeerPlatform] = [:]
+    private var relayNeighbors: [String: [ScreenEdge: FastPeerTarget]] = [:]
+    private var hasAccessibility: Bool = false
+    private var activeControllerPeerID: String?
+    private var activeControlledPeerID: String?
+    private var fastCrossedPeerID: String?
+    private var fastIncomingPeerID: String?
+    private var fastRelayPair: (fromPeerID: String, exitEdge: ScreenEdge, toPeerID: String)?
+
+    func setAccessibility(_ trusted: Bool) {
+        lock.withLock { hasAccessibility = trusted }
     }
 
-    func set(_ newValue: String?) {
-        lock.withLock { peerID = newValue }
+    func updateSnapshot(
+        edgeTargets: [ScreenEdge: FastPeerTarget],
+        peerPlatforms: [String: PeerPlatform],
+        relayNeighbors: [String: [ScreenEdge: FastPeerTarget]]
+    ) {
+        lock.withLock {
+            self.edgeTargets = edgeTargets
+            self.peerPlatforms = peerPlatforms
+            self.relayNeighbors = relayNeighbors
+        }
+    }
+
+    func getActiveControllerPeerID() -> String? {
+        lock.withLock { activeControllerPeerID }
+    }
+
+    func setActiveControllerPeerID(_ peerID: String?) {
+        lock.withLock {
+            activeControllerPeerID = peerID
+            if peerID == nil {
+                fastIncomingPeerID = nil
+            }
+        }
+    }
+
+    func setActiveControlledPeerID(_ peerID: String?) {
+        lock.withLock {
+            activeControlledPeerID = peerID
+            if peerID == nil {
+                fastCrossedPeerID = nil
+                fastRelayPair = nil
+            }
+        }
+    }
+
+    func resetAllControlState() {
+        lock.withLock {
+            activeControllerPeerID = nil
+            activeControlledPeerID = nil
+            fastCrossedPeerID = nil
+            fastIncomingPeerID = nil
+            fastRelayPair = nil
+        }
+    }
+
+    func target(for edge: ScreenEdge) -> FastPeerTarget? {
+        lock.withLock { edgeTargets[edge] }
+    }
+
+    func markFastCross(to peerID: String) {
+        lock.withLock {
+            activeControlledPeerID = peerID
+            fastCrossedPeerID = peerID
+        }
+    }
+
+    func clearFastCross() {
+        lock.withLock {
+            fastCrossedPeerID = nil
+        }
+    }
+
+    func consumeFastCross(peerID: String) -> Bool {
+        lock.withLock {
+            if fastCrossedPeerID == peerID {
+                fastCrossedPeerID = nil
+                return true
+            }
+            return false
+        }
+    }
+
+    func prepareFastIncoming(fromPeer peerID: String) -> PeerPlatform? {
+        lock.withLock {
+            guard hasAccessibility else { return nil }
+            activeControllerPeerID = peerID
+            activeControlledPeerID = nil
+            fastCrossedPeerID = nil
+            fastIncomingPeerID = peerID
+            return peerPlatforms[peerID] ?? .macos
+        }
+    }
+
+    func consumeFastIncoming(peerID: String) -> Bool {
+        lock.withLock {
+            if fastIncomingPeerID == peerID {
+                fastIncomingPeerID = nil
+                return true
+            }
+            return false
+        }
+    }
+
+    func isActiveController(_ peerID: String) -> Bool {
+        lock.withLock { activeControllerPeerID == peerID }
+    }
+
+    func clearFastIncomingIfMatches(_ peerID: String) {
+        lock.withLock {
+            if activeControllerPeerID == peerID {
+                activeControllerPeerID = nil
+            }
+            if fastIncomingPeerID == peerID {
+                fastIncomingPeerID = nil
+            }
+        }
+    }
+
+    func prepareFastRelay(fromPeer peerID: String, exitEdge: ScreenEdge) -> FastPeerTarget? {
+        lock.withLock {
+            guard activeControlledPeerID == peerID,
+                  let nextTarget = relayNeighbors[peerID]?[exitEdge],
+                  nextTarget.peerID != peerID
+            else {
+                return nil
+            }
+            activeControlledPeerID = nextTarget.peerID
+            fastRelayPair = (peerID, exitEdge, nextTarget.peerID)
+            return nextTarget
+        }
+    }
+
+    func consumeFastRelay(fromPeer peerID: String, exitEdge: ScreenEdge) -> String? {
+        lock.withLock {
+            if let pair = fastRelayPair, pair.fromPeerID == peerID && pair.exitEdge == exitEdge {
+                fastRelayPair = nil
+                return pair.toPeerID
+            }
+            return nil
+        }
     }
 }
 
@@ -255,15 +397,91 @@ public final class AppCoordinator: ObservableObject {
         self.screenshotManager.delegate = self
 
         let fastNetwork = self.networkManager
+        let fastCapture = self.inputCapture
+        let fastInjector = self.inputInjector
+        let fastRouting = self.fastRoutingState
+        fastRouting.setAccessibility(InputCapture.hasAccessibilityPermission())
+
         self.inputCapture.onDirectHIDSend = { message in
             fastNetwork.sendActiveHID(message)
         }
-        let fastInjector = self.inputInjector
-        self.networkManager.onFastHIDMessage = { [weak self] message, senderPeerID in
-            if let expected = self?.activeControllerPeerIDForFastPath(), expected != senderPeerID {
+        self.inputCapture.onDirectCrossToRemote = { edge, normalizedOffset in
+            guard let target = fastRouting.target(for: edge) else { return false }
+            if target.protocolVersion >= 2 {
+                fastNetwork.send(
+                    .enterRemoteMulti(returnEdge: edge.opposite, exitEdgesMask: target.exitEdgesMask, normalizedPos: normalizedOffset),
+                    to: target.peerID
+                )
+            } else {
+                fastNetwork.send(
+                    .enterRemote(returnEdge: edge.opposite, normalizedPos: normalizedOffset),
+                    to: target.peerID
+                )
+            }
+            fastNetwork.setActiveHIDTargetPeerID(target.peerID)
+            fastRouting.markFastCross(to: target.peerID)
+            return true
+        }
+        self.networkManager.onFastHIDMessage = { message, senderPeerID in
+            if let expected = fastRouting.getActiveControllerPeerID(), expected != senderPeerID {
                 return
             }
             fastInjector.handle(message)
+        }
+        self.networkManager.onFastSessionControl = { message, senderPeerID in
+            switch message {
+            case .enterRemote(let returnEdge, let normalizedPos):
+                guard let plat = fastRouting.prepareFastIncoming(fromPeer: senderPeerID) else { return }
+                fastInjector.remotePlatform = plat
+                fastCapture.setBeingControlledByRemote(true)
+                fastInjector.beginRemoteSession(
+                    returnEdge: returnEdge,
+                    exitEdgesMask: returnEdge.bitMask,
+                    isMultiProtocol: false,
+                    normalizedOffset: normalizedPos
+                )
+
+            case .enterRemoteMulti(let returnEdge, let exitEdgesMask, let normalizedPos):
+                guard let plat = fastRouting.prepareFastIncoming(fromPeer: senderPeerID) else { return }
+                fastInjector.remotePlatform = plat
+                fastCapture.setBeingControlledByRemote(true)
+                fastInjector.beginRemoteSession(
+                    returnEdge: returnEdge,
+                    exitEdgesMask: exitEdgesMask,
+                    isMultiProtocol: true,
+                    normalizedOffset: normalizedPos
+                )
+
+            case .leaveRemote:
+                if fastRouting.isActiveController(senderPeerID) {
+                    fastRouting.clearFastIncomingIfMatches(senderPeerID)
+                    fastCapture.setBeingControlledByRemote(false)
+                    fastInjector.endRemoteSession()
+                }
+
+            case .leaveRemoteEdge(let exitEdge, let normalizedPos):
+                if fastRouting.isActiveController(senderPeerID) {
+                    fastRouting.clearFastIncomingIfMatches(senderPeerID)
+                    fastCapture.setBeingControlledByRemote(false)
+                    fastInjector.endRemoteSession()
+                } else if let nextTarget = fastRouting.prepareFastRelay(fromPeer: senderPeerID, exitEdge: exitEdge) {
+                    if nextTarget.protocolVersion >= 2 {
+                        fastNetwork.send(
+                            .enterRemoteMulti(returnEdge: exitEdge.opposite, exitEdgesMask: nextTarget.exitEdgesMask, normalizedPos: normalizedPos),
+                            to: nextTarget.peerID
+                        )
+                    } else {
+                        fastNetwork.send(
+                            .enterRemote(returnEdge: exitEdge.opposite, normalizedPos: normalizedPos),
+                            to: nextTarget.peerID
+                        )
+                    }
+                    fastNetwork.setActiveHIDTargetPeerID(nextTarget.peerID)
+                }
+
+            default:
+                break
+            }
         }
 
         self.networkManager.setPeerBulkProducer { [weak self] peerID in
@@ -295,14 +513,14 @@ public final class AppCoordinator: ObservableObject {
         syncInputCaptureLocalEdges()
     }
 
-    private let fastControllerBox = FastControllerBox()
+    private let fastRoutingState = FastRoutingState()
 
     private nonisolated func activeControllerPeerIDForFastPath() -> String? {
-        fastControllerBox.get()
+        fastRoutingState.getActiveControllerPeerID()
     }
 
     private nonisolated func setFastControllerPeerID(_ peerID: String?) {
-        fastControllerBox.set(peerID)
+        fastRoutingState.setActiveControllerPeerID(peerID)
     }
 
     deinit {
@@ -334,6 +552,7 @@ public final class AppCoordinator: ObservableObject {
         hasScreenCapturePermission = ScreenCapturer.hasScreenCapturePermission()
         let trusted = InputCapture.hasAccessibilityPermission()
         hasAccessibilityPermission = trusted
+        fastRoutingState.setAccessibility(trusted)
         if trusted {
             isEventTapActive = inputCapture.startIfPermitted()
         } else {
@@ -614,6 +833,7 @@ public final class AppCoordinator: ObservableObject {
         if case .controllingPeer = kvmRole {
             let target = activeControlledPeerID ?? connectedPeers.first?.deviceID
             activeControlledPeerID = nil
+            fastRoutingState.setActiveControlledPeerID(nil)
             networkManager.setActiveHIDTargetPeerID(nil)
             inputCapture.setControllingRemote(false)
             if let target {
@@ -653,6 +873,45 @@ public final class AppCoordinator: ObservableObject {
             mask = edgeTowardsPeer.bitMask
         }
         inputCapture.activeLocalEdgesMask = mask
+
+        var edgeTargets: [ScreenEdge: FastPeerTarget] = [:]
+        for edge in ScreenEdge.allCases where (mask & edge.bitMask) != 0 {
+            if let peer = peerForEdge(edge) {
+                let targetMask = layoutGrid.exitEdgesMask(for: peer.deviceID, activeIDs: activeIDs)
+                edgeTargets[edge] = FastPeerTarget(
+                    peerID: peer.deviceID,
+                    protocolVersion: peer.protocolVersion,
+                    exitEdgesMask: targetMask
+                )
+            }
+        }
+        var peerPlatforms: [String: PeerPlatform] = [:]
+        var relayNeighbors: [String: [ScreenEdge: FastPeerTarget]] = [:]
+        for peer in connectedPeers {
+            peerPlatforms[peer.deviceID] = peer.platform
+            var peerRelays: [ScreenEdge: FastPeerTarget] = [:]
+            for edge in ScreenEdge.allCases {
+                if let nextNode = layoutGrid.neighbor(of: peer.deviceID, towards: edge),
+                   nextNode.id != LayoutGridConfiguration.localNodeID,
+                   nextNode.id != peer.deviceID,
+                   let nextPeer = connectedPeers.first(where: { $0.deviceID == nextNode.id }) {
+                    let nextMask = layoutGrid.exitEdgesMask(for: nextPeer.deviceID, activeIDs: activeIDs)
+                    peerRelays[edge] = FastPeerTarget(
+                        peerID: nextPeer.deviceID,
+                        protocolVersion: nextPeer.protocolVersion,
+                        exitEdgesMask: nextMask
+                    )
+                }
+            }
+            if !peerRelays.isEmpty {
+                relayNeighbors[peer.deviceID] = peerRelays
+            }
+        }
+        fastRoutingState.updateSnapshot(
+            edgeTargets: edgeTargets,
+            peerPlatforms: peerPlatforms,
+            relayNeighbors: relayNeighbors
+        )
     }
 
     private func persistLayoutGrid() {
@@ -707,7 +966,7 @@ public final class AppCoordinator: ObservableObject {
         edgeDropPanel.hidePanel()
         activeControlledPeerID = nil
         activeControllerPeerID = nil
-        setFastControllerPeerID(nil)
+        fastRoutingState.resetAllControlState()
         networkManager.setActiveHIDTargetPeerID(nil)
         screenshotManager.isConnectedToPeer = false
         kvmRole = .idle
@@ -866,15 +1125,16 @@ extension AppCoordinator: NetworkManagerDelegate {
 
         case .leaveRemote(let normalizedPos):
             if case .controllingPeer = kvmRole {
-                let bounds = displayGeometry.unionDisplayBounds
                 let backEdge = returnLocalEdgeForPeer(peerID)
+                let bounds = displayGeometry.edgeBounds(for: backEdge)
                 let returnPoint = ScreenGeometry.entryPoint(
                     on: backEdge,
                     normalizedOffset: normalizedPos,
                     bounds: bounds,
-                    inset: 16.0
+                    inset: 6.0
                 )
                 activeControlledPeerID = nil
+                fastRoutingState.setActiveControlledPeerID(nil)
                 networkManager.setActiveHIDTargetPeerID(nil)
                 inputCapture.setControllingRemote(false, returnPoint: returnPoint)
                 kvmRole = .idle
@@ -888,12 +1148,20 @@ extension AppCoordinator: NetworkManagerDelegate {
 
         case .leaveRemoteEdge(let exitEdge, let normalizedPos):
             if case .controllingPeer = kvmRole {
+                if let fastNextID = fastRoutingState.consumeFastRelay(fromPeer: peerID, exitEdge: exitEdge),
+                   let nextPeer = connectedPeers.first(where: { $0.deviceID == fastNextID }) {
+                    activeControlledPeerID = nextPeer.deviceID
+                    kvmRole = .controllingPeer(peerName: nextPeer.deviceName)
+                    return
+                }
+
                 // 检查 A 在 exitEdge 方向的邻居 B：若是另一台在线设备则无缝接力，否则切回本机
                 if let nextNode = layoutGrid.neighbor(of: peerID, towards: exitEdge),
                    nextNode.id != LayoutGridConfiguration.localNodeID,
                    nextNode.id != peerID,
                    let nextPeer = connectedPeers.first(where: { $0.deviceID == nextNode.id }) {
                     activeControlledPeerID = nextPeer.deviceID
+                    fastRoutingState.setActiveControlledPeerID(nextPeer.deviceID)
                     networkManager.setActiveHIDTargetPeerID(nextPeer.deviceID)
                     kvmRole = .controllingPeer(peerName: nextPeer.deviceName)
                     let mask = layoutGrid.exitEdgesMask(for: nextPeer.deviceID, activeIDs: connectedIDSet())
@@ -911,15 +1179,16 @@ extension AppCoordinator: NetworkManagerDelegate {
                     return
                 }
 
-                let bounds = displayGeometry.unionDisplayBounds
                 let backEdge = returnLocalEdgeForPeer(peerID)
+                let bounds = displayGeometry.edgeBounds(for: backEdge)
                 let returnPoint = ScreenGeometry.entryPoint(
                     on: backEdge,
                     normalizedOffset: normalizedPos,
                     bounds: bounds,
-                    inset: 16.0
+                    inset: 6.0
                 )
                 activeControlledPeerID = nil
+                fastRoutingState.setActiveControlledPeerID(nil)
                 networkManager.setActiveHIDTargetPeerID(nil)
                 inputCapture.setControllingRemote(false, returnPoint: returnPoint)
                 kvmRole = .idle
@@ -975,7 +1244,12 @@ extension AppCoordinator: NetworkManagerDelegate {
     ) {
         let trusted = InputCapture.hasAccessibilityPermission()
         hasAccessibilityPermission = trusted
+        fastRoutingState.setAccessibility(trusted)
+        let didFastStart = fastRoutingState.consumeFastIncoming(peerID: peerID)
         guard trusted else {
+            fastRoutingState.clearFastIncomingIfMatches(peerID)
+            inputCapture.setBeingControlledByRemote(false)
+            inputInjector.endRemoteSession()
             networkManager.send(.leaveRemote(normalizedPos: normalizedPos), to: peerID)
             lastStatusNotice = "收到来自「\(senderName)」的跨屏控制请求，但本机尚未开启「辅助功能」权限！请前往系统设置开启"
             if !hasPromptedAccessibilityOnRemoteRequest {
@@ -984,20 +1258,23 @@ extension AppCoordinator: NetworkManagerDelegate {
             }
             return
         }
-        inputInjector.remotePlatform = senderPeer?.platform ?? .macos
         activeControlledPeerID = nil
+        fastRoutingState.setActiveControlledPeerID(nil)
         activeControllerPeerID = peerID
         setFastControllerPeerID(peerID)
         networkManager.setActiveHIDTargetPeerID(nil)
         inputCapture.setControllingRemote(false)
-        inputCapture.setBeingControlledByRemote(true)
         edgeDropPanel.hidePanel()
-        inputInjector.beginRemoteSession(
-            returnEdge: returnEdge,
-            exitEdgesMask: exitEdgesMask,
-            isMultiProtocol: isMultiProtocol,
-            normalizedOffset: normalizedPos
-        )
+        if !didFastStart {
+            inputInjector.remotePlatform = senderPeer?.platform ?? .macos
+            inputCapture.setBeingControlledByRemote(true)
+            inputInjector.beginRemoteSession(
+                returnEdge: returnEdge,
+                exitEdgesMask: exitEdgesMask,
+                isMultiProtocol: isMultiProtocol,
+                normalizedOffset: normalizedPos
+            )
+        }
         kvmRole = .controlledByPeer(peerName: senderName)
     }
 
@@ -1037,25 +1314,32 @@ extension AppCoordinator: FileTransferTransport {
 extension AppCoordinator: InputCaptureDelegate {
     public func inputCaptureDidCrossToRemote(edge: ScreenEdge, normalizedOffset: Double) {
         guard let targetPeer = peerForEdge(edge) else {
+            fastRoutingState.clearFastCross()
             inputCapture.setControllingRemote(false)
             return
         }
+        let alreadySentOnTap = fastRoutingState.consumeFastCross(peerID: targetPeer.deviceID)
         activeControlledPeerID = targetPeer.deviceID
-        networkManager.setActiveHIDTargetPeerID(targetPeer.deviceID)
+        fastRoutingState.setActiveControlledPeerID(targetPeer.deviceID)
+        if !alreadySentOnTap {
+            networkManager.setActiveHIDTargetPeerID(targetPeer.deviceID)
+        }
         inputCapture.setControllingRemote(true)
         kvmRole = .controllingPeer(peerName: targetPeer.deviceName)
 
-        let mask = layoutGrid.exitEdgesMask(for: targetPeer.deviceID, activeIDs: connectedIDSet())
-        if targetPeer.protocolVersion >= 2 {
-            networkManager.send(
-                .enterRemoteMulti(returnEdge: edge.opposite, exitEdgesMask: mask, normalizedPos: normalizedOffset),
-                to: targetPeer.deviceID
-            )
-        } else {
-            networkManager.send(
-                .enterRemote(returnEdge: edge.opposite, normalizedPos: normalizedOffset),
-                to: targetPeer.deviceID
-            )
+        if !alreadySentOnTap {
+            let mask = layoutGrid.exitEdgesMask(for: targetPeer.deviceID, activeIDs: connectedIDSet())
+            if targetPeer.protocolVersion >= 2 {
+                networkManager.send(
+                    .enterRemoteMulti(returnEdge: edge.opposite, exitEdgesMask: mask, normalizedPos: normalizedOffset),
+                    to: targetPeer.deviceID
+                )
+            } else {
+                networkManager.send(
+                    .enterRemote(returnEdge: edge.opposite, normalizedPos: normalizedOffset),
+                    to: targetPeer.deviceID
+                )
+            }
         }
         pushClipboardIfChanged()
     }

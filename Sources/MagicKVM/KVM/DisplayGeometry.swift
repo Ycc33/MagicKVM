@@ -109,6 +109,30 @@ public final class DisplayGeometry: @unchecked Sendable {
         }
     }
 
+    /// 返回紧贴总桌面指定方向极值边缘的活跃显示器并集（确保多屏异形排列时入口/出口落在真实可见屏幕上）
+    public func edgeBounds(for edge: ScreenEdge) -> CGRect {
+        let (boundsList, union, main) = lock.withLock { (_activeDisplayBounds, _unionDisplayBounds, _mainDisplayBounds) }
+        guard !boundsList.isEmpty, !union.isNull, union.width > 0, union.height > 0 else {
+            return main
+        }
+        let matching = boundsList.filter { rect in
+            switch edge {
+            case .left:
+                return abs(rect.minX - union.minX) <= 2.0
+            case .right:
+                return abs(rect.maxX - union.maxX) <= 2.0
+            case .top:
+                return abs(rect.minY - union.minY) <= 2.0
+            case .bottom:
+                return abs(rect.maxY - union.maxY) <= 2.0
+            }
+        }
+        let combined = matching.reduce(CGRect.null) { partial, next in
+            partial.union(next)
+        }
+        return (!combined.isNull && combined.width > 0 && combined.height > 0) ? combined : union
+    }
+
     /// 将点钳制在活跃显示器集合内（优先保留当前所在屏幕或最近屏幕）
     public func clampToActiveDisplays(_ point: CGPoint) -> CGPoint {
         let (boundsList, main) = lock.withLock { (_activeDisplayBounds, _mainDisplayBounds) }

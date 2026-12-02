@@ -82,12 +82,12 @@ public final class InputInjector: @unchecked Sendable {
             self.returnEdge = returnEdge
             self.exitEdgesMask = (exitEdgesMask ?? returnEdge.bitMask) | returnEdge.bitMask
             self.isMultiProtocol = isMultiProtocol
-            let bounds = self.displayGeometry.unionDisplayBounds
+            let bounds = self.displayGeometry.edgeBounds(for: returnEdge)
             let startPoint = ScreenGeometry.entryPoint(
                 on: returnEdge,
                 normalizedOffset: normalizedOffset,
                 bounds: bounds,
-                inset: 16.0
+                inset: 6.0
             )
             self.cursorPoint = self.displayGeometry.clampToActiveDisplays(startPoint)
 
@@ -102,6 +102,8 @@ public final class InputInjector: @unchecked Sendable {
                 mouseCursorPosition: self.cursorPoint,
                 mouseButton: .left
             ) {
+                moveEvent.setDoubleValueField(.mouseEventDeltaX, value: 0)
+                moveEvent.setDoubleValueField(.mouseEventDeltaY, value: 0)
                 self.post(moveEvent)
             }
         }
@@ -212,17 +214,17 @@ public final class InputInjector: @unchecked Sendable {
 
     private func applyMouseMoveOnQueue(dx: Double, dy: Double) {
         let candidate = CGPoint(x: cursorPoint.x + dx, y: cursorPoint.y + dy)
-        let unionBounds = displayGeometry.unionDisplayBounds
 
         // 仅当未按住鼠标拖拽时才允许穿越置位边缘切出（返回控制端或接力下一台设备）
         if pressedButtons.isEmpty {
             var hitEdge: ScreenEdge?
             var hitNormalized: Double = 0.5
             for edge in ScreenEdge.allCases where (exitEdgesMask & edge.bitMask) != 0 {
+                let bounds = displayGeometry.edgeBounds(for: edge)
                 if let normalized = ScreenGeometry.checkEdgeCrossing(
                     point: candidate,
                     delta: CGVector(dx: dx, dy: dy),
-                    bounds: unionBounds,
+                    bounds: bounds,
                     activeEdge: edge,
                     tolerance: 1.0
                 ) {
