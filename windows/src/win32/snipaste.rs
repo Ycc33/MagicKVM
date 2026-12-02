@@ -16,15 +16,15 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, LWA_ALPHA,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, HTCAPTION,
+    EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
+    SWP_NOMOVE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_BORDER, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, HTCAPTION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus};
 
@@ -114,6 +114,9 @@ struct SnipOverlayState {
     orig_bgra: Vec<u8>,
     dim_bgra: Vec<u8>,
     selection: Option<RECT>,
+    detected_windows: Vec<RECT>,
+    hovered_window: Option<RECT>,
+    pending_window_candidate: Option<RECT>,
     drag_mode: DragMode,
     hover_x: i32,
     hover_y: i32,
@@ -173,6 +176,10 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
+    let init_hx = (pt.x - vx).clamp(0, w - 1);
+    let init_hy = (pt.y - vy).clamp(0, h - 1);
+    let detected_windows = unsafe { enumerate_visible_windows(vx, vy, w, h) };
+    let hovered_window = hit_detected_window(&detected_windows, w, h, init_hx, init_hy);
 
     let state = Box::new(SnipOverlayState {
         bounds,
@@ -181,9 +188,12 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         orig_bgra,
         dim_bgra,
         selection: None,
+        detected_windows,
+        hovered_window,
+        pending_window_candidate: None,
         drag_mode: DragMode::None,
-        hover_x: (pt.x - vx).clamp(0, w - 1),
-        hover_y: (pt.y - vy).clamp(0, h - 1),
+        hover_x: init_hx,
+        hover_y: init_hy,
         active_tool: WinTool::Select,
         color_idx: 0,
         width_idx: 1,
@@ -477,6 +487,18 @@ unsafe extern "system" fn snip_wnd_proc(
                             rebuild_toolbar_layout(st, sel);
                         }
                         true
+                    } else if st.selection.is_some() {
+                        st.selection = None;
+                        st.annotations.clear();
+                        st.undo_history.clear();
+                        st.redo_history.clear();
+                        st.draft = None;
+                        st.toolbar_items.clear();
+                        st.toolbar_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                        st.secondary_rect = None;
+                        st.pending_window_candidate = None;
+                        st.hovered_window = hit_detected_window(&st.detected_windows, st.w, st.h, st.hover_x, st.hover_y);
+                        true
                     } else {
                         false
                     }
@@ -541,8 +563,18 @@ fn on_snip_mouse_move(st: &mut SnipOverlayState, raw_x: i32, raw_y: i32) {
     st.hover_y = y;
 
     match st.drag_mode {
-        DragMode::None => {}
+        DragMode::None => {
+            if st.selection.is_none() {
+                st.hovered_window = hit_detected_window(&st.detected_windows, st.w, st.h, x, y);
+            }
+        }
         DragMode::Creating { ax, ay } => {
+            if st.pending_window_candidate.is_some() {
+                if (x - ax).abs().max((y - ay).abs()) < 4 {
+                    return;
+                }
+                st.pending_window_candidate = None;
+            }
             st.selection = Some(norm_rect(ax, ay, x, y));
         }
         DragMode::Moving { lx, ly } => {
@@ -595,12 +627,12 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
         }
     }
 
-    // 2. 没有选区时新建选区
+    // 2. 没有选区时先记录悬停捕获的窗口候选，拖动 >= 4px 后切为自由框选
     let Some(sel) = st.selection else {
         st.toolbar_items.clear();
         st.toolbar_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        st.pending_window_candidate = hit_detected_window(&st.detected_windows, st.w, st.h, x, y);
         st.drag_mode = DragMode::Creating { ax: x, ay: y };
-        st.selection = Some(RECT { left: x, top: y, right: x, bottom: y });
         SetCapture(hwnd);
         let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         return None;
@@ -609,16 +641,19 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
     // 3. 检查 8 手柄
     if let Some(h_idx) = hit_test_handle(sel, x, y) {
         st.toolbar_items.clear();
+        st.pending_window_candidate = None;
         st.drag_mode = DragMode::Resizing { handle: h_idx };
         SetCapture(hwnd);
         return None;
     }
 
-    // 4. 选区外重新框选
+    // 4. 选区外重新探测窗口或自由框选
     if !point_in_rect(&sel, x, y) && st.annotations.is_empty() && st.active_tool == WinTool::Select {
         st.toolbar_items.clear();
+        st.secondary_rect = None;
+        st.selection = None;
+        st.pending_window_candidate = hit_detected_window(&st.detected_windows, st.w, st.h, x, y);
         st.drag_mode = DragMode::Creating { ax: x, ay: y };
-        st.selection = Some(RECT { left: x, top: y, right: x, bottom: y });
         SetCapture(hwnd);
         let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
         return None;
@@ -662,7 +697,24 @@ unsafe fn on_snip_lbutton_down(hwnd: HWND, x: i32, y: i32) -> Option<ToolbarActi
 
 fn on_snip_lbutton_up(st: &mut SnipOverlayState) {
     match st.drag_mode {
-        DragMode::Creating { .. } | DragMode::Moving { .. } | DragMode::Resizing { .. } => {
+        DragMode::Creating { .. } => {
+            if let Some(cand) = st.pending_window_candidate.take() {
+                if cand.right - cand.left >= 6 && cand.bottom - cand.top >= 6 {
+                    st.selection = Some(cand);
+                    st.hovered_window = None;
+                    rebuild_toolbar_layout(st, cand);
+                }
+            } else if let Some(sel) = st.selection {
+                if sel.right - sel.left >= 6 && sel.bottom - sel.top >= 6 {
+                    rebuild_toolbar_layout(st, sel);
+                } else {
+                    st.selection = None;
+                    st.toolbar_items.clear();
+                    st.secondary_rect = None;
+                }
+            }
+        }
+        DragMode::Moving { .. } | DragMode::Resizing { .. } => {
             if let Some(sel) = st.selection {
                 if sel.right - sel.left >= 6 && sel.bottom - sel.top >= 6 {
                     rebuild_toolbar_layout(st, sel);
@@ -902,6 +954,37 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
             }
         }
     } else {
+        if let Some(hw) = st.hovered_window {
+            let hww = (hw.right - hw.left).max(0);
+            let hwh = (hw.bottom - hw.top).max(0);
+            if hww > 0 && hwh > 0 {
+                let src_top = st.h - hw.bottom;
+                StretchDIBits(
+                    mem_dc,
+                    hw.left,
+                    hw.top,
+                    hww,
+                    hwh,
+                    hw.left,
+                    src_top,
+                    hww,
+                    hwh,
+                    st.orig_bgra.as_ptr() as *const _,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                let pen = CreatePen(PS_SOLID as i32, 2, 0x00F7_8020);
+                let old_pen = SelectObject(mem_dc, pen as _);
+                let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(5);
+                let old_brush = SelectObject(mem_dc, null_brush);
+                Rectangle(mem_dc, hw.left, hw.top, hw.right, hw.bottom);
+                SelectObject(mem_dc, old_brush);
+                SelectObject(mem_dc, old_pen);
+                let _ = DeleteObject(pen as _);
+                draw_badge(mem_dc, hw, st.w, st.h);
+            }
+        }
         draw_crosshair(mem_dc, st.hover_x, st.hover_y, st.w, st.h);
         draw_magnifier(mem_dc, st);
     }
@@ -2035,4 +2118,68 @@ unsafe fn draw_ui_text(hdc: HDC, text: &str, mut rc: RECT, color: u32, height: i
 
 fn to_w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct EnumWindowsCtx {
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    rects: Vec<RECT>,
+}
+
+unsafe extern "system" fn enum_visible_win_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut EnumWindowsCtx);
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return 1;
+    }
+    let ex_style = GetWindowLongPtrW(hwnd, -20); // GWL_EXSTYLE
+    if (ex_style & 0x0000_0020) != 0 {
+        // 跳过 WS_EX_TRANSPARENT 穿透悬浮层
+        return 1;
+    }
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if GetWindowRect(hwnd, &mut r) == 0 {
+        return 1;
+    }
+    let left = (r.left - ctx.vx).clamp(0, ctx.vw);
+    let top = (r.top - ctx.vy).clamp(0, ctx.vh);
+    let right = (r.right - ctx.vx).clamp(0, ctx.vw);
+    let bottom = (r.bottom - ctx.vy).clamp(0, ctx.vh);
+    if right - left >= 24 && bottom - top >= 24 {
+        let local = RECT { left, top, right, bottom };
+        let is_dup = ctx
+            .rects
+            .last()
+            .map(|p| p.left == local.left && p.top == local.top && p.right == local.right && p.bottom == local.bottom)
+            .unwrap_or(false);
+        if !is_dup {
+            ctx.rects.push(local);
+        }
+    }
+    1
+}
+
+unsafe fn enumerate_visible_windows(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<RECT> {
+    let mut ctx = EnumWindowsCtx {
+        vx,
+        vy,
+        vw,
+        vh,
+        rects: Vec::new(),
+    };
+    let _ = EnumWindows(Some(enum_visible_win_proc), (&mut ctx as *mut EnumWindowsCtx) as LPARAM);
+    ctx.rects
+}
+
+fn hit_detected_window(windows: &[RECT], w: i32, h: i32, x: i32, y: i32) -> Option<RECT> {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return None;
+    }
+    for r in windows {
+        if point_in_rect(r, x, y) {
+            return Some(*r);
+        }
+    }
+    Some(RECT { left: 0, top: 0, right: w, bottom: h })
 }

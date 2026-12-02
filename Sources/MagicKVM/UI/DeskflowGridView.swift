@@ -61,14 +61,14 @@ public struct DeskflowGridView: View {
     // MARK: - 1. 计算机（5×3 Deskflow 网格布局器）
 
     private var computersConfigSection: some View {
-        VStack(spacing: 12) {
-            // 主布局画布框（仿图 2 深色容器）
-            VStack(spacing: 12) {
+        VStack(spacing: 10) {
+            // 主布局画布框
+            VStack(spacing: 10) {
                 // 顶栏：左侧垃圾桶拖放框 | 中央说明文字 | 右侧新显示器拖放源
                 HStack(alignment: .center) {
                     trashDropBox
                     Spacer()
-                    VStack(spacing: 4) {
+                    VStack(spacing: 3) {
                         Text("通过将计算机显示器拖动到所需位置来配置布局。")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white.opacity(0.92))
@@ -118,7 +118,7 @@ public struct DeskflowGridView: View {
                         .foregroundStyle(.white.opacity(0.68))
                 }
             }
-            .padding(14)
+            .padding(11)
             .background(Color(red: 0.145, green: 0.145, blue: 0.157), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
@@ -131,15 +131,15 @@ public struct DeskflowGridView: View {
     }
 
     private var trashDropBox: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             Image(systemName: "trash")
-                .font(.system(size: 24, weight: .regular))
+                .font(.system(size: 20, weight: .regular))
                 .foregroundStyle(isTrashTargeted ? .red : .white.opacity(0.75))
             Text("拖至此移除")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.55))
         }
-        .frame(width: 68, height: 64)
+        .frame(width: 64, height: 54)
         .background(isTrashTargeted ? Color.red.opacity(0.22) : Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 6))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
@@ -164,13 +164,13 @@ public struct DeskflowGridView: View {
                 )
             }
         } label: {
-            VStack(spacing: 4) {
-                DeskflowMonitorIcon(seed: 3, isOnline: false, isLocal: false, size: 36)
+            VStack(spacing: 3) {
+                DeskflowMonitorIcon(seed: 3, isOnline: false, isLocal: false, size: 32)
                 Text("新增屏幕")
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.70))
             }
-            .frame(width: 68, height: 64)
+            .frame(width: 64, height: 54)
             .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 6))
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
@@ -212,7 +212,7 @@ public struct DeskflowGridView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 110)
+        .frame(height: 92)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             if let node {
@@ -258,7 +258,7 @@ public struct DeskflowGridView: View {
                     seed: abs(node.id.hashValue),
                     isOnline: connected,
                     isLocal: isLocal,
-                    size: 56
+                    size: 46
                 )
                 Circle()
                     .fill(connected ? Color.green : Color.gray.opacity(0.6))
