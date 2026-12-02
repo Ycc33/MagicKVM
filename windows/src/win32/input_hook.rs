@@ -229,13 +229,15 @@ impl InputCapture {
                         let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
                             park_hwnd,
                             windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
-                            px - 2,
-                            py - 2,
-                            4,
-                            4,
+                            px - 8,
+                            py - 8,
+                            16,
+                            16,
                             windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
                         );
                         let _ = ShowWindow(park_hwnd, SW_SHOWNOACTIVATE);
+                        // 显示透明停靠窗后重设光标位置，强制 Windows 派发 WM_SETCURSOR 隐藏硬件光标
+                        let _ = SetCursorPos(px, py);
                     } else {
                         let _ = ShowWindow(park_hwnd, SW_HIDE);
                     }
