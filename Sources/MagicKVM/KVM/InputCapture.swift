@@ -135,6 +135,10 @@ public final class InputCapture: @unchecked Sendable {
     private var _isParkedAtCenter: Bool = false
     private var _alreadyWarpedOnTap: Bool = false
     private var _remoteButtonMask: UInt8 = 0
+    private var _hasActiveDropPanel: Bool = false
+    private var _isDragInspectScheduled: Bool = false
+    private var _didTriggerDragInspect: Bool = false
+    private var _pendingDragPoint: CGPoint = .zero
     private var _onDirectHIDSend: (@Sendable (WireMessage) -> Void)?
     private var _onDirectCrossToRemote: (@Sendable (ScreenEdge, Double) -> Bool)?
 
@@ -490,8 +494,17 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        let (controlling, beingControlled) = stateLock.withLock {
-            (_isControllingRemote, _isBeingControlledByRemote)
+        let (controlling, beingControlled, connected, dropEnabled, edgesMask, tol, f1Enabled, cmdShiftEnabled) = stateLock.withLock {
+            (
+                _isControllingRemote,
+                _isBeingControlledByRemote,
+                _isConnected,
+                _isEdgeDropEnabled,
+                _activeLocalEdgesMask,
+                _edgeTolerance,
+                _isF1ScreenshotEnabled,
+                _isCmdShiftAScreenshotEnabled
+            )
         }
 
         if controlling {
@@ -510,15 +523,32 @@ public final class InputCapture: @unchecked Sendable {
             }
             return Unmanaged.passUnretained(event)
         } else {
-            return handleLocalModeEvent(type: type, event: event)
+            return handleLocalModeEvent(
+                type: type,
+                event: event,
+                connected: connected,
+                dropEnabled: dropEnabled,
+                edgesMask: edgesMask,
+                tol: tol,
+                f1Enabled: f1Enabled,
+                cmdShiftEnabled: cmdShiftEnabled
+            )
         }
     }
 
-    private func handleLocalModeEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func handleLocalModeEvent(
+        type: CGEventType,
+        event: CGEvent,
+        connected: Bool,
+        dropEnabled: Bool,
+        edgesMask: UInt8,
+        tol: CGFloat,
+        f1Enabled: Bool,
+        cmdShiftEnabled: Bool
+    ) -> Unmanaged<CGEvent>? {
         if type == .keyDown {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            let (f1Enabled, cmdShiftEnabled) = stateLock.withLock { (_isF1ScreenshotEnabled, _isCmdShiftAScreenshotEnabled) }
             let isCtrlOptA = keyCode == 0
                 && flags.contains(.maskControl)
                 && flags.contains(.maskAlternate)
@@ -540,30 +570,65 @@ public final class InputCapture: @unchecked Sendable {
                 }
                 return nil
             }
+            return Unmanaged.passUnretained(event)
         }
 
-        let (connected, dropEnabled, edgesMask, tol) = stateLock.withLock {
-            (_isConnected, _isEdgeDropEnabled, _activeLocalEdgesMask, _edgeTolerance)
-        }
         guard connected else { return Unmanaged.passUnretained(event) }
 
         switch type {
         case .leftMouseDragged:
-            if dropEnabled {
+            if dropEnabled && edgesMask != 0 {
                 let loc = event.location
-                Task { @MainActor [weak self] in
-                    self?.inspectFileDragAtCurrentPoint(loc)
+                let unionBounds = displayGeometry.unionDisplayBounds
+                var nearAnyActiveEdge = false
+                for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
+                    if ScreenGeometry.isNearEdge(
+                        point: loc,
+                        bounds: unionBounds,
+                        edge: edge,
+                        threshold: Self.edgeHideThreshold
+                    ) {
+                        nearAnyActiveEdge = true
+                        break
+                    }
+                }
+                let shouldSchedule = stateLock.withLock { () -> Bool in
+                    guard nearAnyActiveEdge || _hasActiveDropPanel else {
+                        return false
+                    }
+                    _pendingDragPoint = loc
+                    _didTriggerDragInspect = true
+                    if _isDragInspectScheduled {
+                        return false
+                    }
+                    _isDragInspectScheduled = true
+                    return true
+                }
+                if shouldSchedule {
+                    Task { @MainActor [weak self] in
+                        self?.drainPendingFileDragInspection()
+                    }
                 }
             }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp:
             if dropEnabled {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.isDraggingLocalFiles || self.activeDropEdge != nil {
-                        self.resetDragState()
-                        self.delegate?.inputCaptureDidEndFileDrag(self)
+                let needsReset = stateLock.withLock { () -> Bool in
+                    guard _hasActiveDropPanel || _didTriggerDragInspect else {
+                        return false
+                    }
+                    _didTriggerDragInspect = false
+                    _isDragInspectScheduled = false
+                    return true
+                }
+                if needsReset {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if self.isDraggingLocalFiles || self.activeDropEdge != nil {
+                            self.resetDragState()
+                            self.delegate?.inputCaptureDidEndFileDrag(self)
+                        }
                     }
                 }
             }
@@ -818,6 +883,19 @@ public final class InputCapture: @unchecked Sendable {
     // MARK: - 拖拽文件检测与边缘热区触发（仅主线程调用）
 
     @MainActor
+    private func drainPendingFileDragInspection() {
+        let point = stateLock.withLock { () -> CGPoint in
+            _isDragInspectScheduled = false
+            return _pendingDragPoint
+        }
+        inspectFileDragAtCurrentPoint(point)
+        let panelActive = activeDropEdge != nil
+        stateLock.withLock {
+            _hasActiveDropPanel = panelActive
+        }
+    }
+
+    @MainActor
     private func inspectFileDragAtCurrentPoint(_ point: CGPoint) {
         guard isConnected, isEdgeDropEnabled, !isControllingRemote else { return }
         let dragPasteboard = NSPasteboard(name: .drag)
@@ -864,6 +942,11 @@ public final class InputCapture: @unchecked Sendable {
     @MainActor
     private func resetDragState() {
         isDraggingLocalFiles = false
+        stateLock.withLock {
+            _hasActiveDropPanel = false
+            _isDragInspectScheduled = false
+            _didTriggerDragInspect = false
+        }
         if activeDropEdge != nil {
             activeDropEdge = nil
             delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, isNearEdge: false)

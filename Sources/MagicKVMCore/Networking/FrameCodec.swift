@@ -48,16 +48,18 @@ public final class FrameCodec {
         return out
     }
 
-    /// 喂入新收到的 TCP 字节流，返回所有已完整解析出的帧
+    /// 喂入新收到的 TCP 字节流，返回所有已完整解析出的帧（读游标推进 + 单次残余压缩，避免循环 removeFirst 产生 O(N^2) 拷贝）
     public func append(_ data: Data) throws -> [RawFrame] {
         if !data.isEmpty {
             buffer.append(data)
         }
         var frames: [RawFrame] = []
+        var readOffset = 0
 
-        while buffer.count >= Self.headerSize {
+        while buffer.count - readOffset >= Self.headerSize {
+            let headerStart = buffer.startIndex + readOffset
             let bodyLength = Int(
-                buffer.prefix(Self.headerSize).withUnsafeBytes {
+                buffer[headerStart..<(headerStart + Self.headerSize)].withUnsafeBytes {
                     $0.loadUnaligned(as: UInt32.self).bigEndian
                 }
             )
@@ -68,22 +70,30 @@ public final class FrameCodec {
             }
 
             let totalFrameLength = Self.headerSize + bodyLength
-            guard buffer.count >= totalFrameLength else {
+            guard buffer.count - readOffset >= totalFrameLength else {
                 break
             }
 
-            let channelByte = buffer[buffer.startIndex + Self.headerSize]
+            let channelByte = buffer[headerStart + Self.headerSize]
             guard let channel = FrameChannel(rawValue: channelByte) else {
                 buffer.removeAll()
                 throw FrameCodecError.invalidChannel(channelByte)
             }
 
-            let payloadStart = buffer.startIndex + Self.headerSize + 1
-            let payloadEnd = buffer.startIndex + totalFrameLength
+            let payloadStart = headerStart + Self.headerSize + 1
+            let payloadEnd = headerStart + totalFrameLength
             let payload = Data(buffer[payloadStart..<payloadEnd])
 
             frames.append(RawFrame(channel: channel, payload: payload))
-            buffer.removeFirst(totalFrameLength)
+            readOffset += totalFrameLength
+        }
+
+        if readOffset > 0 {
+            if readOffset == buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+            } else {
+                buffer.removeFirst(readOffset)
+            }
         }
 
         return frames

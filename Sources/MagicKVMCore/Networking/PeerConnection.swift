@@ -25,8 +25,9 @@ public final class PeerConnection: @unchecked Sendable {
 
     private var eventHandler: (@Sendable (PeerConnectionEvent) -> Void)?
 
-    // 发送队列（仅在 queue 上访问）
+    // 发送队列与复用缓冲（仅在 queue 上访问）
     private var highPriorityQueue: [WireMessage] = []
+    private var sendBatchBuffer = Data()
     private var bulkProducer: (() -> WireMessage?)?
     private var isSending = false
     private var isClosed = false
@@ -240,7 +241,7 @@ public final class PeerConnection: @unchecked Sendable {
     private func drainSendQueue() {
         guard !isClosed, !isSending else { return }
 
-        var batchData = Data()
+        sendBatchBuffer.removeAll(keepingCapacity: true)
         if !highPriorityQueue.isEmpty {
             // 将积压的高优控制帧一次性加密合并写，彻底避免逐帧回调往返延迟
             let messages = highPriorityQueue
@@ -248,7 +249,7 @@ public final class PeerConnection: @unchecked Sendable {
             do {
                 for msg in messages {
                     let packet = try encodeAndPack(msg)
-                    batchData.append(packet)
+                    sendBatchBuffer.append(packet)
                 }
             } catch {
                 closeInternal(notifyClosed: false, errorMessage: "编码或加密发送失败: \(error.localizedDescription)")
@@ -256,7 +257,7 @@ public final class PeerConnection: @unchecked Sendable {
             }
         } else if hasCompletedCryptoHandshake, let bulkMsg = bulkProducer?() {
             do {
-                batchData = try encodeAndPack(bulkMsg)
+                sendBatchBuffer = try encodeAndPack(bulkMsg)
             } catch {
                 closeInternal(notifyClosed: false, errorMessage: "编码或加密发送失败: \(error.localizedDescription)")
                 return
@@ -265,8 +266,9 @@ public final class PeerConnection: @unchecked Sendable {
             return
         }
 
+        let outboundData = sendBatchBuffer
         isSending = true
-        connection.send(content: batchData, completion: .contentProcessed { [weak self] error in
+        connection.send(content: outboundData, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.isSending = false
             if let error {

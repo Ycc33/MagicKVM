@@ -191,6 +191,7 @@ impl PeerConnection {
             }
         };
 
+        let mut batch_bytes = Vec::with_capacity(64 * 1024);
         loop {
             let messages: Vec<WireMessage>;
             {
@@ -219,7 +220,7 @@ impl PeerConnection {
                 }
             }
 
-            let mut batch_bytes = Vec::new();
+            batch_bytes.clear();
             for msg in messages {
                 let encoded = match encode_wire_message(&msg) {
                     Ok(v) => v,

@@ -9,6 +9,11 @@ public final class DisplayGeometry: @unchecked Sendable {
     private var _mainDisplayBounds: CGRect = .zero
     private var _unionDisplayBounds: CGRect = .zero
     private var _activeDisplayBounds: [CGRect] = []
+    private var _isSingleDisplay: Bool = true
+    private var _edgeBoundsLeft: CGRect = .zero
+    private var _edgeBoundsRight: CGRect = .zero
+    private var _edgeBoundsTop: CGRect = .zero
+    private var _edgeBoundsBottom: CGRect = .zero
 
     public var mainDisplayBounds: CGRect {
         lock.withLock { _mainDisplayBounds }
@@ -68,22 +73,14 @@ public final class DisplayGeometry: @unchecked Sendable {
         var displayCount: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
             let fallback = CGDisplayBounds(CGMainDisplayID())
-            lock.withLock {
-                _mainDisplayBounds = fallback
-                _unionDisplayBounds = fallback
-                _activeDisplayBounds = [fallback]
-            }
+            storeGeometryLocked(boundsList: [fallback], main: fallback, union: fallback)
             return
         }
 
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
         guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
             let fallback = CGDisplayBounds(CGMainDisplayID())
-            lock.withLock {
-                _mainDisplayBounds = fallback
-                _unionDisplayBounds = fallback
-                _activeDisplayBounds = [fallback]
-            }
+            storeGeometryLocked(boundsList: [fallback], main: fallback, union: fallback)
             return
         }
 
@@ -92,28 +89,38 @@ public final class DisplayGeometry: @unchecked Sendable {
         let union = boundsList.reduce(CGRect.null) { partial, next in
             partial.union(next)
         }
+        storeGeometryLocked(boundsList: boundsList, main: main, union: union)
+    }
+
+    private func storeGeometryLocked(boundsList: [CGRect], main: CGRect, union: CGRect) {
+        let single = boundsList.count <= 1
+        let left = Self.computeEdgeBounds(for: .left, boundsList: boundsList, union: union, main: main)
+        let right = Self.computeEdgeBounds(for: .right, boundsList: boundsList, union: union, main: main)
+        let top = Self.computeEdgeBounds(for: .top, boundsList: boundsList, union: union, main: main)
+        let bottom = Self.computeEdgeBounds(for: .bottom, boundsList: boundsList, union: union, main: main)
         lock.withLock {
             _mainDisplayBounds = main
             _activeDisplayBounds = boundsList
             _unionDisplayBounds = union
+            _isSingleDisplay = single
+            _edgeBoundsLeft = left
+            _edgeBoundsRight = right
+            _edgeBoundsTop = top
+            _edgeBoundsBottom = bottom
         }
     }
 
-    /// 查找包含指定 Quartz 坐标点的显示器边界，找不到则返回主显示器边界
-    public func displayBounds(containing point: CGPoint) -> CGRect {
-        lock.withLock {
-            if let match = _activeDisplayBounds.first(where: { $0.contains(point) }) {
-                return match
-            }
-            return _mainDisplayBounds
-        }
-    }
-
-    /// 返回紧贴总桌面指定方向极值边缘的活跃显示器并集（确保多屏异形排列时入口/出口落在真实可见屏幕上）
-    public func edgeBounds(for edge: ScreenEdge) -> CGRect {
-        let (boundsList, union, main) = lock.withLock { (_activeDisplayBounds, _unionDisplayBounds, _mainDisplayBounds) }
+    private static func computeEdgeBounds(
+        for edge: ScreenEdge,
+        boundsList: [CGRect],
+        union: CGRect,
+        main: CGRect
+    ) -> CGRect {
         guard !boundsList.isEmpty, !union.isNull, union.width > 0, union.height > 0 else {
             return main
+        }
+        if boundsList.count == 1 {
+            return boundsList[0]
         }
         let matching = boundsList.filter { rect in
             switch edge {
@@ -133,9 +140,37 @@ public final class DisplayGeometry: @unchecked Sendable {
         return (!combined.isNull && combined.width > 0 && combined.height > 0) ? combined : union
     }
 
-    /// 将点钳制在活跃显示器集合内（优先保留当前所在屏幕或最近屏幕）
+    /// 查找包含指定 Quartz 坐标点的显示器边界，找不到则返回主显示器边界
+    public func displayBounds(containing point: CGPoint) -> CGRect {
+        lock.withLock {
+            if _isSingleDisplay {
+                return _mainDisplayBounds
+            }
+            if let match = _activeDisplayBounds.first(where: { $0.contains(point) }) {
+                return match
+            }
+            return _mainDisplayBounds
+        }
+    }
+
+    /// O(1) 返回预计算的极值边缘显示器并集，零堆分配
+    public func edgeBounds(for edge: ScreenEdge) -> CGRect {
+        lock.withLock {
+            switch edge {
+            case .left: return _edgeBoundsLeft
+            case .right: return _edgeBoundsRight
+            case .top: return _edgeBoundsTop
+            case .bottom: return _edgeBoundsBottom
+            }
+        }
+    }
+
+    /// 将点钳制在活跃显示器集合内（单屏直接 O(1) 钳制，零数组分配）
     public func clampToActiveDisplays(_ point: CGPoint) -> CGPoint {
-        let (boundsList, main) = lock.withLock { (_activeDisplayBounds, _mainDisplayBounds) }
+        let (isSingle, boundsList, main) = lock.withLock { (_isSingleDisplay, _activeDisplayBounds, _mainDisplayBounds) }
+        if isSingle {
+            return ScreenGeometry.clampPoint(point, to: main)
+        }
         if boundsList.contains(where: { $0.contains(point) }) {
             return point
         }
