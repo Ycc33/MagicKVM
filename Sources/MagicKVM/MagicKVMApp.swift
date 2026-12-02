@@ -38,7 +38,7 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if event.keyCode == 0 && flags == [.control, .option] {
                 self.coordinator.beginScreenshotCapture()
                 return nil

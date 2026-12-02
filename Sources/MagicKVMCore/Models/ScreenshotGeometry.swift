@@ -94,4 +94,30 @@ public enum ScreenshotGeometry {
         let next = (current + CGFloat(steps) * textFontStep).rounded()
         return min(max(next, minTextFontSize), maxTextFontSize)
     }
+
+    /// 判断键盘事件是否命中截图快捷键（自动忽略 `.maskSecondaryFn` 等功能键附加位，
+    /// 解决 macOS 笔记本/外接键盘按 F1 附带 `.function` 标志或从机远控注入时热键失灵的问题）。
+    public static func isScreenshotHotkey(
+        keyCode: UInt16,
+        cgFlagsRaw: UInt64,
+        f1Enabled: Bool,
+        cmdShiftEnabled: Bool
+    ) -> Bool {
+        let flags = CGEventFlags(rawValue: cgFlagsRaw)
+        let ctrl = flags.contains(.maskControl)
+        let alt = flags.contains(.maskAlternate)
+        let cmd = flags.contains(.maskCommand)
+        let shift = flags.contains(.maskShift)
+
+        if keyCode == 0 && ctrl && alt && !cmd {
+            return true
+        }
+        if cmdShiftEnabled && keyCode == 0 && cmd && shift && !ctrl && !alt {
+            return true
+        }
+        if f1Enabled && keyCode == 122 && !ctrl && !alt && !cmd && !shift {
+            return true
+        }
+        return false
+    }
 }

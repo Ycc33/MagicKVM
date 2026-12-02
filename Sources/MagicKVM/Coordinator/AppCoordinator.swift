@@ -235,12 +235,14 @@ public final class AppCoordinator: ObservableObject {
         didSet {
             defaults.set(isF1ScreenshotEnabled, forKey: Keys.f1ScreenshotEnabled)
             inputCapture.isF1ScreenshotEnabled = isF1ScreenshotEnabled
+            inputInjector.isF1ScreenshotEnabled = isF1ScreenshotEnabled
         }
     }
     @Published public var isCmdShiftAScreenshotEnabled: Bool {
         didSet {
             defaults.set(isCmdShiftAScreenshotEnabled, forKey: Keys.cmdShiftAScreenshotEnabled)
             inputCapture.isCmdShiftAScreenshotEnabled = isCmdShiftAScreenshotEnabled
+            inputInjector.isCmdShiftAScreenshotEnabled = isCmdShiftAScreenshotEnabled
         }
     }
     @Published public var isAutoPinRemoteScreenshotEnabled: Bool {
@@ -397,6 +399,8 @@ public final class AppCoordinator: ObservableObject {
         self.inputCapture.isCmdShiftAScreenshotEnabled = initialCmdShiftAScreenshot
         self.inputCapture.edgeTolerance = CGFloat(initialEdgeTol)
         self.inputInjector.isSmartModifierMappingEnabled = initialSmartModifier
+        self.inputInjector.isF1ScreenshotEnabled = initialF1Screenshot
+        self.inputInjector.isCmdShiftAScreenshotEnabled = initialCmdShiftAScreenshot
 
         self.screenshotManager.defaultSaveDirectoryURL = savedShotsDir
         self.screenshotManager.autoSaveDirectlyToDirectory = initialAutoSaveScreenshot
@@ -1447,6 +1451,10 @@ extension AppCoordinator: InputInjectorDelegate {
 
     public func inputInjectorDidObserveRemoteCopyActivity() {
         pushClipboardIfChanged()
+    }
+
+    public func inputInjectorDidTriggerScreenshot() {
+        beginScreenshotCapture()
     }
 }
 
