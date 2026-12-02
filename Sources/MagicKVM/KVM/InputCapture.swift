@@ -15,12 +15,68 @@ public protocol InputCaptureDelegate: AnyObject {
     func inputCaptureDidObserveLocalClipboardActivity()
 }
 
-/// 隐藏停靠光标的透明无焦点视图
+/// 隐藏停靠光标的透明窗口视图（使用真实全零位图游标 + 非零极微底色防 WindowServer 穿透 + .activeAlways 跟踪区）
 private final class HiddenCursorOverlayView: NSView {
-    private static let invisibleCursor: NSCursor = {
-        let image = NSImage(size: NSSize(width: 16, height: 16))
-        return NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
-    }()
+    static let invisibleCursor: NSCursor = makeTransparentCursor()
+    private var cursorTrackingArea: NSTrackingArea?
+
+    private static func makeTransparentCursor() -> NSCursor {
+        let size = 16
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: size,
+            pixelsHigh: size,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) {
+            if let data = rep.bitmapData {
+                memset(data, 0, rep.bytesPerRow * rep.pixelsHigh)
+            }
+            let image = NSImage(size: NSSize(width: size, height: size))
+            image.addRepresentation(rep)
+            return NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
+        }
+        return NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        // 使用约 1/255 的人眼不可见底色，确保 WindowServer 命中测试绝不穿透至下层应用
+        layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.005).cgColor
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = cursorTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cursorTrackingArea = area
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        Self.invisibleCursor.set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        Self.invisibleCursor.set()
+    }
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: Self.invisibleCursor)
@@ -153,6 +209,7 @@ public final class InputCapture: @unchecked Sendable {
 
     // 主线程 UI 状态
     private var terminateObserver: NSObjectProtocol?
+    private var becomeActiveObserver: NSObjectProtocol?
     private var cursorParkWindow: CursorCaptureWindow?
     private var previousFrontmostApp: NSRunningApplication?
     private var isCursorHidden: Bool = false
@@ -176,10 +233,26 @@ public final class InputCapture: @unchecked Sendable {
         ) { [weak self] _ in
             self?.emergencyRestoreCursorAssociation()
         }
+        self.becomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                if self.isUIParkedForRemote {
+                    NSCursor.setHiddenUntilMouseMoves(true)
+                    HiddenCursorOverlayView.invisibleCursor.set()
+                }
+            }
+        }
     }
 
     deinit {
         if let observer = terminateObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = becomeActiveObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         stopCaptureThreadOnly()
@@ -359,19 +432,15 @@ public final class InputCapture: @unchecked Sendable {
         if active {
             let mainBounds = displayGeometry.mainDisplayBounds
             let parkPt = Self.computeParkPoint(in: mainBounds)
-            let (alreadyControlling, didAlreadyWarp) = stateLock.withLock { () -> (Bool, Bool) in
+            let alreadyControlling = stateLock.withLock { () -> Bool in
                 let prev = _isControllingRemote
-                let warped = _alreadyWarpedOnTap
                 _isControllingRemote = true
                 _remoteButtonMask = 0
                 _parkPoint = parkPt
                 _alreadyWarpedOnTap = false
-                if !warped {
-                    _warpOrigin = parkPt
-                    _expectWarpDelta = false
-                    _isParkedAtCenter = true
-                }
-                return (prev, warped)
+                _warpOrigin = parkPt
+                _expectWarpDelta = true
+                return prev
             }
             if alreadyControlling && isUIParkedForRemote {
                 return
@@ -390,14 +459,15 @@ public final class InputCapture: @unchecked Sendable {
             showCursorParkWindow(atQuartzPoint: parkPt)
             NSRunningApplication.current.activate(options: [])
             if !isCursorHidden {
-                CGDisplayHideCursor(CGMainDisplayID())
+                CGDisplayHideCursor(kCGNullDirectDisplay)
                 NSCursor.hide()
                 isCursorHidden = true
             }
-            if !didAlreadyWarp {
-                CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
-                CGWarpMouseCursorPosition(parkPt)
-            }
+            NSCursor.setHiddenUntilMouseMoves(true)
+            HiddenCursorOverlayView.invisibleCursor.set()
+            // 在非零透明停靠窗就绪后重新绑定并停靠光标，强制 WindowServer 立即命中透明停靠视图从而隐藏硬件光标
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+            CGWarpMouseCursorPosition(parkPt)
         } else {
             let wasControlling = stateLock.withLock { () -> Bool in
                 let prev = _isControllingRemote
@@ -419,11 +489,13 @@ public final class InputCapture: @unchecked Sendable {
                 return
             }
 
+            NSCursor.setHiddenUntilMouseMoves(false)
             if isCursorHidden {
                 NSCursor.unhide()
-                CGDisplayShowCursor(CGMainDisplayID())
+                CGDisplayShowCursor(kCGNullDirectDisplay)
                 isCursorHidden = false
             }
+            NSCursor.arrow.set()
             hideCursorParkWindow()
             DisplayGeometry.configureZeroEventSuppression()
             CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
@@ -449,11 +521,13 @@ public final class InputCapture: @unchecked Sendable {
             guard let self else { return }
             MainActor.assumeIsolated {
                 self.isUIParkedForRemote = false
+                NSCursor.setHiddenUntilMouseMoves(false)
                 if self.isCursorHidden {
                     NSCursor.unhide()
-                    CGDisplayShowCursor(CGMainDisplayID())
+                    CGDisplayShowCursor(kCGNullDirectDisplay)
                     self.isCursorHidden = false
                 }
+                NSCursor.arrow.set()
                 self.hideCursorParkWindow()
                 if let prevApp = self.previousFrontmostApp, !prevApp.isTerminated {
                     NSApp.yieldActivation(to: prevApp)
@@ -1015,7 +1089,7 @@ public final class InputCapture: @unchecked Sendable {
             )
             created.isReleasedWhenClosed = false
             created.isOpaque = false
-            created.backgroundColor = .clear
+            created.backgroundColor = NSColor(white: 0.0, alpha: 0.005)
             created.hasShadow = false
             created.level = .screenSaver
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -1026,6 +1100,7 @@ public final class InputCapture: @unchecked Sendable {
             window = created
         }
 
+        window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
         window.invalidateCursorRects(for: window.contentView ?? NSView())
     }
