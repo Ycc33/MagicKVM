@@ -337,6 +337,24 @@ impl WinCoordinator {
 
     pub fn set_ui_hwnd(&self, hwnd: HWND) {
         self.inner.lock().unwrap().ui_hwnd = hwnd as usize;
+        self.clipboard.set_owner_hwnd(hwnd);
+    }
+
+    pub fn copy_local_text_to_clipboard(&self, text: &str) {
+        self.clipboard.apply_remote_text(text);
+    }
+
+    pub fn on_local_clipboard_changed(&self) {
+        let (is_conn, clip_sync) = {
+            let st = self.inner.lock().unwrap();
+            (
+                matches!(st.session_state, NetworkSessionState::Connected { .. }),
+                st.clipboard_sync_enabled,
+            )
+        };
+        if is_conn && clip_sync {
+            self.push_clipboard_if_changed();
+        }
     }
 
     pub fn shutdown(&self) {
@@ -600,7 +618,19 @@ impl WinCoordinator {
 
     fn handle_local_color_copied(&self, hex: String) {
         self.clipboard.apply_remote_text(&hex);
-        self.inner.lock().unwrap().last_notice = Some(format!("已复制色值 {hex} 到剪贴板"));
+        let (is_conn, clip_sync) = {
+            let st = self.inner.lock().unwrap();
+            (
+                matches!(st.session_state, NetworkSessionState::Connected { .. }),
+                st.clipboard_sync_enabled,
+            )
+        };
+        if is_conn && clip_sync {
+            self.network.send(WireMessage::ClipboardText(hex.clone()));
+            self.inner.lock().unwrap().last_notice = Some(format!("已复制色值 {hex} 到本机与对端剪贴板"));
+        } else {
+            self.inner.lock().unwrap().last_notice = Some(format!("已复制色值 {hex} 到剪贴板"));
+        }
         self.notify_ui();
     }
 
@@ -663,7 +693,30 @@ impl WinCoordinator {
             self.notify_ui();
             return;
         }
-        self.push_clipboard_if_changed();
+        let sent = if let Some(payload) = self.clipboard.read_current_forced() {
+            match payload {
+                ClipboardPayload::Text(text) => {
+                    self.network.send(WireMessage::ClipboardText(text));
+                    true
+                }
+                ClipboardPayload::ImagePNG(png) => {
+                    self.network.send(WireMessage::ClipboardImagePNG(png));
+                    true
+                }
+                ClipboardPayload::Files(paths) => {
+                    let _ = self.transfer.enqueue_send(&paths, TransferPurpose::ClipboardSync);
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        self.inner.lock().unwrap().last_notice = Some(if sent {
+            "已立即同步当前剪贴板到对端设备".into()
+        } else {
+            "当前剪贴板无文本、图片或文件可同步".into()
+        });
+        self.notify_ui();
     }
 
     pub fn clear_completed_transfers(&self) {
@@ -695,6 +748,7 @@ impl WinCoordinator {
             }
             KvmRole::Idle => {}
         }
+        self.push_clipboard_if_changed();
         self.notify_ui();
     }
 

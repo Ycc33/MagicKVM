@@ -10,6 +10,7 @@ public final class ClipboardBridge {
 
     private let pasteboard = NSPasteboard.general
     private var lastHandledChangeCount: Int
+    private var deduplicator = ClipboardDeduplicator()
 
     public init() {
         // 初始化即记录当前 changeCount，防止启动时自动向外发送历史剪贴板内容
@@ -21,14 +22,19 @@ public final class ClipboardBridge {
         lastHandledChangeCount = pasteboard.changeCount
     }
 
-    /// 若本机剪贴板相对上次同步发生过变更，则通过发送文本/图片或文件同步将其推送至对端
+    /// 若本机剪贴板相对上次同步发生过变更（或 `force == true` 强制手动同步），
+    /// 则将其推送至对端；返回 `true` 表示确实发出了剪贴板内容
+    @discardableResult
     public func syncChangesToPeerIfNeeded(
+        force: Bool = false,
         sendText: (String) -> Void,
         sendImagePNG: (Data) -> Void,
         sendFiles: ([URL]) -> Void
-    ) {
+    ) -> Bool {
         let currentCount = pasteboard.changeCount
-        guard currentCount != lastHandledChangeCount else { return }
+        if !force {
+            guard currentCount != lastHandledChangeCount else { return false }
+        }
         lastHandledChangeCount = currentCount
 
         // 1. 优先识别复制的本地文件/文件夹
@@ -37,30 +43,54 @@ public final class ClipboardBridge {
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL], !fileURLs.isEmpty {
             sendFiles(fileURLs)
-            return
+            return true
         }
 
-        // 2. 其次识别截图/图片（PNG 或 TIFF 转 PNG）
-        if let pngData = extractPNGData(from: pasteboard), pngData.count <= Self.maxInlineImageBytes {
-            sendImagePNG(pngData)
-            return
+        // 2. 其次识别截图/图片（PNG / TIFF / JPEG / NSImage 转 PNG）
+        if let pngData = extractPNGData(from: pasteboard),
+           pngData.count <= Self.maxInlineImageBytes {
+            let shouldSend = deduplicator.markSent(imagePNG: pngData) || force
+            if shouldSend {
+                sendImagePNG(pngData)
+                return true
+            }
+            return false
         }
 
         // 3. 最后识别纯文本
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
-            sendText(text)
+            let shouldSend = deduplicator.markSent(text: text) || force
+            if shouldSend {
+                sendText(text)
+                return true
+            }
+            return false
         }
+
+        return false
     }
 
-    /// 接收对端发来的文本写入本机剪贴板
-    public func applyRemoteText(_ text: String) {
+    /// 接收对端发来的文本写入本机剪贴板；若与最近摘要重复则跳过并返回 `false`
+    @discardableResult
+    public func applyRemoteText(_ text: String) -> Bool {
+        guard deduplicator.shouldAcceptAndMark(text: text) else {
+            lastHandledChangeCount = pasteboard.changeCount
+            return false
+        }
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         lastHandledChangeCount = pasteboard.changeCount
+        return true
     }
 
-    /// 接收对端发来的 PNG 图片写入本机剪贴板（保留 Retina 逻辑 DPI 尺寸，防止粘贴发虚或放大）
-    public func applyRemoteImagePNG(_ pngData: Data, logicalSize: NSSize? = nil) {
+    /// 接收对端发来的 PNG 图片写入本机剪贴板（保留 Retina 逻辑 DPI 尺寸，防止粘贴发虚或放大）；
+    /// 若与最近摘要重复则跳过并返回 `false`
+    @discardableResult
+    public func applyRemoteImagePNG(_ pngData: Data, logicalSize: NSSize? = nil) -> Bool {
+        guard deduplicator.shouldAcceptAndMark(imagePNG: pngData) else {
+            lastHandledChangeCount = pasteboard.changeCount
+            return false
+        }
         pasteboard.clearContents()
         pasteboard.setData(pngData, forType: .png)
         if let rep = NSBitmapImageRep(data: pngData) {
@@ -75,6 +105,7 @@ public final class ClipboardBridge {
             }
         }
         lastHandledChangeCount = pasteboard.changeCount
+        return true
     }
 
     /// 将落盘后的文件 URL 列表写入本机剪贴板（切过去可直接 Cmd+V 粘贴）
@@ -90,6 +121,17 @@ public final class ClipboardBridge {
             return png
         }
         if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        if let jpeg = pb.data(forType: NSPasteboard.PasteboardType("public.jpeg")),
+           let rep = NSBitmapImageRep(data: jpeg),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        if let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation,
            let rep = NSBitmapImageRep(data: tiff),
            let png = rep.representation(using: .png, properties: [:]) {
             return png

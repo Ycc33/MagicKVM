@@ -2,9 +2,10 @@ use std::ffi::OsString;
 use std::io::Cursor;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::HGLOBAL;
+use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
@@ -24,6 +25,7 @@ pub enum ClipboardPayload {
 
 pub struct ClipboardBridge {
     last_seq: Mutex<u32>,
+    owner_hwnd: AtomicIsize,
 }
 
 impl ClipboardBridge {
@@ -31,7 +33,17 @@ impl ClipboardBridge {
         let seq = unsafe { GetClipboardSequenceNumber() };
         Self {
             last_seq: Mutex::new(seq),
+            owner_hwnd: AtomicIsize::new(0),
         }
+    }
+
+    /// 绑定主窗口 HWND 作为剪贴板所有者（Win32 规范要求 EmptyClipboard 前 OpenClipboard 必须传入非空窗口句柄）
+    pub fn set_owner_hwnd(&self, hwnd: HWND) {
+        self.owner_hwnd.store(hwnd as isize, Ordering::SeqCst);
+    }
+
+    fn owner_hwnd(&self) -> HWND {
+        self.owner_hwnd.load(Ordering::SeqCst) as HWND
     }
 
     pub fn mark_current_handled(&self) {
@@ -50,7 +62,20 @@ impl ClipboardBridge {
         }
 
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if OpenClipboard(self.owner_hwnd()) == 0 {
+                return None;
+            }
+            let result = read_clipboard_locked();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+
+    /// 强制读取当前剪贴板并同步序列号（供“立即同步剪贴板”按钮使用）
+    pub fn read_current_forced(&self) -> Option<ClipboardPayload> {
+        self.mark_current_handled();
+        unsafe {
+            if OpenClipboard(self.owner_hwnd()) == 0 {
                 return None;
             }
             let result = read_clipboard_locked();
@@ -63,7 +88,7 @@ impl ClipboardBridge {
         let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let byte_len = utf16.len() * 2;
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if OpenClipboard(self.owner_hwnd()) == 0 {
                 return;
             }
             let _ = EmptyClipboard();
@@ -73,7 +98,11 @@ impl ClipboardBridge {
                 if !ptr.is_null() {
                     std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
                     let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(CF_UNICODETEXT as u32, hmem as _);
+                    if SetClipboardData(CF_UNICODETEXT as u32, hmem as _).is_null() {
+                        let _ = GlobalFree(hmem);
+                    }
+                } else {
+                    let _ = GlobalFree(hmem);
                 }
             }
             let _ = CloseClipboard();
@@ -88,7 +117,7 @@ impl ClipboardBridge {
         let dib_bytes = png_to_dib_v3(png_data);
         let png_fmt = register_png_format();
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if OpenClipboard(self.owner_hwnd()) == 0 {
                 return;
             }
             let _ = EmptyClipboard();
@@ -117,7 +146,7 @@ impl ClipboardBridge {
 
         let total_bytes = header_size + wide_paths.len() * 2;
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if OpenClipboard(self.owner_hwnd()) == 0 {
                 return;
             }
             let _ = EmptyClipboard();
@@ -138,7 +167,11 @@ impl ClipboardBridge {
                         wide_paths.len() * 2,
                     );
                     let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(CF_HDROP as u32, hmem as _);
+                    if SetClipboardData(CF_HDROP as u32, hmem as _).is_null() {
+                        let _ = GlobalFree(hmem);
+                    }
+                } else {
+                    let _ = GlobalFree(hmem);
                 }
             }
             let _ = CloseClipboard();
@@ -156,7 +189,11 @@ unsafe fn set_global_bytes(format: u32, bytes: &[u8]) {
     if !ptr.is_null() {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         let _ = GlobalUnlock(hmem);
-        let _ = SetClipboardData(format, hmem as _);
+        if SetClipboardData(format, hmem as _).is_null() {
+            let _ = GlobalFree(hmem);
+        }
+    } else {
+        let _ = GlobalFree(hmem);
     }
 }
 

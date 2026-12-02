@@ -867,7 +867,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             (.eraser, "橡皮擦（点击或擦除已有标注）")
         ]
         for (idx, pair) in drawTools.enumerated() {
-            let btn = makeIconButton(symbol: pair.0.symbolName, tip: pair.1, action: #selector(onSelectDrawTool(_:)))
+            let btn: SnipToolbarIconButton
+            if pair.0 == .text {
+                btn = makeTextTemplateButton(title: "文字", tip: "文字标注", action: #selector(onSelectDrawTool(_:)))
+            } else {
+                btn = makeIconButton(symbol: pair.0.symbolName, tip: pair.1, action: #selector(onSelectDrawTool(_:)))
+            }
             btn.tag = idx
             toolButtons[pair.0] = btn
             row.addArrangedSubview(btn)
@@ -1014,6 +1019,40 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let btn = SnipToolbarIconButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
         btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+        btn.toolTip = tip
+        btn.target = self
+        btn.action = action
+        btn.widthAnchor.constraint(equalToConstant: width).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: height).isActive = true
+        return btn
+    }
+
+    /// 将中文字符绘制为模板图像按钮，避免系统 SF Symbol `"textformat"` 在中文环境下显示为「格式」
+    private func makeTextTemplateButton(
+        title: String,
+        tip: String,
+        action: Selector,
+        width: CGFloat = 38,
+        height: CGFloat = 26
+    ) -> SnipToolbarIconButton {
+        let btn = SnipToolbarIconButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let imgSize = NSSize(width: 30, height: 18)
+        let img = NSImage(size: imgSize, flipped: false) { rect in
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.labelColor
+            ]
+            let attr = NSAttributedString(string: title, attributes: attrs)
+            let sz = attr.size()
+            let drawPt = NSPoint(
+                x: ((rect.width - sz.width) * 0.5).rounded(),
+                y: ((rect.height - sz.height) * 0.5).rounded()
+            )
+            attr.draw(at: drawPt)
+            return true
+        }
+        img.isTemplate = true
+        btn.image = img
         btn.toolTip = tip
         btn.target = self
         btn.action = action

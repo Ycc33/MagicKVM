@@ -1198,7 +1198,7 @@ fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
         (WinTool::Pen, "✎"),
         (WinTool::Highlighter, "荧光"),
         (WinTool::Mosaic, "▒"),
-        (WinTool::Text, "T"),
+        (WinTool::Text, "文字"),
         (WinTool::Eraser, "擦"),
     ];
     for (tool, lbl) in tools {

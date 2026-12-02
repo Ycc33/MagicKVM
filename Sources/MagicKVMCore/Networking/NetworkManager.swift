@@ -388,10 +388,10 @@ public final class NetworkManager: @unchecked Sendable {
         }
     }
 
-    /// 向所有已连接设备广播消息（如本机剪贴板变更）
-    public func broadcast(_ message: WireMessage) {
-        let conns = fastLock.withLock { Array(fastPeerConnections.values) }
-        for conn in conns {
+    /// 向所有已连接设备广播消息（如本机剪贴板变更）；可排除指定来源设备避免多机中转回环
+    public func broadcast(_ message: WireMessage, excludingPeerID: String? = nil) {
+        let peers = fastLock.withLock { Array(fastPeerConnections) }
+        for (peerID, conn) in peers where peerID != excludingPeerID {
             conn.send(message)
         }
     }

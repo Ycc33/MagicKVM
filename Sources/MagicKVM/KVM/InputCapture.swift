@@ -12,6 +12,7 @@ public protocol InputCaptureDelegate: AnyObject {
     func inputCapture(_ capture: InputCapture, didSendRemoteHID message: WireMessage)
     func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, isNearEdge: Bool)
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
+    func inputCaptureDidObserveLocalClipboardActivity()
 }
 
 /// 隐藏停靠光标的透明无焦点视图
@@ -138,6 +139,7 @@ public final class InputCapture: @unchecked Sendable {
     private var _hasActiveDropPanel: Bool = false
     private var _isDragInspectScheduled: Bool = false
     private var _didTriggerDragInspect: Bool = false
+    private var _pendingCopyShortcut: Bool = false
     private var _pendingDragPoint: CGPoint = .zero
     private var _onDirectHIDSend: (@Sendable (WireMessage) -> Void)?
     private var _onDirectCrossToRemote: (@Sendable (ScreenEdge, Double) -> Bool)?
@@ -570,12 +572,48 @@ public final class InputCapture: @unchecked Sendable {
                 }
                 return nil
             }
+            if connected && (keyCode == 8 || keyCode == 7) && flags.contains(.maskCommand) {
+                stateLock.withLock {
+                    _pendingCopyShortcut = true
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 
         guard connected else { return Unmanaged.passUnretained(event) }
 
         switch type {
+        case .keyUp:
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            if keyCode == 8 || keyCode == 7 {
+                let triggered = stateLock.withLock { () -> Bool in
+                    let p = _pendingCopyShortcut
+                    if p { _pendingCopyShortcut = false }
+                    return p
+                }
+                if triggered {
+                    Task { @MainActor [weak self] in
+                        self?.delegate?.inputCaptureDidObserveLocalClipboardActivity()
+                    }
+                }
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .flagsChanged:
+            if !event.flags.contains(.maskCommand) {
+                let triggered = stateLock.withLock { () -> Bool in
+                    let p = _pendingCopyShortcut
+                    if p { _pendingCopyShortcut = false }
+                    return p
+                }
+                if triggered {
+                    Task { @MainActor [weak self] in
+                        self?.delegate?.inputCaptureDidObserveLocalClipboardActivity()
+                    }
+                }
+            }
+            return Unmanaged.passUnretained(event)
+
         case .leftMouseDragged:
             if dropEnabled && edgesMask != 0 {
                 let loc = event.location
@@ -631,6 +669,9 @@ public final class InputCapture: @unchecked Sendable {
                         }
                     }
                 }
+            }
+            Task { @MainActor [weak self] in
+                self?.delegate?.inputCaptureDidObserveLocalClipboardActivity()
             }
             return Unmanaged.passUnretained(event)
 
