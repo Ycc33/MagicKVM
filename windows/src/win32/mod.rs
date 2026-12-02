@@ -24,6 +24,7 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::crypto::{LocalIdentity, PeerPlatform, TrustedPeer, TrustedPeerStore};
+use crate::keymap::{MAC_FLAG_ALTERNATE, MAC_FLAG_COMMAND, MAC_FLAG_CONTROL, MAC_FLAG_SHIFT};
 use crate::mdns::{MdnsDiscoveredPeer, MdnsService};
 use crate::peer::{NetworkSessionState, PeerNetworkManager, PeerObserver, DEFAULT_PORT};
 use crate::protocol::{entry_point, ScreenEdge, TransferPurpose, WireMessage};
@@ -118,6 +119,7 @@ struct CoordinatorInner {
     did_initiate_conn: bool,
     is_applying_remote_edge: bool,
     ui_hwnd: usize,
+    suppressed_remote_snip_kc: Option<u16>,
 }
 
 pub struct WinCoordinator {
@@ -326,6 +328,7 @@ impl WinCoordinator {
                     did_initiate_conn: false,
                     is_applying_remote_edge: false,
                     ui_hwnd: 0,
+                    suppressed_remote_snip_kc: None,
                 }),
                 shutting_down: AtomicBool::new(false),
             }
@@ -913,10 +916,42 @@ impl WinCoordinator {
                 }
                 self.notify_ui();
             }
+            WireMessage::HidKey {
+                key_code,
+                is_down,
+                is_repeat,
+                flags,
+            } => {
+                let mut intercepted = false;
+                let mut trigger_hwnd: HWND = std::ptr::null_mut();
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    if matches!(st.kvm_role, KvmRole::ControlledByPeer(_)) {
+                        if !is_down && st.suppressed_remote_snip_kc == Some(key_code) {
+                            st.suppressed_remote_snip_kc = None;
+                            intercepted = true;
+                        } else if is_down
+                            && !is_repeat
+                            && is_remote_screenshot_hotkey(key_code, flags, st.f1_screenshot_enabled)
+                        {
+                            st.suppressed_remote_snip_kc = Some(key_code);
+                            trigger_hwnd = st.ui_hwnd as HWND;
+                            intercepted = true;
+                        }
+                    }
+                }
+                if !trigger_hwnd.is_null() && !self.shutting_down.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = PostMessageW(trigger_hwnd, WM_APP_TRIGGER_SNIP, 0, 0);
+                    }
+                }
+                if !intercepted {
+                    self.injector.handle(&msg);
+                }
+            }
             WireMessage::HidMouseMove { .. }
             | WireMessage::HidMouseButton { .. }
             | WireMessage::HidScroll { .. }
-            | WireMessage::HidKey { .. }
             | WireMessage::HidFlagsChanged { .. } => {
                 self.injector.handle(&msg);
             }
@@ -1226,4 +1261,18 @@ pub fn enumerate_local_ipv4() -> Vec<Ipv4Addr> {
         }
     }
     out
+}
+
+fn is_remote_screenshot_hotkey(key_code: u16, flags: u64, f1_enabled: bool) -> bool {
+    let has_ctrl = (flags & MAC_FLAG_CONTROL) != 0;
+    let has_alt = (flags & MAC_FLAG_ALTERNATE) != 0;
+    let has_cmd = (flags & MAC_FLAG_COMMAND) != 0;
+    let has_shift = (flags & MAC_FLAG_SHIFT) != 0;
+    if key_code == 0 && has_ctrl && has_alt && !has_cmd {
+        return true;
+    }
+    if f1_enabled && key_code == 122 && !has_ctrl && !has_alt && !has_cmd && !has_shift {
+        return true;
+    }
+    false
 }

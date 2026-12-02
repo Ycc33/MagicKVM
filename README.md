@@ -36,8 +36,8 @@
 
 ### 直接下载安装包
 前往本仓库的 [Releases 页面](https://github.com/Ycc33/MagicKVM/releases) 下载对应平台压缩包：
-- **macOS (`MagicKVM-v1.2.9-macOS-universal.zip`)**：使用官方无资源派生格式打包（不含 `._*` AppleDouble 隐藏文件）与固定 Apple 开发者证书签名，解压后将 `MagicKVM.app` 拖入「应用程序」目录即可使用（支持 Apple Silicon 与 Intel）。
-- **Windows (`MagicKVM-v1.2.9-Windows-x64.zip`)**：解压后直接双击 `MagicKVM-Windows-x64.exe` 运行，免安装、零外部依赖。
+- **macOS (`MagicKVM-v1.2.10-macOS-universal.zip`)**：使用官方无资源派生格式打包（不含 `._*` AppleDouble 隐藏文件）与固定 Apple 开发者证书签名，解压后将 `MagicKVM.app` 拖入「应用程序」目录即可使用（支持 Apple Silicon 与 Intel）。
+- **Windows (`MagicKVM-v1.2.10-Windows-x64.zip`)**：解压后直接双击 `MagicKVM-Windows-x64.exe` 运行，免安装、零外部依赖。
 
 ### 升级与权限保留说明（v1.2.1 起）
 - **保留已有授权、避免反复重新勾选**：从 `v1.2.1` 起，macOS 安装包使用固定 Apple 开发者证书签名，系统 TCC 权限绑定 `Bundle ID + 证书身份`，**不再受二进制哈希变动影响**。

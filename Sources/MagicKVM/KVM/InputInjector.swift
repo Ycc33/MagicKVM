@@ -7,6 +7,7 @@ import MagicKVMCore
 public protocol InputInjectorDelegate: AnyObject {
     func inputInjector(_ injector: InputInjector, didCrossExitEdge edge: ScreenEdge, isMultiProtocol: Bool, normalizedOffset: Double)
     func inputInjectorDidObserveRemoteCopyActivity()
+    func inputInjectorDidTriggerScreenshot()
 }
 
 /// 在被控端独立 .userInteractive 队列上高速还原远端键鼠事件：
@@ -21,6 +22,8 @@ public final class InputInjector: @unchecked Sendable {
     private let stateLock = NSLock()
     private var _remotePlatform: PeerPlatform = .macos
     private var _isSmartModifierMappingEnabled: Bool = true
+    private var _isF1ScreenshotEnabled: Bool = false
+    private var _isCmdShiftAScreenshotEnabled: Bool = false
     private var _isReceivingRemoteControl: Bool = false
 
     public var remotePlatform: PeerPlatform {
@@ -33,6 +36,16 @@ public final class InputInjector: @unchecked Sendable {
         set { stateLock.withLock { _isSmartModifierMappingEnabled = newValue } }
     }
 
+    public var isF1ScreenshotEnabled: Bool {
+        get { stateLock.withLock { _isF1ScreenshotEnabled } }
+        set { stateLock.withLock { _isF1ScreenshotEnabled = newValue } }
+    }
+
+    public var isCmdShiftAScreenshotEnabled: Bool {
+        get { stateLock.withLock { _isCmdShiftAScreenshotEnabled } }
+        set { stateLock.withLock { _isCmdShiftAScreenshotEnabled = newValue } }
+    }
+
     public var isReceivingRemoteControl: Bool {
         stateLock.withLock { _isReceivingRemoteControl }
     }
@@ -40,6 +53,7 @@ public final class InputInjector: @unchecked Sendable {
     // 独立注入串行队列（完全脱离 UI 主线程）
     private let queue = DispatchQueue(label: "com.magickvm.hid.injector", qos: .userInteractive)
     private var pendingRemoteCopyKey: Bool = false
+    private var suppressedScreenshotKeyCode: UInt16?
 
     // 高频位移合并器状态（moveLock 保护）
     private let moveLock = NSLock()
@@ -351,13 +365,31 @@ public final class InputInjector: @unchecked Sendable {
     }
 
     private func handleKeyOnQueue(keyCode: UInt16, isDown: Bool, isRepeat: Bool, flags: UInt64) {
-        let (plat, smart) = stateLock.withLock { (_remotePlatform, _isSmartModifierMappingEnabled) }
+        let (plat, smart, f1Enabled, cmdShiftEnabled) = stateLock.withLock {
+            (_remotePlatform, _isSmartModifierMappingEnabled, _isF1ScreenshotEnabled, _isCmdShiftAScreenshotEnabled)
+        }
         let mapped = CrossPlatformKeyMap.remapForLocalMac(
             keyCode: keyCode,
             flags: flags,
             remotePlatform: plat,
             smartMapping: smart
         )
+        if !isDown && suppressedScreenshotKeyCode == mapped.keyCode {
+            suppressedScreenshotKeyCode = nil
+            return
+        }
+        if isDown && !isRepeat && ScreenshotGeometry.isScreenshotHotkey(
+            keyCode: mapped.keyCode,
+            cgFlagsRaw: mapped.flags,
+            f1Enabled: f1Enabled,
+            cmdShiftEnabled: cmdShiftEnabled
+        ) {
+            suppressedScreenshotKeyCode = mapped.keyCode
+            Task { @MainActor [weak self] in
+                self?.delegate?.inputInjectorDidTriggerScreenshot()
+            }
+            return
+        }
         if isDown {
             pressedKeys.insert(mapped.keyCode)
         } else {

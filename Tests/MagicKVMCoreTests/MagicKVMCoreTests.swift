@@ -829,4 +829,32 @@ final class MagicKVMCoreTests: XCTestCase {
             accuracy: 0.001
         )
     }
+
+    func testScreenshotHotkeyMatchingWithFnModifierAndF1Toggle() {
+        let fnFlag: UInt64 = CGEventFlags.maskSecondaryFn.rawValue
+        let ctrlOptFlags: UInt64 = CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
+        let cmdShiftFlags: UInt64 = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskShift.rawValue
+
+        // F1 附带 .maskSecondaryFn (0x800000) 时仍必须命中
+        XCTAssertTrue(
+            ScreenshotGeometry.isScreenshotHotkey(keyCode: 122, cgFlagsRaw: fnFlag, f1Enabled: true, cmdShiftEnabled: false)
+        )
+        XCTAssertFalse(
+            ScreenshotGeometry.isScreenshotHotkey(keyCode: 122, cgFlagsRaw: fnFlag, f1Enabled: false, cmdShiftEnabled: false)
+        )
+        XCTAssertFalse(
+            ScreenshotGeometry.isScreenshotHotkey(keyCode: 122, cgFlagsRaw: cmdShiftFlags, f1Enabled: true, cmdShiftEnabled: true)
+        )
+
+        // ^⌥A 默认始终生效；⌘⇧A 受开关控制
+        XCTAssertTrue(
+            ScreenshotGeometry.isScreenshotHotkey(keyCode: 0, cgFlagsRaw: ctrlOptFlags, f1Enabled: false, cmdShiftEnabled: false)
+        )
+        XCTAssertFalse(
+            ScreenshotGeometry.isScreenshotHotkey(keyCode: 0, cgFlagsRaw: cmdShiftFlags, f1Enabled: false, cmdShiftEnabled: false)
+        )
+        XCTAssertTrue(
+            ScreenshotGeometry.isScreenshotHotkey(keyCode: 0, cgFlagsRaw: cmdShiftFlags, f1Enabled: false, cmdShiftEnabled: true)
+        )
+    }
 }

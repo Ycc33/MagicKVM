@@ -586,13 +586,24 @@ public final class InputCapture: @unchecked Sendable {
         if controlling {
             return handleRemoteControlEvent(type: type, event: event)
         } else if beingControlled {
-            // 被对端控制期间，仅检查紧急退出热键，其余本机/注入事件零阻碍放行
+            // 被对端控制期间，除了紧急退出热键，也允许通过从机本机键盘直接触发截图标注
             if type == .keyDown {
                 let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
                 let flags = event.flags
                 if keyCode == 53 && flags.contains(.maskControl) && flags.contains(.maskAlternate) {
                     Task { @MainActor [weak self] in
                         self?.delegate?.inputCaptureDidTriggerEmergencyReturn()
+                    }
+                    return nil
+                }
+                if ScreenshotGeometry.isScreenshotHotkey(
+                    keyCode: keyCode,
+                    cgFlagsRaw: flags.rawValue,
+                    f1Enabled: f1Enabled,
+                    cmdShiftEnabled: cmdShiftEnabled
+                ) {
+                    Task { @MainActor [weak self] in
+                        self?.delegate?.inputCaptureDidTriggerScreenshot()
                     }
                     return nil
                 }
@@ -625,22 +636,12 @@ public final class InputCapture: @unchecked Sendable {
         if type == .keyDown {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            let isCtrlOptA = keyCode == 0
-                && flags.contains(.maskControl)
-                && flags.contains(.maskAlternate)
-                && !flags.contains(.maskCommand)
-            let isCmdShiftA = cmdShiftEnabled
-                && keyCode == 0
-                && flags.contains(.maskCommand)
-                && flags.contains(.maskShift)
-                && !flags.contains(.maskControl)
-                && !flags.contains(.maskAlternate)
-            let isPlainF1 = f1Enabled
-                && keyCode == 122
-                && !flags.contains(.maskControl)
-                && !flags.contains(.maskAlternate)
-                && !flags.contains(.maskCommand)
-            if isCtrlOptA || isCmdShiftA || isPlainF1 {
+            if ScreenshotGeometry.isScreenshotHotkey(
+                keyCode: keyCode,
+                cgFlagsRaw: flags.rawValue,
+                f1Enabled: f1Enabled,
+                cmdShiftEnabled: cmdShiftEnabled
+            ) {
                 Task { @MainActor [weak self] in
                     self?.delegate?.inputCaptureDidTriggerScreenshot()
                 }
