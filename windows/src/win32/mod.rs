@@ -707,6 +707,13 @@ impl WinCoordinator {
     }
 
     fn handle_discovered_peers(&self, peers: Vec<MdnsDiscoveredPeer>) {
+        for peer in &peers {
+            self.network.refresh_reconnect_target_if_matching(
+                peer.device_id.as_deref(),
+                peer.addr,
+                &peer.device_name,
+            );
+        }
         self.inner.lock().unwrap().discovered_peers = peers;
         self.notify_ui();
     }

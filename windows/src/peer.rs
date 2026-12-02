@@ -4,11 +4,19 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crate::crypto::{HandshakeHello, LocalIdentity, PeerPlatform, SessionCrypto, TrustedPeer, TrustedPeerStore};
 use crate::protocol::{decode_wire_message, encode_wire_message, FrameChannel, FrameCodec, WireMessage};
 
 pub const DEFAULT_PORT: u16 = 52525;
+
+const RECONNECT_BACKOFF_SECS: [u64; 4] = [2, 4, 8, 15];
+
+/// 断线自动重连指数退避等待秒数（2s -> 4s -> 8s -> 15s）
+pub fn reconnect_backoff_secs(attempt: usize) -> u64 {
+    RECONNECT_BACKOFF_SECS[attempt.min(RECONNECT_BACKOFF_SECS.len() - 1)]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkSessionState {
@@ -404,12 +412,39 @@ fn push_coalescing_hid(batch: &mut Vec<WireMessage>, msg: WireMessage) {
     batch.push(msg);
 }
 
+#[derive(Debug, Clone)]
+enum OutgoingTarget {
+    Addr(SocketAddr, String),
+    HostPort(String, u16, String),
+}
+
+impl OutgoingTarget {
+    fn display_name(&self) -> &str {
+        match self {
+            OutgoingTarget::Addr(_, name) => name,
+            OutgoingTarget::HostPort(_, _, name) => name,
+        }
+    }
+
+    fn dial(&self) -> std::io::Result<TcpStream> {
+        match self {
+            OutgoingTarget::Addr(addr, _) => TcpStream::connect(*addr),
+            OutgoingTarget::HostPort(host, port, _) => TcpStream::connect((host.as_str(), *port)),
+        }
+    }
+}
+
 struct ManagerInner {
     active_conn: Option<Arc<PeerConnection>>,
     session_state: NetworkSessionState,
     bulk_producer: Option<Arc<dyn Fn() -> Option<WireMessage> + Send + Sync>>,
     listener_stop: Option<Arc<AtomicBool>>,
     listening_port: Option<u16>,
+    last_outgoing_target: Option<OutgoingTarget>,
+    last_connected_device_id: Option<String>,
+    was_connected_once: bool,
+    auto_reconnect_active: bool,
+    reconnect_attempt: usize,
 }
 
 pub struct PeerNetworkManager {
@@ -417,6 +452,8 @@ pub struct PeerNetworkManager {
     pub trusted_store: Arc<TrustedPeerStore>,
     observer: Arc<dyn PeerObserver>,
     inner: Mutex<ManagerInner>,
+    auto_reconnect_enabled: AtomicBool,
+    reconnect_signal: Arc<(Mutex<(u64, u64)>, Condvar)>,
 }
 
 impl PeerNetworkManager {
@@ -435,8 +472,80 @@ impl PeerNetworkManager {
                 bulk_producer: None,
                 listener_stop: None,
                 listening_port: None,
+                last_outgoing_target: None,
+                last_connected_device_id: None,
+                was_connected_once: false,
+                auto_reconnect_active: false,
+                reconnect_attempt: 0,
             }),
+            auto_reconnect_enabled: AtomicBool::new(true),
+            reconnect_signal: Arc::new((Mutex::new((0, 0)), Condvar::new())),
         })
+    }
+
+    pub fn set_auto_reconnect_enabled(&self, enabled: bool) {
+        self.auto_reconnect_enabled.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            let mut st = self.inner.lock().unwrap();
+            st.auto_reconnect_active = false;
+            st.reconnect_attempt = 0;
+            self.bump_reconnect_generation();
+        }
+    }
+
+    pub fn trigger_immediate_reconnect(&self) {
+        if !self.auto_reconnect_enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let is_reconnecting = {
+            let st = self.inner.lock().unwrap();
+            st.auto_reconnect_active && st.active_conn.is_none() && st.last_outgoing_target.is_some()
+        };
+        if is_reconnecting {
+            let (lock, cv) = &*self.reconnect_signal;
+            let mut sig = lock.lock().unwrap();
+            sig.1 = sig.1.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    pub fn refresh_reconnect_target_if_matching(
+        &self,
+        device_id: Option<&str>,
+        addr: SocketAddr,
+        device_name: &str,
+    ) {
+        if !self.auto_reconnect_enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let matched = {
+            let mut st = self.inner.lock().unwrap();
+            if !st.auto_reconnect_active || st.active_conn.is_some() {
+                false
+            } else {
+                let id_match = match (device_id, st.last_connected_device_id.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                if id_match {
+                    st.last_outgoing_target = Some(OutgoingTarget::Addr(addr, device_name.to_string()));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if matched {
+            self.trigger_immediate_reconnect();
+        }
+    }
+
+    fn bump_reconnect_generation(&self) -> u64 {
+        let (lock, cv) = &*self.reconnect_signal;
+        let mut sig = lock.lock().unwrap();
+        sig.0 = sig.0.wrapping_add(1);
+        cv.notify_all();
+        sig.0
     }
 
     pub fn set_bulk_producer(&self, producer: Arc<dyn Fn() -> Option<WireMessage> + Send + Sync>) {
@@ -501,13 +610,22 @@ impl PeerNetworkManager {
     }
 
     pub fn connect_addr(self: &Arc<Self>, addr: SocketAddr, target_name: String) {
+        let target = OutgoingTarget::Addr(addr, target_name.clone());
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.last_outgoing_target = Some(target.clone());
+            st.was_connected_once = false;
+            st.auto_reconnect_active = false;
+            st.reconnect_attempt = 0;
+        }
+        let _ = self.bump_reconnect_generation();
         self.set_state(NetworkSessionState::Connecting {
             target_name: target_name.clone(),
         });
         let mgr = Arc::clone(self);
         let _ = thread::Builder::new()
             .name("magickvm-tcp-connect".into())
-            .spawn(move || match TcpStream::connect(addr) {
+            .spawn(move || match target.dial() {
                 Ok(stream) => mgr.attach_stream(stream, target_name),
                 Err(e) => mgr.set_state(NetworkSessionState::Error(format!("连接失败: {e}"))),
             });
@@ -520,13 +638,22 @@ impl PeerNetworkManager {
             return;
         }
         let target_name = format!("{host}:{port}");
+        let target = OutgoingTarget::HostPort(host, port, target_name.clone());
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.last_outgoing_target = Some(target.clone());
+            st.was_connected_once = false;
+            st.auto_reconnect_active = false;
+            st.reconnect_attempt = 0;
+        }
+        let _ = self.bump_reconnect_generation();
         self.set_state(NetworkSessionState::Connecting {
             target_name: target_name.clone(),
         });
         let mgr = Arc::clone(self);
         let _ = thread::Builder::new()
             .name("magickvm-tcp-connect".into())
-            .spawn(move || match TcpStream::connect((host.as_str(), port)) {
+            .spawn(move || match target.dial() {
                 Ok(stream) => mgr.attach_stream(stream, target_name),
                 Err(e) => mgr.set_state(NetworkSessionState::Error(format!("连接失败: {e}"))),
             });
@@ -536,8 +663,14 @@ impl PeerNetworkManager {
         let old = {
             let mut st = self.inner.lock().unwrap();
             st.session_state = NetworkSessionState::Idle;
+            st.last_outgoing_target = None;
+            st.last_connected_device_id = None;
+            st.was_connected_once = false;
+            st.auto_reconnect_active = false;
+            st.reconnect_attempt = 0;
             st.active_conn.take()
         };
+        let _ = self.bump_reconnect_generation();
         if let Some(c) = old {
             c.close();
         }
@@ -573,6 +706,11 @@ impl PeerNetworkManager {
                 } => {
                     if !accepted {
                         st.active_conn = None;
+                        st.last_outgoing_target = None;
+                        st.was_connected_once = false;
+                        st.auto_reconnect_active = false;
+                        st.reconnect_attempt = 0;
+                        let _ = self.bump_reconnect_generation();
                         Action::Reject { conn, remote_name }
                     } else if remote_accepted {
                         Action::TrustAndConnect {
@@ -604,6 +742,9 @@ impl PeerNetworkManager {
             }
         };
 
+        if matches!(action, Action::TrustAndConnect { .. }) {
+            // Note: finalize_trust clears auto-reconnect state cleanly
+        }
         match action {
             Action::None => {}
             Action::Reject { conn, remote_name } => {
@@ -757,6 +898,11 @@ impl PeerNetworkManager {
                     if !accepted {
                         let old = st.active_conn.take();
                         st.session_state = NetworkSessionState::Error("对端拒绝了配对请求".into());
+                        st.last_outgoing_target = None;
+                        st.was_connected_once = false;
+                        st.auto_reconnect_active = false;
+                        st.reconnect_attempt = 0;
+                        let _ = self.bump_reconnect_generation();
                         Outcome::Rejected(old)
                     } else if local_accepted {
                         Outcome::Finalize(
@@ -804,6 +950,14 @@ impl PeerNetworkManager {
     fn finalize_trust(&self, peer: TrustedPeer, platform: PeerPlatform) {
         match self.trusted_store.trust(peer.clone()) {
             Ok(()) => {
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.was_connected_once = true;
+                    st.auto_reconnect_active = false;
+                    st.reconnect_attempt = 0;
+                    st.last_connected_device_id = Some(peer.device_id.clone());
+                }
+                let _ = self.bump_reconnect_generation();
                 self.set_state(NetworkSessionState::Connected {
                     remote_device_id: peer.device_id,
                     remote_name: peer.device_name,
@@ -824,7 +978,8 @@ impl PeerNetworkManager {
         }
     }
 
-    fn on_peer_closed(&self, conn_ptr: Option<usize>, err: Option<String>) {
+    fn on_peer_closed(self: &Arc<Self>, conn_ptr: Option<usize>, err: Option<String>) {
+        let mut spawn_reconnect: Option<(u64, OutgoingTarget, usize)> = None;
         let next = {
             let mut st = self.inner.lock().unwrap();
             let active_ptr = st.active_conn.as_ref().map(|c| Arc::as_ptr(c) as usize);
@@ -832,7 +987,23 @@ impl PeerNetworkManager {
                 return;
             }
             st.active_conn = None;
-            if let Some(err_msg) = err {
+
+            if self.auto_reconnect_enabled.load(Ordering::SeqCst)
+                && st.was_connected_once
+                && st.last_outgoing_target.is_some()
+            {
+                let target = st.last_outgoing_target.clone().unwrap();
+                let attempt = st.reconnect_attempt;
+                st.reconnect_attempt = attempt.saturating_add(1);
+                st.auto_reconnect_active = true;
+                let my_gen = self.bump_reconnect_generation();
+                let state = NetworkSessionState::Connecting {
+                    target_name: format!("正在重连 {}…", target.display_name()),
+                };
+                st.session_state = state.clone();
+                spawn_reconnect = Some((my_gen, target, attempt));
+                Some(state)
+            } else if let Some(err_msg) = err {
                 st.session_state = NetworkSessionState::Error(err_msg.clone());
                 Some(NetworkSessionState::Error(err_msg))
             } else if matches!(st.session_state, NetworkSessionState::Error(_)) {
@@ -842,9 +1013,90 @@ impl PeerNetworkManager {
                 Some(NetworkSessionState::Idle)
             }
         };
+
         if let Some(s) = next {
             self.observer.on_session_state(s);
         }
+
+        if let Some((gen_id, target, initial_attempt)) = spawn_reconnect {
+            Self::spawn_reconnect_worker(Arc::clone(self), gen_id, target, initial_attempt);
+        }
+    }
+
+    fn spawn_reconnect_worker(
+        mgr: Arc<Self>,
+        expected_gen: u64,
+        mut target: OutgoingTarget,
+        mut attempt: usize,
+    ) {
+        let _ = thread::Builder::new()
+            .name("magickvm-auto-reconnect".into())
+            .spawn(move || {
+                loop {
+                    let wait_secs = reconnect_backoff_secs(attempt);
+                    let seen_wake = {
+                        let (lock, _) = &*mgr.reconnect_signal;
+                        lock.lock().unwrap().1
+                    };
+
+                    let mut aborted = false;
+                    {
+                        let (lock, cv) = &*mgr.reconnect_signal;
+                        let mut sig = lock.lock().unwrap();
+                        let res = cv
+                            .wait_timeout_while(sig, Duration::from_secs(wait_secs), |s| {
+                                s.0 == expected_gen && s.1 == seen_wake
+                            })
+                            .unwrap();
+                        sig = res.0;
+                        if sig.0 != expected_gen {
+                            aborted = true;
+                        } else if sig.1 != seen_wake {
+                            attempt = 0;
+                        }
+                    }
+
+                    if aborted || !mgr.auto_reconnect_enabled.load(Ordering::SeqCst) {
+                        return;
+                    }
+
+                    {
+                        let mut st = mgr.inner.lock().unwrap();
+                        if !st.auto_reconnect_active
+                            || st.active_conn.is_some()
+                            || st.last_outgoing_target.is_none()
+                        {
+                            return;
+                        }
+                        if let Some(updated) = &st.last_outgoing_target {
+                            target = updated.clone();
+                        }
+                        st.reconnect_attempt = attempt.saturating_add(1);
+                    }
+
+                    match target.dial() {
+                        Ok(stream) => {
+                            let still_valid = {
+                                let (lock, _) = &*mgr.reconnect_signal;
+                                let sig = lock.lock().unwrap();
+                                let st = mgr.inner.lock().unwrap();
+                                sig.0 == expected_gen
+                                    && st.auto_reconnect_active
+                                    && st.active_conn.is_none()
+                                    && mgr.auto_reconnect_enabled.load(Ordering::SeqCst)
+                            };
+                            if still_valid {
+                                let label = format!("正在重连 {}…", target.display_name());
+                                mgr.attach_stream(stream, label);
+                            }
+                            return;
+                        }
+                        Err(_) => {
+                            attempt = attempt.saturating_add(1);
+                        }
+                    }
+                }
+            });
     }
 
     fn set_state(&self, state: NetworkSessionState) {
