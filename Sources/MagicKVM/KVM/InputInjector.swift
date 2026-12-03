@@ -84,6 +84,7 @@ public final class InputInjector: @unchecked Sendable {
     private var pressedButtons: Set<UInt8> = []
     private var pressedKeys: Set<UInt16> = []
     private var pressedModifiers: Set<UInt16> = []
+    private var mouseEventNumber: Int64 = 0
 
     private let displayGeometry: DisplayGeometry
     private let eventSource: CGEventSource?
@@ -124,8 +125,7 @@ public final class InputInjector: @unchecked Sendable {
             self.cursorPoint = self.displayGeometry.clampToActiveDisplays(startPoint)
 
             DisplayGeometry.configureZeroEventSuppression(extraSource: self.eventSource)
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-            CGDisplayShowCursor(CGMainDisplayID())
+            MacCursorController.show()
             CGWarpMouseCursorPosition(self.cursorPoint)
 
             if let moveEvent = CGEvent(
@@ -166,6 +166,7 @@ public final class InputInjector: @unchecked Sendable {
                 in: self.displayGeometry.unionDisplayBounds
             )
             self.cursorPoint = hidePoint
+            MacCursorController.hide()
             DisplayGeometry.configureZeroEventSuppression(extraSource: self.eventSource)
             CGWarpMouseCursorPosition(hidePoint)
             parkCb?(prevPoint, hidePoint)
@@ -299,6 +300,7 @@ public final class InputInjector: @unchecked Sendable {
                     in: displayGeometry.unionDisplayBounds
                 )
                 cursorPoint = hidePoint
+                MacCursorController.hide()
                 DisplayGeometry.configureZeroEventSuppression(extraSource: eventSource)
                 CGWarpMouseCursorPosition(hidePoint)
 
@@ -349,6 +351,13 @@ public final class InputInjector: @unchecked Sendable {
         ) {
             ev.setDoubleValueField(.mouseEventDeltaX, value: dx)
             ev.setDoubleValueField(.mouseEventDeltaY, value: dy)
+            if eventType != .mouseMoved
+                && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+                && mouseEventNumber > 0
+            {
+                ev.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
+                ev.setIntegerValueField(.mouseEventClickState, value: 1)
+            }
             post(ev)
         }
     }
@@ -370,6 +379,19 @@ public final class InputInjector: @unchecked Sendable {
             remotePlatform: plat,
             smartMapping: smart
         )
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
+            if isDown {
+                if mouseEventNumber == 0 {
+                    let base =
+                        CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
+                        + CGEventSource.counterForEventType(.hidSystemState, eventType: .rightMouseDown)
+                        + CGEventSource.counterForEventType(.hidSystemState, eventType: .otherMouseDown)
+                    mouseEventNumber = Int64(base) + 1
+                } else {
+                    mouseEventNumber += 1
+                }
+            }
+        }
         if let ev = CGEvent(
             mouseEventSource: eventSource,
             mouseType: mouseType,
@@ -378,6 +400,9 @@ public final class InputInjector: @unchecked Sendable {
         ) {
             ev.setIntegerValueField(.mouseEventClickState, value: max(1, clickCount))
             ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+            if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 && mouseEventNumber > 0 {
+                ev.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
+            }
             ev.flags = CGEventFlags(rawValue: mappedFlags)
             post(ev)
         }
