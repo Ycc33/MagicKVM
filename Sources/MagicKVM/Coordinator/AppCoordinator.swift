@@ -16,6 +16,41 @@ private struct FastPeerTarget: Sendable {
     let exitEdgesMask: UInt8
 }
 
+private final class RuntimeDiagState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var roleText: String = "idle"
+    private var connectedCount: Int = 0
+    private var discoveredCount: Int = 0
+    private var transferCount: Int = 0
+    private var displayCount: Int = 1
+    private var listeningPort: UInt16?
+
+    func update(
+        roleText: String,
+        connectedCount: Int,
+        discoveredCount: Int,
+        transferCount: Int,
+        displayCount: Int,
+        listeningPort: UInt16?
+    ) {
+        lock.withLock {
+            self.roleText = roleText
+            self.connectedCount = connectedCount
+            self.discoveredCount = discoveredCount
+            self.transferCount = transferCount
+            self.displayCount = displayCount
+            self.listeningPort = listeningPort
+        }
+    }
+
+    func readSummary() -> String {
+        lock.withLock {
+            let portStr = listeningPort.map(String.init) ?? "nil"
+            return "role=\(roleText) peers=\(connectedCount) disc=\(discoveredCount) tx=\(transferCount) disp=\(displayCount) port=\(portStr)"
+        }
+    }
+}
+
 private final class FastRoutingState: @unchecked Sendable {
     private let lock = NSLock()
     private var edgeTargets: [ScreenEdge: FastPeerTarget] = [:]
@@ -174,8 +209,19 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var connectedPeers: [ConnectedPeerInfo] = []
     @Published public private(set) var trustedPeers: [TrustedPeer] = []
     @Published public private(set) var sessionState: NetworkSessionState = .idle
-    @Published public private(set) var kvmRole: KVMControlRole = .idle
+    @Published public private(set) var kvmRole: KVMControlRole = .idle {
+        didSet {
+            syncRuntimeDiagSnapshot()
+        }
+    }
     @Published public private(set) var lastStatusNotice: String?
+
+    @Published public var isDiagnosticLoggingEnabled: Bool {
+        didSet {
+            defaults.set(isDiagnosticLoggingEnabled, forKey: Keys.diagnosticLoggingEnabled)
+            applyDiagnosticLoggingState(userToggled: true)
+        }
+    }
 
     // 5×3 Deskflow 拓扑布局与多机控制状态
     @Published public var layoutGrid: LayoutGridConfiguration {
@@ -300,6 +346,8 @@ public final class AppCoordinator: ObservableObject {
     private var isRemoteDraggingFiles: Bool = false
     private var activeRemoteDropEdge: ScreenEdge?
 
+    private let runtimeDiagState = RuntimeDiagState()
+
     private enum Keys {
         static let edgeTowardsPeer = "MagicKVM.edgeTowardsPeer"
         static let edgeDropEnabled = "MagicKVM.edgeDropEnabled"
@@ -312,6 +360,7 @@ public final class AppCoordinator: ObservableObject {
         static let archiveIncomingScreenshotEnabled = "MagicKVM.archiveIncomingScreenshotEnabled"
         static let autoSaveScreenshotEnabled = "MagicKVM.autoSaveScreenshotEnabled"
         static let subfolderPerPeerEnabled = "MagicKVM.subfolderPerPeerEnabled"
+        static let diagnosticLoggingEnabled = "MagicKVM.diagnosticLoggingEnabled"
         static let edgeTolerance = "MagicKVM.edgeTolerance"
         static let dropDirectoryPath = "MagicKVM.dropDirectoryPath"
         static let screenshotSaveDirectoryPath = "MagicKVM.screenshotSaveDirectoryPath"
@@ -342,6 +391,7 @@ public final class AppCoordinator: ObservableObject {
         let initialArchiveScreenshot = defaults.object(forKey: Keys.archiveIncomingScreenshotEnabled) as? Bool ?? true
         let initialAutoSaveScreenshot = defaults.object(forKey: Keys.autoSaveScreenshotEnabled) as? Bool ?? false
         let initialSubfolderPerPeer = defaults.object(forKey: Keys.subfolderPerPeerEnabled) as? Bool ?? false
+        let initialDiagnosticLogging = defaults.object(forKey: Keys.diagnosticLoggingEnabled) as? Bool ?? false
         let initialEdgeTol = defaults.object(forKey: Keys.edgeTolerance) as? Double ?? 1.5
 
         let defaultDownloads = Self.defaultDropDirectory()
@@ -382,6 +432,7 @@ public final class AppCoordinator: ObservableObject {
         self.isArchiveIncomingScreenshotEnabled = initialArchiveScreenshot
         self.isAutoSaveScreenshotEnabled = initialAutoSaveScreenshot
         self.isSubfolderPerPeerEnabled = initialSubfolderPerPeer
+        self.isDiagnosticLoggingEnabled = initialDiagnosticLogging
         self.edgeTolerance = initialEdgeTol
         self.dropDirectoryURL = savedDropDir
         self.screenshotSaveDirectoryURL = savedShotsDir
@@ -576,10 +627,15 @@ public final class AppCoordinator: ObservableObject {
 
     public func startServices() {
         refreshPermissionsAndNetworkInfo()
+        syncRuntimeDiagSnapshot()
+        applyDiagnosticLoggingState(userToggled: false)
         networkManager.start(preferredPort: NetworkManager.defaultPort)
     }
 
     public func stopServices() {
+        DiagnosticLogger.shared.info("app", "MagicKVM 服务停止")
+        DiagnosticLogger.shared.stopPeriodicSampler()
+        DiagnosticLogger.shared.flushSync()
         inputCapture.isScreenshotOverlayActive = false
         inputInjector.isScreenshotOverlayActive = false
         inputCapture.stop()
@@ -587,6 +643,104 @@ public final class AppCoordinator: ObservableObject {
         edgeDropPanel.hidePanel()
         screenshotManager.closeAllPinnedScreenshots()
         networkManager.stop()
+    }
+
+    private func applyDiagnosticLoggingState(userToggled: Bool) {
+        syncRuntimeDiagSnapshot()
+        let infoDict = Bundle.main.infoDictionary ?? [:]
+        let shortVer = (infoDict["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let buildVer = (infoDict["CFBundleVersion"] as? String) ?? "unknown"
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let displayCount = displayGeometry.activeDisplayBounds.count
+        let trusted = hasAccessibilityPermission
+        let note = userToggled
+            ? (isDiagnosticLoggingEnabled
+                ? "用户开启诊断日志: ver=\(shortVer)(\(buildVer)) os=\(osVer) displays=\(displayCount) ax=\(trusted)"
+                : "用户关闭诊断日志")
+            : "MagicKVM 启动诊断日志: ver=\(shortVer)(\(buildVer)) os=\(osVer) displays=\(displayCount) ax=\(trusted)"
+
+        if isDiagnosticLoggingEnabled {
+            DiagnosticLogger.shared.setEnabled(
+                true,
+                samplerIntervalSeconds: 60,
+                samplerContextProvider: { [weak self] in
+                    self?.readRuntimeDiagSummary() ?? "role=released"
+                },
+                onStateNote: note
+            )
+        } else {
+            DiagnosticLogger.shared.setEnabled(false, onStateNote: userToggled ? note : nil)
+            if !userToggled {
+                DiagnosticLogger.shared.cleanupExpiredLogsSync()
+            }
+        }
+    }
+
+    private func syncRuntimeDiagSnapshot() {
+        let roleStr: String
+        switch kvmRole {
+        case .idle:
+            roleStr = "idle"
+        case .controllingPeer:
+            roleStr = "controlling"
+        case .controlledByPeer:
+            roleStr = "controlled"
+        }
+        runtimeDiagState.update(
+            roleText: roleStr,
+            connectedCount: connectedPeers.count,
+            discoveredCount: discoveredPeers.count,
+            transferCount: transferRecords.count,
+            displayCount: displayGeometry.activeDisplayBounds.count,
+            listeningPort: listeningPort
+        )
+    }
+
+    private nonisolated func readRuntimeDiagSummary() -> String {
+        runtimeDiagState.readSummary()
+    }
+
+    public func openLogsDirectoryInFinder() {
+        let dir = DiagnosticLogger.shared.logDirectoryURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    public func exportDiagnosticLogs() {
+        syncRuntimeDiagSnapshot()
+        let infoDict = Bundle.main.infoDictionary ?? [:]
+        let shortVer = (infoDict["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let buildVer = (infoDict["CFBundleVersion"] as? String) ?? "unknown"
+        let peerDesc = connectedPeers.map {
+            "\($0.deviceName)(\($0.deviceID.prefix(8)), \($0.platform.rawValue), v\($0.protocolVersion), out=\($0.isOutgoing))"
+        }.joined(separator: "; ")
+        let displayDesc = displayGeometry.activeDisplayBounds.enumerated().map { idx, r in
+            "[\(idx): \(Int(r.origin.x)),\(Int(r.origin.y)) \(Int(r.width))x\(Int(r.height))]"
+        }.joined(separator: " ")
+
+        let summary = """
+        Version: \(shortVer) (\(buildVer))
+        DeviceName: \(localDeviceName)
+        ListeningPort: \(listeningPort.map(String.init) ?? "nil")
+        LocalIPs: \(localIPAddresses.joined(separator: ", "))
+        AccessibilityTrusted: \(hasAccessibilityPermission)
+        ScreenCaptureTrusted: \(hasScreenCapturePermission)
+        EventTapActive: \(isEventTapActive)
+        KVMRole: \(readRuntimeDiagSummary())
+        ConnectedPeers(\(connectedPeers.count)): \(peerDesc.isEmpty ? "none" : peerDesc)
+        DiscoveredPeers: \(discoveredPeers.count)
+        LayoutNodes: \(layoutGrid.nodes.count)
+        Displays: \(displayDesc)
+        ActiveTransfers: \(transferRecords.count)
+        """
+
+        do {
+            let zipURL = try DiagnosticLogger.shared.exportDiagnosticArchive(runtimeSummary: summary)
+            NSWorkspace.shared.activateFileViewerSelecting([zipURL])
+            lastStatusNotice = "已导出诊断日志包至下载目录：\(zipURL.lastPathComponent)"
+        } catch {
+            lastStatusNotice = "导出诊断日志失败：\(error.localizedDescription)"
+        }
     }
 
     public func refreshPermissionsAndNetworkInfo() {
@@ -892,6 +1046,7 @@ public final class AppCoordinator: ObservableObject {
             inputInjector.endRemoteSession()
         }
         kvmRole = .idle
+        DiagnosticLogger.shared.info("kvm.cross", "强制切回本机控制")
         pushClipboardIfChanged()
     }
 
@@ -1004,13 +1159,19 @@ public final class AppCoordinator: ObservableObject {
         return clipboardBridge.syncChangesToPeerIfNeeded(
             force: force,
             sendText: { [weak self] text in
+                let byteLen = text.utf8.count
+                DiagnosticLogger.shared.recordClipboardSync(bytes: byteLen)
+                DiagnosticLogger.shared.info("clipboard", "发送剪贴板文本: bytes=\(byteLen)")
                 self?.networkManager.broadcast(.clipboardText(text))
             },
             sendImagePNG: { [weak self] pngData in
+                DiagnosticLogger.shared.recordClipboardSync(bytes: pngData.count)
+                DiagnosticLogger.shared.info("clipboard", "发送剪贴板图片: bytes=\(pngData.count)")
                 self?.networkManager.broadcast(.clipboardImagePNG(pngData))
             },
             sendFiles: { [weak self] fileURLs in
                 guard let self else { return }
+                DiagnosticLogger.shared.info("clipboard", "发送剪贴板文件: count=\(fileURLs.count)")
                 for peer in self.connectedPeers {
                     _ = try? self.fileTransferEngine.enqueueSend(
                         urls: fileURLs,
@@ -1038,9 +1199,32 @@ public final class AppCoordinator: ObservableObject {
 
     private func upsertTransferRecord(_ record: TransferProgressRecord) {
         if let idx = transferRecords.firstIndex(where: { $0.id == record.id }) {
+            let prevStatus = transferRecords[idx].status
             transferRecords[idx] = record
+            if prevStatus != record.status {
+                logTransferStatusTransition(record)
+            }
         } else {
             transferRecords.insert(record, at: 0)
+            logTransferStatusTransition(record)
+        }
+        syncRuntimeDiagSnapshot()
+    }
+
+    private func logTransferStatusTransition(_ record: TransferProgressRecord) {
+        switch record.status {
+        case .completed:
+            DiagnosticLogger.shared.info(
+                "transfer",
+                "文件传输完成: dir=\(record.direction.rawValue) saved=\(record.savedURLs.count) bytes=\(record.totalBytes)"
+            )
+        case .failed(let reason):
+            DiagnosticLogger.shared.warn(
+                "transfer",
+                "文件传输失败: dir=\(record.direction.rawValue) bytes=\(record.totalBytes) err=\(reason)"
+            )
+        case .inProgress:
+            break
         }
     }
 
@@ -1071,18 +1255,21 @@ extension AppCoordinator: NetworkManagerDelegate {
         Task { @MainActor in
             self.listeningPort = port
             self.localIPAddresses = NetworkManager.localIPv4Addresses()
+            self.syncRuntimeDiagSnapshot()
         }
     }
 
     nonisolated public func networkManager(_ manager: NetworkManager, didUpdateDiscoveredPeers peers: [DiscoveredPeer]) {
         Task { @MainActor in
             self.discoveredPeers = peers
+            self.syncRuntimeDiagSnapshot()
         }
     }
 
     nonisolated public func networkManager(_ manager: NetworkManager, didUpdateConnectedPeers peers: [ConnectedPeerInfo]) {
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
+                defer { self.syncRuntimeDiagSnapshot() }
                 let currentIDs = Set(peers.map(\.deviceID))
                 let newlyConnected = peers.filter { !self.knownConnectedPeerIDs.contains($0.deviceID) }
                 let droppedIDs = self.knownConnectedPeerIDs.subtracting(currentIDs)
@@ -1331,6 +1518,8 @@ extension AppCoordinator: NetworkManagerDelegate {
 
         case .clipboardText(let text):
             if isClipboardSyncEnabled {
+                DiagnosticLogger.shared.recordClipboardSync(bytes: text.utf8.count)
+                DiagnosticLogger.shared.info("clipboard", "收到远端剪贴板文本: bytes=\(text.utf8.count)")
                 if clipboardBridge.applyRemoteText(text), connectedPeers.count > 1 {
                     networkManager.broadcast(.clipboardText(text), excludingPeerID: peerID)
                 }
@@ -1338,6 +1527,8 @@ extension AppCoordinator: NetworkManagerDelegate {
 
         case .clipboardImagePNG(let pngData):
             if isClipboardSyncEnabled {
+                DiagnosticLogger.shared.recordClipboardSync(bytes: pngData.count)
+                DiagnosticLogger.shared.info("clipboard", "收到远端剪贴板图片: bytes=\(pngData.count)")
                 if clipboardBridge.applyRemoteImagePNG(pngData), connectedPeers.count > 1 {
                     networkManager.broadcast(.clipboardImagePNG(pngData), excludingPeerID: peerID)
                 }
@@ -1483,6 +1674,10 @@ extension AppCoordinator: InputCaptureDelegate {
         }
         inputCapture.setControllingRemote(true)
         kvmRole = .controllingPeer(peerName: targetPeer.deviceName)
+        DiagnosticLogger.shared.info(
+            "kvm.cross",
+            "主动切入对端: edge=\(edge.rawValue) peer=\(targetPeer.deviceName)(\(targetPeer.deviceID.prefix(8))) fastPath=\(alreadySentOnTap)"
+        )
 
         if !alreadySentOnTap {
             let mask = layoutGrid.exitEdgesMask(for: targetPeer.deviceID, activeIDs: connectedIDSet())
@@ -1558,6 +1753,7 @@ extension AppCoordinator: InputInjectorDelegate {
         inputCapture.setBeingControlledByRemote(false)
         inputCapture.showSlaveExitCursorShield(from: previousCursorPoint, at: parkedHidePoint)
         kvmRole = .idle
+        DiagnosticLogger.shared.info("kvm.cross", "从机退回出口: exitEdge=\(edge.rawValue) multi=\(isMultiProtocol)")
         if let controllerID {
             if isMultiProtocol {
                 networkManager.send(.leaveRemoteEdge(exitEdge: edge, normalizedPos: normalizedOffset), to: controllerID)

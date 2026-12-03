@@ -964,4 +964,89 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(grid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: .top)?.id, "host-1")
         XCTAssertEqual(grid.exitEdgesMask(for: LayoutGridConfiguration.localNodeID, activeIDs: ["host-1"]), ScreenEdge.top.bitMask)
     }
+
+    func testDiagnosticLoggerSwitchRotationDailyCleanupAndZipExport() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("magickvm-diag-test-\(UUID().uuidString)", isDirectory: true)
+        let logDir = root.appendingPathComponent("logs", isDirectory: true)
+        try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let logger = DiagnosticLogger(
+            logDirectory: logDir,
+            maxFileBytes: 1200,
+            maxSegmentsPerDay: 3,
+            retentionSeconds: 24 * 3600,
+            initiallyEnabled: false
+        )
+
+        // 1. 默认关闭状态：不写日志、不记录 HID 指标
+        logger.info("test", "should_not_be_written")
+        logger.recordHIDInject(durationUs: 25_000)
+        logger.flushSync()
+        XCTAssertTrue(logger.listLogFiles().isEmpty)
+        XCTAssertEqual(logger.snapshotMetrics(reset: false).injectCount, 0)
+
+        // 2. 放置过期日志（> 24h）、24h 内旧日期日志与无关非日志文件
+        let expiredLog = logDir.appendingPathComponent("magickvm-2020-01-01.log")
+        try "expired".write(to: expiredLog, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-30 * 3600)], ofItemAtPath: expiredLog.path)
+
+        let recentOldDateLog = logDir.appendingPathComponent("magickvm-2020-01-02.log")
+        try "recent-cross-day".write(to: recentOldDateLog, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 3600)], ofItemAtPath: recentOldDateLog.path)
+
+        let unrelatedFile = logDir.appendingPathComponent("keep-me.txt")
+        try "keep".write(to: unrelatedFile, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-72 * 3600)], ofItemAtPath: unrelatedFile.path)
+
+        // 3. 开启开关后清理过期日志并写入触发轮转
+        logger.setEnabled(true, onStateNote: "开启单测诊断日志")
+        let chunk = String(repeating: "A", count: 400)
+        for i in 0..<10 {
+            logger.info("bench", "line-\(i)-\(chunk)")
+        }
+        logger.recordHIDInject(durationUs: 500)
+        logger.recordHIDInject(durationUs: 25_000)
+        logger.flushSync()
+
+        XCTAssertFalse(fm.fileExists(atPath: expiredLog.path), "超过 24 小时的历史日志应自动清理")
+        XCTAssertTrue(fm.fileExists(atPath: recentOldDateLog.path), "24 小时内跨日日志应保留")
+        XCTAssertTrue(fm.fileExists(atPath: unrelatedFile.path), "非 MagicKVM 日志文件不应误删")
+
+        let filesAfterRotation = logger.listLogFiles()
+        XCTAssertFalse(filesAfterRotation.isEmpty)
+        // 当天文件最多 3 片（主文件 + .1.log + .2.log）+ 1 个 24h 内跨日文件
+        XCTAssertLessThanOrEqual(filesAfterRotation.count, 4)
+
+        let metrics = logger.snapshotMetrics(reset: true)
+        XCTAssertEqual(metrics.injectCount, 2)
+        XCTAssertEqual(metrics.maxInjectDurationUs, 25_000)
+        XCTAssertEqual(metrics.slowInjectCount, 1)
+        XCTAssertEqual(logger.snapshotMetrics(reset: false).injectCount, 0)
+
+        // 4. 导出 .zip 诊断包并校验内容
+        let zipDest = root.appendingPathComponent("diag-export.zip")
+        let exported = try logger.exportDiagnosticArchive(to: zipDest, runtimeSummary: "test-summary")
+        XCTAssertEqual(exported.path, zipDest.path)
+        let zipBytes = try Data(contentsOf: exported)
+        XCTAssertGreaterThan(zipBytes.count, 22)
+        XCTAssertEqual(Array(zipBytes.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
+
+        // 5. 关闭开关后应写入最终关闭日志并停止后续写入
+        logger.setEnabled(false, onStateNote: "关闭单测诊断日志")
+        let markerCountBefore = logger.listLogFiles().count
+        let sizesBefore = try logger.listLogFiles().map {
+            (try fm.attributesOfItem(atPath: $0.path)[.size] as? UInt64) ?? 0
+        }
+        logger.info("bench", "after_disable_should_not_appear")
+        logger.recordHIDInject(durationUs: 12_345)
+        logger.flushSync()
+        let sizesAfter = try logger.listLogFiles().map {
+            (try fm.attributesOfItem(atPath: $0.path)[.size] as? UInt64) ?? 0
+        }
+        XCTAssertEqual(logger.listLogFiles().count, markerCountBefore)
+        XCTAssertEqual(sizesAfter, sizesBefore)
+        XCTAssertEqual(logger.snapshotMetrics(reset: false).injectCount, 0)
+    }
 }

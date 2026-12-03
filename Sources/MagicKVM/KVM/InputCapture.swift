@@ -403,6 +403,7 @@ public final class InputCapture: @unchecked Sendable {
                 self._isTapRunning = false
                 self.captureThread = nil
             }
+            DiagnosticLogger.shared.error("hid.tap", "CGEventTap 创建失败，可能缺少辅助功能权限或被系统阻止")
             resultFlag.pointee = false
             startupSemaphore.signal()
             return
@@ -740,6 +741,7 @@ public final class InputCapture: @unchecked Sendable {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            DiagnosticLogger.shared.recordTapDisabled(byTimeout: type == .tapDisabledByTimeout)
             let tap = tapLock.withLock { eventTap }
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)

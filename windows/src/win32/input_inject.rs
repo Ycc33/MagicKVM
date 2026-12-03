@@ -131,6 +131,13 @@ impl InputInjector {
         let (sx, sy) = entry_point(return_edge, normalized_offset, bounds, 6.0);
         let (cx, cy) = self.display.clamp_to_virtual(sx, sy);
 
+        crate::diagnostics::info(
+            "hid.inject",
+            &format!(
+                "进入从机受控会话: returnEdge={return_edge:?} mask={exit_edges_mask} multi={is_multi_protocol}"
+            ),
+        );
+
         {
             let mut st = self.state.lock().unwrap();
             st.is_receiving = true;
@@ -169,6 +176,7 @@ impl InputInjector {
         if !was_receiving {
             return None;
         }
+        crate::diagnostics::info("hid.inject", "结束从机受控会话");
         // 将从机光标安全收纳至虚拟桌面最右像素列且上下留 64px 边距，避免在屏幕上静止残留
         let bounds = self.display.virtual_bounds();
         let hide_x = (bounds.max_x() - 1.0).round() as i32;
@@ -297,8 +305,13 @@ impl InputInjector {
             return;
         }
 
+        let diag_on = crate::diagnostics::is_enabled();
+        let t0 = if diag_on { Some(std::time::Instant::now()) } else { None };
         let (ax, ay) = self.display.to_virtual_desktop_abs(next_x, next_y);
         send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        if let Some(start) = t0 {
+            crate::diagnostics::record_hid_inject_us(start.elapsed().as_micros() as u64);
+        }
 
         if let Some((edge, ix, iy, near_edge)) = drag_evt {
             self.observer.on_remote_edge_drag_hover(edge, ix, iy, near_edge);
@@ -341,6 +354,7 @@ impl InputInjector {
         let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
         // 务必先发送 MOUSEEVENTF_LEFTUP 让 OLE DoDragDrop 完成投递，再通知关闭投送浮窗
         send_mouse_abs(ax, ay, flag);
+        crate::diagnostics::record_mouse_button_recv();
         if notify_end_drag {
             self.observer.on_remote_end_file_drag();
         }
@@ -367,9 +381,11 @@ impl InputInjector {
 
         if wheel_y != 0 {
             send_mouse_wheel(MOUSEEVENTF_WHEEL, wheel_y as u32);
+            crate::diagnostics::record_scroll_recv();
         }
         if wheel_x != 0 {
             send_mouse_wheel(MOUSEEVENTF_HWHEEL, wheel_x as u32);
+            crate::diagnostics::record_scroll_recv();
         }
     }
 
@@ -392,6 +408,7 @@ impl InputInjector {
             (vk, ext)
         };
         send_vk(mapped.0, mapped.1, is_down);
+        crate::diagnostics::record_key_recv();
     }
 
     fn handle_flags_changed(&self, mac_kc: u16, mac_flags: u64) {

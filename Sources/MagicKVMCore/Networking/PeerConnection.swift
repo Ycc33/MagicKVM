@@ -78,9 +78,13 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     private func enqueueHighPriorityLocked(_ message: WireMessage) {
+        if case .hidMouseMove = message {
+            DiagnosticLogger.shared.recordMouseMoveSent()
+        }
         if let last = highPriorityQueue.last {
             switch (last, message) {
             case (.hidMouseMove(let ldx, let ldy, let lmask), .hidMouseMove(let dx, let dy, let mask)) where lmask == mask:
+                DiagnosticLogger.shared.recordMouseMoveCoalescedSent()
                 highPriorityQueue[highPriorityQueue.count - 1] = .hidMouseMove(
                     dx: ldx + dx,
                     dy: ldy + dy,
@@ -101,6 +105,7 @@ public final class PeerConnection: @unchecked Sendable {
             }
         }
         highPriorityQueue.append(message)
+        DiagnosticLogger.shared.recordSendQueueDepth(highPriorityQueue.count)
     }
 
     /// 注册低优先级分块数据拉取器（例如 FileTransferEngine 每次提供 32KB chunk）
@@ -156,6 +161,7 @@ public final class PeerConnection: @unchecked Sendable {
             if let data, !data.isEmpty {
                 do {
                     let frames = try self.codec.append(data)
+                    DiagnosticLogger.shared.recordFrameBatchCount(frames.count)
                     var batchedCoalesced: [WireMessage] = []
                     batchedCoalesced.reserveCapacity(frames.count)
                     for frame in frames {
@@ -167,6 +173,7 @@ public final class PeerConnection: @unchecked Sendable {
                         self.eventHandler?(.message(msg))
                     }
                 } catch {
+                    DiagnosticLogger.shared.error("net.peer", "协议解包或解密失败: \(error.localizedDescription)")
                     self.closeInternal(notifyClosed: false, errorMessage: "协议解包或解密失败: \(error.localizedDescription)")
                     return
                 }
@@ -213,9 +220,13 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     private static func appendCoalescingHID(_ list: inout [WireMessage], message: WireMessage) {
+        if case .hidMouseMove = message {
+            DiagnosticLogger.shared.recordMouseMoveRecv()
+        }
         if let last = list.last {
             switch (last, message) {
             case (.hidMouseMove(let ldx, let ldy, let lmask), .hidMouseMove(let dx, let dy, let mask)) where lmask == mask:
+                DiagnosticLogger.shared.recordMouseMoveCoalescedRecv()
                 list[list.count - 1] = .hidMouseMove(
                     dx: ldx + dx,
                     dy: ldy + dy,
@@ -302,8 +313,10 @@ public final class PeerConnection: @unchecked Sendable {
         let handler = eventHandler
         eventHandler = nil
         if let errorMessage {
+            DiagnosticLogger.shared.warn("net.peer", "PeerConnection 异常关闭(outgoing=\(isOutgoing)): \(errorMessage)")
             handler?(.failed(errorMessage))
         } else if notifyClosed {
+            DiagnosticLogger.shared.info("net.peer", "PeerConnection 正常关闭(outgoing=\(isOutgoing))")
             handler?(.closed)
         }
     }
