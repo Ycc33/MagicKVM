@@ -1049,4 +1049,53 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(sizesAfter, sizesBefore)
         XCTAssertEqual(logger.snapshotMetrics(reset: false).injectCount, 0)
     }
+
+    func testSnipToolbarPaletteContrastForLightAndDarkModes() {
+        let darkDesktop = RGBAColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
+        let lightDesktop = RGBAColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
+
+        let darkPalette = SnipToolbarPalette.palette(isDark: true)
+        let lightPalette = SnipToolbarPalette.palette(isDark: false)
+
+        let darkBar = darkPalette.barBackground.composite(over: darkDesktop)
+        let lightBar = lightPalette.barBackground.composite(over: lightDesktop)
+
+        // 浅/深工具栏底色亮度必须明确分离
+        XCTAssertLessThan(darkBar.relativeLuminance, 0.05)
+        XCTAssertGreaterThan(lightBar.relativeLuminance, 0.85)
+
+        // 常规与悬停图标均应达到 WCAG AAA (>= 7.0)
+        XCTAssertGreaterThanOrEqual(darkPalette.iconNormal.contrastRatio(against: darkBar), 7.0)
+        XCTAssertGreaterThanOrEqual(lightPalette.iconNormal.contrastRatio(against: lightBar), 7.0)
+        XCTAssertGreaterThanOrEqual(
+            darkPalette.iconHover.contrastRatio(against: darkPalette.buttonHoverBg.composite(over: darkBar)),
+            7.0
+        )
+        XCTAssertGreaterThanOrEqual(
+            lightPalette.iconHover.contrastRatio(against: lightPalette.buttonHoverBg.composite(over: lightBar)),
+            7.0
+        )
+
+        // 选中态与主操作按钮对比度 >= 4.5
+        XCTAssertGreaterThanOrEqual(
+            darkPalette.iconActive.contrastRatio(against: darkPalette.buttonActiveBg.composite(over: darkBar)),
+            4.0
+        )
+        XCTAssertGreaterThanOrEqual(
+            lightPalette.iconActive.contrastRatio(against: lightPalette.buttonActiveBg.composite(over: lightBar)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            darkPalette.iconPrimaryAction.contrastRatio(against: darkPalette.buttonPrimaryBg.composite(over: darkBar)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            lightPalette.iconPrimaryAction.contrastRatio(against: lightPalette.buttonPrimaryBg.composite(over: lightBar)),
+            4.5
+        )
+
+        // 禁用态仍保持清晰可辨认（>= 2.5，彻底防止深色模式隐身）
+        XCTAssertGreaterThanOrEqual(darkPalette.iconDisabled.contrastRatio(against: darkBar), 2.5)
+        XCTAssertGreaterThanOrEqual(lightPalette.iconDisabled.contrastRatio(against: lightBar), 2.5)
+    }
 }

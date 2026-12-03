@@ -106,26 +106,90 @@ private enum DragMode {
     case erasing
 }
 
-/// 带悬停亮底的紧凑图标按钮
+private extension RGBAColor {
+    var nsColor: NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+    var cgColor: CGColor {
+        nsColor.cgColor
+    }
+}
+
+/// 带悬停亮底、显式浅/深色自适应与禁用态清晰渲染的紧凑图标按钮
 private final class SnipToolbarIconButton: NSButton {
     var isActiveTool: Bool = false {
-        didSet { updateHighlight() }
+        didSet { updateVisualState() }
+    }
+    var isPrimaryAction: Bool = false {
+        didSet { updateVisualState() }
     }
     private var isHovered: Bool = false {
-        didSet { updateHighlight() }
+        didSet { updateVisualState() }
     }
+    private var isDarkPalette: Bool = true
+    private var symbolSpec: (name: String, pointSize: CGFloat, weight: NSFont.Weight, description: String?)?
+    private var textBadgeSpec: (title: String, fontSize: CGFloat, weight: NSFont.Weight)?
     private var hoverArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        title = ""
+        imagePosition = .imageOnly
+        setButtonType(.momentaryChange)
         isBordered = false
         wantsLayer = true
-        layer?.cornerRadius = 5
+        layer?.cornerRadius = 6
         imageScaling = .scaleProportionallyDown
+        if let btnCell = cell as? NSButtonCell {
+            // 禁用原生禁用态二次调暗，改为使用调色板指定的精确禁用色，避免深色模式下糊成暗灰
+            btnCell.imageDimsWhenDisabled = false
+            btnCell.highlightsBy = []
+        }
+        refreshAppearance(isDark: Self.detectDarkAppearance(self))
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshAppearance(isDark: Self.detectDarkAppearance(self))
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance(isDark: Self.detectDarkAppearance(self))
+    }
+
+    func refreshAppearance(isDark: Bool) {
+        isDarkPalette = isDark
+        updateVisualState()
+    }
+
+    func setSymbol(
+        _ name: String,
+        pointSize: CGFloat = 13.5,
+        weight: NSFont.Weight = .medium,
+        accessibilityDescription: String? = nil
+    ) {
+        symbolSpec = (name, pointSize, weight, accessibilityDescription)
+        textBadgeSpec = nil
+        updateVisualState()
+    }
+
+    func setTextBadge(
+        _ text: String,
+        fontSize: CGFloat = 12,
+        weight: NSFont.Weight = .semibold
+    ) {
+        textBadgeSpec = (text, fontSize, weight)
+        symbolSpec = nil
+        updateVisualState()
+    }
+
+    private static func detectDarkAppearance(_ view: NSView) -> Bool {
+        view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
     override func updateTrackingAreas() {
@@ -151,23 +215,62 @@ private final class SnipToolbarIconButton: NSButton {
         isHovered = false
     }
 
-    private func updateHighlight() {
+    private func updateVisualState() {
+        let palette = SnipToolbarPalette.palette(isDark: isDarkPalette)
+        let bgColor: NSColor
+        let iconColor: NSColor
+
         if isActiveTool {
-            layer?.backgroundColor = NSColor(srgbRed: 0.125, green: 0.502, blue: 0.969, alpha: 0.88).cgColor
-            contentTintColor = .white
-        } else if isHovered && isEnabled {
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-            contentTintColor = .white
+            bgColor = palette.buttonActiveBg.nsColor
+            iconColor = palette.iconActive.nsColor
+        } else if isPrimaryAction && isEnabled {
+            bgColor = isHovered ? palette.buttonPrimaryHoverBg.nsColor : palette.buttonPrimaryBg.nsColor
+            iconColor = palette.iconPrimaryAction.nsColor
+        } else if !isEnabled {
+            bgColor = .clear
+            iconColor = palette.iconDisabled.nsColor
+        } else if isHovered {
+            bgColor = palette.buttonHoverBg.nsColor
+            iconColor = palette.iconHover.nsColor
         } else {
-            layer?.backgroundColor = NSColor.clear.cgColor
-            contentTintColor = isEnabled
-                ? NSColor(white: 0.92, alpha: 1.0)
-                : NSColor(white: 0.5, alpha: 0.55)
+            bgColor = .clear
+            iconColor = palette.iconNormal.nsColor
+        }
+
+        layer?.backgroundColor = bgColor.cgColor
+        contentTintColor = nil
+
+        if let sym = symbolSpec {
+            let config = NSImage.SymbolConfiguration(pointSize: sym.pointSize, weight: sym.weight)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [iconColor]))
+            if let rendered = NSImage(systemSymbolName: sym.name, accessibilityDescription: sym.description)?
+                .withSymbolConfiguration(config) {
+                rendered.isTemplate = false
+                self.image = rendered
+            }
+        } else if let badge = textBadgeSpec {
+            let imgSize = NSSize(width: 30, height: 18)
+            let img = NSImage(size: imgSize, flipped: false) { rect in
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: badge.fontSize, weight: badge.weight),
+                    .foregroundColor: iconColor
+                ]
+                let attr = NSAttributedString(string: badge.title, attributes: attrs)
+                let sz = attr.size()
+                let drawPt = NSPoint(
+                    x: ((rect.width - sz.width) * 0.5).rounded(),
+                    y: ((rect.height - sz.height) * 0.5).rounded()
+                )
+                attr.draw(at: drawPt)
+                return true
+            }
+            img.isTemplate = false
+            self.image = img
         }
     }
 
     override var isEnabled: Bool {
-        didSet { updateHighlight() }
+        didSet { updateVisualState() }
     }
 }
 
@@ -250,6 +353,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private var textSizeDividerView: NSView?
     private var colorButtons: [NSButton] = []
     private var widthButtons: [SnipToolbarIconButton] = []
+    private var separatorViews: [NSView] = []
+    private var allToolbarButtons: [SnipToolbarIconButton] = []
+
+    private var isDarkAppearance: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
 
     init(captured: CapturedScreen, canShareToPeer: Bool) {
         self.captured = captured
@@ -298,6 +407,12 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         layer?.contentsScale = window?.backingScaleFactor ?? captured.backingScaleFactor
+        applyToolbarAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyToolbarAppearance()
     }
 
     override func updateTrackingAreas() {
@@ -755,7 +870,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         ctx.setFillColor(NSColor(white: 0.12, alpha: 0.90).cgColor)
         ctx.addPath(path)
         ctx.fillPath()
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.26).cgColor)
         ctx.setLineWidth(1.0)
         ctx.addPath(path)
         ctx.strokePath()
@@ -841,22 +956,14 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
     private func setupToolbars() {
         setupPrimaryToolbar()
         setupSecondaryBar()
+        applyToolbarAppearance()
         refreshToolbarState()
     }
 
     private func setupPrimaryToolbar() {
         toolbarContainer.wantsLayer = true
-        toolbarContainer.layer?.backgroundColor = NSColor(srgbRed: 0.145, green: 0.145, blue: 0.155, alpha: 0.95).cgColor
-        toolbarContainer.layer?.cornerRadius = 7
+        toolbarContainer.layer?.cornerRadius = 8
         toolbarContainer.layer?.borderWidth = 1
-        toolbarContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        toolbarContainer.shadow = {
-            let s = NSShadow()
-            s.shadowBlurRadius = 10
-            s.shadowOffset = NSSize(width: 0, height: -2)
-            s.shadowColor = NSColor.black.withAlphaComponent(0.45)
-            return s
-        }()
         toolbarContainer.isHidden = true
 
         let row = NSStackView()
@@ -919,7 +1026,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         row.addArrangedSubview(makeIconButton(symbol: "square.and.arrow.down", tip: "保存为 PNG (⌘S)", action: #selector(onSave)))
         let copyBtn = makeIconButton(symbol: "doc.on.doc", tip: "复制到剪贴板并完成 (Enter / 双击)", action: #selector(onCopy))
-        copyBtn.contentTintColor = NSColor(srgbRed: 0.30, green: 0.68, blue: 1.0, alpha: 1.0)
+        copyBtn.isPrimaryAction = true
         row.addArrangedSubview(copyBtn)
 
         toolbarContainer.addSubview(row)
@@ -934,10 +1041,8 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
     private func setupSecondaryBar() {
         secondaryContainer.wantsLayer = true
-        secondaryContainer.layer?.backgroundColor = NSColor(srgbRed: 0.145, green: 0.145, blue: 0.155, alpha: 0.95).cgColor
-        secondaryContainer.layer?.cornerRadius = 7
+        secondaryContainer.layer?.cornerRadius = 8
         secondaryContainer.layer?.borderWidth = 1
-        secondaryContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         secondaryContainer.isHidden = true
 
         let row = NSStackView()
@@ -982,10 +1087,8 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         // 文字字号指示标签（仅选中文字工具时显示，提示滚轮实时缩放字号）
         let sizeBadge = NSTextField(labelWithString: "18 pt")
         sizeBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-        sizeBadge.textColor = .white
         sizeBadge.alignment = .center
         sizeBadge.wantsLayer = true
-        sizeBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
         sizeBadge.layer?.cornerRadius = 4
         sizeBadge.toolTip = "滚动鼠标滚轮实时调节文字大小（12–96 pt）"
         sizeBadge.widthAnchor.constraint(equalToConstant: 46).isActive = true
@@ -1000,10 +1103,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let dotSizes: [(CGFloat, String)] = [(6, "细"), (10, "中"), (15, "粗")]
         for (idx, pair) in dotSizes.enumerated() {
             let btn = makeIconButton(symbol: "circle.fill", tip: "线宽：\(pair.1)", action: #selector(onSelectWidth(_:)), width: 24, height: 22)
-            btn.image = NSImage(
-                systemSymbolName: "circle.fill",
-                accessibilityDescription: pair.1
-            )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pair.0, weight: .regular))
+            btn.setSymbol("circle.fill", pointSize: pair.0, weight: .regular, accessibilityDescription: pair.1)
             btn.tag = idx
             widthButtons.append(btn)
             row.addArrangedSubview(btn)
@@ -1047,17 +1147,17 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         height: CGFloat = 26
     ) -> SnipToolbarIconButton {
         let btn = SnipToolbarIconButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+        btn.setSymbol(symbol, pointSize: 13.5, weight: .medium, accessibilityDescription: tip)
         btn.toolTip = tip
         btn.target = self
         btn.action = action
         btn.widthAnchor.constraint(equalToConstant: width).isActive = true
         btn.heightAnchor.constraint(equalToConstant: height).isActive = true
+        allToolbarButtons.append(btn)
         return btn
     }
 
-    /// 将中文字符绘制为模板图像按钮，避免系统 SF Symbol `"textformat"` 在中文环境下显示为「格式」
+    /// 按需使用精确前景色渲染文字徽章，确保浅色/深色模式下均清晰锐利
     private func makeTextTemplateButton(
         title: String,
         tip: String,
@@ -1066,38 +1166,55 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         height: CGFloat = 26
     ) -> SnipToolbarIconButton {
         let btn = SnipToolbarIconButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        let imgSize = NSSize(width: 30, height: 18)
-        let img = NSImage(size: imgSize, flipped: false) { rect in
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: NSColor.labelColor
-            ]
-            let attr = NSAttributedString(string: title, attributes: attrs)
-            let sz = attr.size()
-            let drawPt = NSPoint(
-                x: ((rect.width - sz.width) * 0.5).rounded(),
-                y: ((rect.height - sz.height) * 0.5).rounded()
-            )
-            attr.draw(at: drawPt)
-            return true
-        }
-        img.isTemplate = true
-        btn.image = img
+        btn.setTextBadge(title, fontSize: 12, weight: .semibold)
         btn.toolTip = tip
         btn.target = self
         btn.action = action
         btn.widthAnchor.constraint(equalToConstant: width).isActive = true
         btn.heightAnchor.constraint(equalToConstant: height).isActive = true
+        allToolbarButtons.append(btn)
         return btn
     }
 
     private func makeSeparator() -> NSView {
         let v = NSView()
         v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
         v.widthAnchor.constraint(equalToConstant: 1).isActive = true
         v.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        separatorViews.append(v)
         return v
+    }
+
+    private func applyToolbarAppearance() {
+        let dark = isDarkAppearance
+        let palette = SnipToolbarPalette.palette(isDark: dark)
+
+        for container in [toolbarContainer, secondaryContainer] {
+            container.layer?.backgroundColor = palette.barBackground.cgColor
+            container.layer?.borderColor = palette.barBorder.cgColor
+            let shadow = NSShadow()
+            shadow.shadowBlurRadius = 10
+            shadow.shadowOffset = NSSize(width: 0, height: -2)
+            shadow.shadowColor = palette.shadowColor.nsColor
+            container.shadow = shadow
+        }
+
+        for div in separatorViews {
+            div.layer?.backgroundColor = palette.separator.cgColor
+        }
+
+        textSizeLabel?.textColor = palette.badgeText.nsColor
+        textSizeLabel?.layer?.backgroundColor = palette.badgeBg.cgColor
+
+        for btn in allToolbarButtons {
+            btn.refreshAppearance(isDark: dark)
+        }
+
+        for (idx, btn) in colorButtons.enumerated() {
+            let selected = AnnotationColorPreset.presets[idx] == activeColor
+            btn.layer?.borderWidth = selected ? 2.0 : 1.0
+            btn.layer?.borderColor = (selected ? palette.colorSwatchSelectedBorder : palette.colorSwatchBorder).cgColor
+        }
     }
 
     private func hideToolbars() {
@@ -1159,8 +1276,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         let shapeSymbol = isShapeActive
             ? (activeShapeFilled ? (activeTool == .rect ? "rectangle.fill" : "circle.fill") : activeTool.symbolName)
             : "square.on.circle"
-        shapeBtn?.image = NSImage(systemSymbolName: shapeSymbol, accessibilityDescription: "图形标注")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+        shapeBtn?.setSymbol(shapeSymbol, pointSize: 13.5, weight: .medium, accessibilityDescription: "图形标注")
 
         for (tool, btn) in toolButtons {
             btn.isActiveTool = (tool == activeTool)
@@ -1170,8 +1286,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
             let arrowTip = activeArrowHasHead
                 ? "带箭头（可在下方切换无箭头直线，按住 Shift 锁定水平/垂直/45°）"
                 : "无箭头直线（可在下方切换带箭头，按住 Shift 锁定水平/垂直/45°）"
-            arrowBtn.image = NSImage(systemSymbolName: arrowSymbol, accessibilityDescription: arrowTip)?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+            arrowBtn.setSymbol(arrowSymbol, pointSize: 13.5, weight: .medium, accessibilityDescription: arrowTip)
             arrowBtn.toolTip = arrowTip
         }
 
@@ -1197,10 +1312,11 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         textSizeDividerView?.isHidden = !isTextActive
         textSizeLabel?.stringValue = "\(Int(activeTextFontSize.rounded())) pt"
 
+        let palette = SnipToolbarPalette.palette(isDark: isDarkAppearance)
         for (idx, btn) in colorButtons.enumerated() {
             let selected = AnnotationColorPreset.presets[idx] == activeColor
             btn.layer?.borderWidth = selected ? 2.0 : 1.0
-            btn.layer?.borderColor = (selected ? NSColor.white : NSColor.black.withAlphaComponent(0.45)).cgColor
+            btn.layer?.borderColor = (selected ? palette.colorSwatchSelectedBorder : palette.colorSwatchBorder).cgColor
         }
 
         let widths: [CGFloat] = [2.0, 4.0, 7.5]
@@ -1210,6 +1326,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
 
         undoButton?.isEnabled = !undoHistory.isEmpty
         redoButton?.isEnabled = !redoHistory.isEmpty
+        applyToolbarAppearance()
     }
 
     @objc private func onTapShapeGroup() {
@@ -1397,6 +1514,7 @@ private final class SnipCanvasView: NSView, NSTextFieldDelegate {
         activeTextClickPoint = point
         let font = NSFont.systemFont(ofSize: activeTextFontSize, weight: .semibold)
         let field = NSTextField(frame: NSRect(x: point.x, y: point.y - 16, width: 260, height: 32))
+        field.appearance = NSAppearance(named: .darkAqua)
         field.isBordered = true
         field.bezelStyle = .roundedBezel
         field.backgroundColor = NSColor.black.withAlphaComponent(0.78)
