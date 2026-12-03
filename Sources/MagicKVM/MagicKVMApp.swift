@@ -87,12 +87,16 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
 
         let pop = NSPopover()
         pop.behavior = .transient
+        pop.animates = true
         pop.contentViewController = NSHostingController(
             rootView: StatusMenuView(
                 coordinator: coordinator,
                 onOpenMainWindow: { [weak self] in
                     self?.popover?.performClose(nil)
                     self?.showMainWindow()
+                },
+                onDismissPopover: { [weak self] in
+                    self?.popover?.performClose(nil)
                 },
                 onQuit: {
                     NSApp.terminate(nil)
