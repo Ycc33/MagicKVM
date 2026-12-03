@@ -32,13 +32,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, IsWindowVisible, LoadCursorW,
     LoadIconW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
-    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE,
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::canvas_ui::{BrandEmblemMode, PixelCanvas};
@@ -75,7 +75,7 @@ const ACCENT_BLUE: u32 = 0x2F84F6;
 const ACCENT_BLUE_HOVER: u32 = 0x459BFF;
 const COLOR_GREEN: u32 = 0x34D399;
 const COLOR_ORANGE: u32 = 0xF59E0B;
-const COLOR_PURPLE: u32 = 0xA855F7;
+const COLOR_PURPLE: u32 = 0xC084FC;
 const COLOR_RED: u32 = 0xF87171;
 const TEXT_PRIMARY: u32 = 0xF2F5FA;
 const TEXT_SECONDARY: u32 = 0x9CA3AF;
@@ -115,6 +115,8 @@ enum UiAction {
     ResetEdgeDefault,
     SetEdge(ScreenEdge),
     RefreshDiscovery,
+    LanPrevPage,
+    LanNextPage,
     ConnectDiscovered(usize),
     FocusIp,
     FocusPort,
@@ -155,6 +157,7 @@ enum DragKind {
         index: usize,
         name: String,
         is_windows: bool,
+        is_connected: bool,
     },
 }
 
@@ -279,8 +282,9 @@ struct GuiState {
     hits: Vec<HitRegion>,
     grid_cells: Vec<GridCellRect>,
     peer_card_rect: Option<RECT>,
-    discovered_drag_rects: Vec<(RECT, usize, String, bool)>,
+    discovered_drag_rects: Vec<(RECT, usize, String, bool, bool)>,
     drag: Option<DragState>,
+    lan_page: usize,
     transfer_scroll: i32,
     trusted_scroll: i32,
     f1_hotkey_registered: bool,
@@ -389,6 +393,7 @@ pub fn run_gui() {
             peer_card_rect: None,
             discovered_drag_rects: Vec::new(),
             drag: None,
+            lan_page: 0,
             transfer_scroll: 0,
             trusted_scroll: 0,
             f1_hotkey_registered: false,
@@ -503,23 +508,22 @@ unsafe extern "system" fn main_wnd_proc(
                     let guard = cell.lock().unwrap();
                     guard.as_ref().map(|st| {
                         (
+                            Arc::clone(&st.coord),
                             st.coord.take_pending_remote_pins(),
                             st.coord.display.primary_bounds(),
-                            st.coord.make_snip_callbacks(),
                         )
                     })
                 };
-                if let Some((items, bounds, _)) = pending_ctx {
-                    if let Some(guard_st) = cell.lock().unwrap().as_ref() {
-                        for png in items {
-                            snipaste::show_pinned_from_png(
-                                &png,
-                                None,
-                                None,
-                                bounds,
-                                guard_st.coord.make_snip_callbacks(),
-                            );
-                        }
+                // 必须在释放 GUI_STATE 锁后再创建贴图窗口，避免同步回调重入导致死锁
+                if let Some((coord, items, bounds)) = pending_ctx {
+                    for png in items {
+                        snipaste::show_pinned_from_png(
+                            &png,
+                            None,
+                            None,
+                            bounds,
+                            coord.make_snip_callbacks(),
+                        );
                     }
                 }
             }
@@ -563,6 +567,19 @@ unsafe extern "system" fn main_wnd_proc(
                 );
             }
             let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = lparam as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let dpi = GUI_STATE
+                    .get()
+                    .and_then(|c| c.lock().unwrap().as_ref().map(|st| st.dpi))
+                    .unwrap_or_else(|| display::system_dpi());
+                let s = (dpi as f32 / 96.0).max(1.0);
+                (*mmi).ptMinTrackSize.x = (860.0 * s).round() as i32;
+                (*mmi).ptMinTrackSize.y = (660.0 * s).round() as i32;
+            }
             0
         }
         WM_SIZE => {
@@ -660,13 +677,14 @@ unsafe extern "system" fn main_wnd_proc(
                                 }
                             }
                             if !started_drag {
-                                for (r, idx, name, is_win) in &st.discovered_drag_rects {
+                                for (r, idx, name, is_win, is_conn) in &st.discovered_drag_rects {
                                     if pt_in_rect(r, x, y) {
                                         st.drag = Some(DragState {
                                             kind: DragKind::DiscoveredPeer {
                                                 index: *idx,
                                                 name: name.clone(),
                                                 is_windows: *is_win,
+                                                is_connected: *is_conn,
                                             },
                                             start_x: x,
                                             start_y: y,
@@ -704,9 +722,11 @@ unsafe extern "system" fn main_wnd_proc(
                                 drag_drop_result = Some((d.kind, edge));
                             }
                         } else {
-                            // 未拖动则作为普通点击处理
-                            if let DragKind::DiscoveredPeer { index, .. } = d.kind {
-                                clicked_action = Some(UiAction::ConnectDiscovered(index));
+                            // 未拖动则作为普通点击处理；已连接的设备不再重复触发连入
+                            if let DragKind::DiscoveredPeer { index, is_connected, .. } = d.kind {
+                                if !is_connected {
+                                    clicked_action = Some(UiAction::ConnectDiscovered(index));
+                                }
                             }
                         }
                     } else {
@@ -721,8 +741,10 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some((kind, edge)) = drag_drop_result {
                 if let Some(coord) = get_coord() {
                     coord.set_edge_towards_peer(edge);
-                    if let DragKind::DiscoveredPeer { index, .. } = kind {
-                        coord.connect_discovered(index);
+                    if let DragKind::DiscoveredPeer { index, is_connected, .. } = kind {
+                        if !is_connected {
+                            coord.connect_discovered(index);
+                        }
                     }
                 }
             } else if let Some(act) = clicked_action {
@@ -758,7 +780,13 @@ unsafe extern "system" fn main_wnd_proc(
             let step = if delta > 0 { -1 } else { 1 };
             if let Some(cell) = GUI_STATE.get() {
                 if let Some(st) = cell.lock().unwrap().as_mut() {
-                    if st.active_tab == 2 {
+                    if st.active_tab == 0 && st.active_subtab == 0 {
+                        if step < 0 {
+                            st.lan_page = st.lan_page.saturating_sub(1);
+                        } else {
+                            st.lan_page = st.lan_page.saturating_add(1);
+                        }
+                    } else if st.active_tab == 2 {
                         st.transfer_scroll = (st.transfer_scroll + step).max(0);
                     } else if st.active_tab == 3 {
                         st.trusted_scroll = (st.trusted_scroll + step).max(0);
@@ -974,7 +1002,22 @@ unsafe fn execute_action(hwnd: HWND, action: UiAction) {
         UiAction::PairReject => coord.respond_to_pairing(false),
         UiAction::ResetEdgeDefault => coord.set_edge_towards_peer(ScreenEdge::Right),
         UiAction::SetEdge(edge) => coord.set_edge_towards_peer(edge),
-        UiAction::RefreshDiscovery => coord.refresh_network_discovery(),
+        UiAction::RefreshDiscovery => {
+            if let Some(st) = cell.lock().unwrap().as_mut() {
+                st.lan_page = 0;
+            }
+            coord.refresh_network_discovery();
+        }
+        UiAction::LanPrevPage => {
+            if let Some(st) = cell.lock().unwrap().as_mut() {
+                st.lan_page = st.lan_page.saturating_sub(1);
+            }
+        }
+        UiAction::LanNextPage => {
+            if let Some(st) = cell.lock().unwrap().as_mut() {
+                st.lan_page = st.lan_page.saturating_add(1);
+            }
+        }
         UiAction::ConnectDiscovered(idx) => coord.connect_discovered(idx),
         UiAction::FocusIp => {
             if let Some(st) = cell.lock().unwrap().as_mut() {
@@ -1391,12 +1434,13 @@ fn draw_pairing_banner(
         font_kind: FontKind::Section,
         flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     });
+    let short_id: String = remote_id.chars().take(8).collect();
     let hint = if local_accepted && !remote_accepted {
         "本机已同意，正在等待对方设备上点击确认…".to_string()
     } else if remote_accepted {
-        format!("对方已同意配对，请核对 6 位安全码一致后点击信任（{}）", &remote_id[..remote_id.len().min(8)])
+        format!("对方已同意配对，请核对 6 位安全码一致后点击信任（{short_id}）")
     } else {
-        format!("请核对两台设备上显示的 6 位安全配对码完全一致（{}）", &remote_id[..remote_id.len().min(8)])
+        format!("请核对两台设备上显示的 6 位安全配对码完全一致（{short_id}）")
     };
     texts.push(TextCmd {
         text: hint,
@@ -1699,13 +1743,18 @@ fn draw_subtab_topology(
                     font_kind: FontKind::Small,
                     flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 });
+                let (local_badge, badge_rgb) = match snap.kvm_role {
+                    KvmRole::ControllingPeer(_) => ("本机主控", ACCENT_BLUE),
+                    KvmRole::ControlledByPeer(_) => ("本机被控", COLOR_PURPLE),
+                    KvmRole::Idle => ("本机", ACCENT_BLUE),
+                };
                 let cap_w = (58.0 * s) as i32;
                 let cap_h = (16.0 * s) as i32;
                 let cap_x = cx + (cw - cap_w) / 2;
                 let cap_y = cy + ch - (20.0 * s) as i32;
-                canvas.fill_rrect(cap_x as f32, cap_y as f32, cap_w as f32, cap_h as f32, cap_h as f32 * 0.5, ACCENT_BLUE, 0.80);
+                canvas.fill_rrect(cap_x as f32, cap_y as f32, cap_w as f32, cap_h as f32, cap_h as f32 * 0.5, badge_rgb, 0.80);
                 texts.push(TextCmd {
-                    text: "本机主控".into(),
+                    text: local_badge.into(),
                     rect: make_rect(cap_x, cap_y, cap_w, cap_h),
                     color_rgb: 0xFFFFFF,
                     font_kind: FontKind::Small,
@@ -1798,45 +1847,91 @@ fn draw_subtab_topology(
 
     let lx = x + (14.0 * s) as i32;
     let ly = lan_y + (10.0 * s) as i32;
-    texts.push(TextCmd {
-        text: "局域网发现设备（点击连入，或拖至上方网格任意方位）".into(),
-        rect: make_rect(lx, ly, w - (120.0 * s) as i32, (20.0 * s) as i32),
-        color_rgb: TEXT_PRIMARY,
-        font_kind: FontKind::BodyBold,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    });
+    let avail_w = (w - (28.0 * s) as i32).max(200);
+    let chip_gap = (10.0 * s) as i32;
+    let min_chip_w = (284.0 * s) as i32;
+    let cols = ((avail_w + chip_gap) / (min_chip_w + chip_gap).max(1)).clamp(1, 4) as usize;
+    let total_peers = snap.discovered_peers.len();
+    let total_pages = total_peers.div_ceil(cols).max(1);
+    st.lan_page = st.lan_page.min(total_pages - 1);
+
     let ref_w = (76.0 * s) as i32;
+    let ref_x = x + w - (14.0 * s) as i32 - ref_w;
+    let mut header_right = ref_x - (8.0 * s) as i32;
     draw_pill_button(
         canvas,
         texts,
         st,
-        make_rect(x + w - (14.0 * s) as i32 - ref_w, ly - 2, ref_w, (24.0 * s) as i32),
+        make_rect(ref_x, ly - 2, ref_w, (24.0 * s) as i32),
         "刷新发现",
         PillTone::Subtle,
         s,
         UiAction::RefreshDiscovery,
     );
 
+    if total_pages > 1 {
+        let nav_w = (26.0 * s) as i32;
+        let page_lbl_w = (44.0 * s) as i32;
+        let next_x = header_right - nav_w;
+        draw_pill_button(
+            canvas,
+            texts,
+            st,
+            make_rect(next_x, ly - 2, nav_w, (24.0 * s) as i32),
+            "›",
+            PillTone::Subtle,
+            s,
+            UiAction::LanNextPage,
+        );
+        let lbl_x = next_x - page_lbl_w - (4.0 * s) as i32;
+        texts.push(TextCmd {
+            text: format!("{}/{}", st.lan_page + 1, total_pages),
+            rect: make_rect(lbl_x, ly - 2, page_lbl_w, (24.0 * s) as i32),
+            color_rgb: TEXT_SECONDARY,
+            font_kind: FontKind::Small,
+            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+        let prev_x = lbl_x - nav_w - (4.0 * s) as i32;
+        draw_pill_button(
+            canvas,
+            texts,
+            st,
+            make_rect(prev_x, ly - 2, nav_w, (24.0 * s) as i32),
+            "‹",
+            PillTone::Subtle,
+            s,
+            UiAction::LanPrevPage,
+        );
+        header_right = prev_x - (10.0 * s) as i32;
+    }
+
+    texts.push(TextCmd {
+        text: "局域网发现设备（点击连入，或拖至上方网格任意方位）".into(),
+        rect: make_rect(lx, ly, (header_right - lx).max(120), (20.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::BodyBold,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
     let chip_y = ly + (28.0 * s) as i32;
-    let chip_h = (48.0 * s) as i32;
+    let chip_h = (50.0 * s) as i32;
     if snap.discovered_peers.is_empty() {
-        let empty_r = make_rect(lx, chip_y, w - (28.0 * s) as i32, chip_h);
-        canvas.fill_rrect(empty_r.left as f32, empty_r.top as f32, (empty_r.right - empty_r.left) as f32, chip_h as f32, 9.0 * s, 0xFFFFFF, 0.03);
+        let empty_r = make_rect(lx, chip_y, avail_w, chip_h);
+        canvas.fill_rrect(empty_r.left as f32, empty_r.top as f32, avail_w as f32, chip_h as f32, 9.0 * s, 0xFFFFFF, 0.03);
         texts.push(TextCmd {
             text: "暂未扫描到其他在线 MagicKVM 设备，请确认同一局域网，或直接使用下方手动 IP 直连。".into(),
-            rect: make_rect(empty_r.left + 12, empty_r.top, empty_r.right - empty_r.left - 24, chip_h),
+            rect: make_rect(empty_r.left + 12, empty_r.top, avail_w - 24, chip_h),
             color_rgb: TEXT_SECONDARY,
             font_kind: FontKind::Caption,
             flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         });
     } else {
+        let page_start = st.lan_page * cols;
+        let page_end = (page_start + cols).min(total_peers);
+        let chip_w = ((avail_w - chip_gap * ((cols as i32) - 1)) / (cols as i32)).max(min_chip_w);
         let mut cx = lx;
-        let max_right = x + w - (14.0 * s) as i32;
-        for (idx, peer) in snap.discovered_peers.iter().enumerate() {
-            let chip_w = (224.0 * s) as i32;
-            if cx + chip_w > max_right {
-                break;
-            }
+        for idx in page_start..page_end {
+            let peer = &snap.discovered_peers[idx];
             let r = make_rect(cx, chip_y, chip_w, chip_h);
             let is_this_conn = match &snap.session_state {
                 NetworkSessionState::Connected { remote_device_id, remote_name, .. } => {
@@ -1859,7 +1954,7 @@ fn draw_subtab_topology(
 
             canvas.draw_studio_display(
                 r.left as f32 + 22.0 * s,
-                r.top as f32 + 10.0 * s,
+                r.top as f32 + 11.0 * s,
                 26.0 * s,
                 peer.platform == PeerPlatform::Windows,
                 is_this_conn,
@@ -1868,22 +1963,23 @@ fn draw_subtab_topology(
             );
             let text_left = r.left + (42.0 * s) as i32;
             let btn_w = (54.0 * s) as i32;
+            let text_w = (chip_w - (48.0 * s) as i32 - btn_w - (8.0 * s) as i32).max(100);
             texts.push(TextCmd {
                 text: peer.device_name.clone(),
-                rect: make_rect(text_left, r.top + (7.0 * s) as i32, chip_w - (46.0 * s) as i32 - btn_w, (17.0 * s) as i32),
+                rect: make_rect(text_left, r.top + (7.0 * s) as i32, text_w, (18.0 * s) as i32),
                 color_rgb: TEXT_PRIMARY,
                 font_kind: FontKind::BodyBold,
                 flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             });
             texts.push(TextCmd {
                 text: format!("{} · {}", peer.platform.display_name(), peer.addr.ip()),
-                rect: make_rect(text_left, r.top + (25.0 * s) as i32, chip_w - (46.0 * s) as i32 - btn_w, (15.0 * s) as i32),
+                rect: make_rect(text_left, r.top + (26.0 * s) as i32, text_w, (16.0 * s) as i32),
                 color_rgb: TEXT_SECONDARY,
                 font_kind: FontKind::Small,
                 flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             });
 
-            let br = make_rect(r.right - btn_w - (8.0 * s) as i32, r.top + (12.0 * s) as i32, btn_w, (24.0 * s) as i32);
+            let br = make_rect(r.right - btn_w - (8.0 * s) as i32, r.top + (13.0 * s) as i32, btn_w, (24.0 * s) as i32);
             if is_this_conn {
                 canvas.fill_rrect(br.left as f32, br.top as f32, btn_w as f32, 24.0 * s, 12.0 * s, COLOR_GREEN, 0.18);
                 texts.push(TextCmd {
@@ -1897,8 +1993,8 @@ fn draw_subtab_topology(
                 draw_pill_button(canvas, texts, st, br, "连入", PillTone::Accent, s, UiAction::ConnectDiscovered(idx));
             }
 
-            st.discovered_drag_rects.push((r, idx, peer.device_name.clone(), peer.platform == PeerPlatform::Windows));
-            cx += chip_w + (8.0 * s) as i32;
+            st.discovered_drag_rects.push((r, idx, peer.device_name.clone(), peer.platform == PeerPlatform::Windows, is_this_conn));
+            cx += chip_w + chip_gap;
         }
     }
 
@@ -1917,7 +2013,7 @@ fn draw_subtab_topology(
     });
 
     let ip_x = lx + (92.0 * s) as i32;
-    let ip_w = (230.0 * s) as i32;
+    let ip_w = (288.0 * s) as i32;
     let ip_r = make_rect(ip_x, row_y, ip_w, row_h);
     draw_text_input(
         canvas,
@@ -2539,8 +2635,9 @@ fn draw_tab_security(
                 font_kind: FontKind::BodyBold,
                 flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             });
+            let short_peer_id: String = peer.device_id.chars().take(12).collect();
             texts.push(TextCmd {
-                text: format!("指纹 ID: {}…", &peer.device_id[..peer.device_id.len().min(12)]),
+                text: format!("指纹 ID: {short_peer_id}…"),
                 rect: make_rect(lx + (34.0 * s) as i32, cy + (25.0 * s) as i32, row_w - (160.0 * s) as i32, (16.0 * s) as i32),
                 color_rgb: TEXT_SECONDARY,
                 font_kind: FontKind::Mono,
@@ -2649,7 +2746,8 @@ fn draw_text_input(
         if focused { ACCENT_BLUE } else { 0xFFFFFF },
         if focused { 0.85 } else { 0.13 },
     );
-    let shown = if value.is_empty() && !focused {
+    let is_placeholder = value.is_empty() && !focused;
+    let shown = if is_placeholder {
         placeholder.to_string()
     } else if focused {
         format!("{value}|")
@@ -2660,8 +2758,8 @@ fn draw_text_input(
     texts.push(TextCmd {
         text: shown,
         rect: make_rect(rect.left + (9.0 * s) as i32, rect.top, (w as i32) - (18.0 * s) as i32, h as i32),
-        color_rgb: if value.is_empty() && !focused { TEXT_MUTED } else { TEXT_PRIMARY },
-        font_kind: FontKind::Mono,
+        color_rgb: if is_placeholder { TEXT_MUTED } else { TEXT_PRIMARY },
+        font_kind: if is_placeholder { FontKind::Caption } else { FontKind::Mono },
         flags: align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     });
     st.hits.push(HitRegion {
@@ -2809,7 +2907,7 @@ fn header_status_info(snap: &UiSnapshot) -> (BrandEmblemMode, u32, String, Strin
             BrandEmblemMode::ControlledByPeer,
             COLOR_PURPLE,
             format!("正被 {name} 控制"),
-            "远端键鼠正在操控本机桌面；按下 F1 或 Ctrl+Alt+A 可在本机直接触发高清截图标注".into(),
+            "远端键鼠操控本机中；按 F1 或 Ctrl+Alt+A 可在本机直接截图".into(),
         ),
         KvmRole::Idle => match &snap.session_state {
             NetworkSessionState::Connected { remote_name, remote_platform, .. } => (
@@ -2930,7 +3028,7 @@ fn current_cursor_kind(st: &GuiState) -> CursorKind {
             return CursorKind::Hand;
         }
     }
-    for (r, _, _, _) in &st.discovered_drag_rects {
+    for (r, _, _, _, _) in &st.discovered_drag_rects {
         if pt_in_rect(r, st.hover_x, st.hover_y) {
             return CursorKind::Hand;
         }

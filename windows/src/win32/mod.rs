@@ -422,13 +422,28 @@ impl WinCoordinator {
     }
 
     pub fn connect_manual(&self, host: &str, port_str: &str) {
-        let port = port_str.trim().parse::<u16>().unwrap_or(DEFAULT_PORT);
+        let trimmed = host.trim();
+        let (clean_host, parsed_port) = if let Some((h, p)) = trimmed.rsplit_once(':') {
+            if let Ok(port_num) = p.trim().parse::<u16>() {
+                (h.trim(), Some(port_num))
+            } else {
+                (trimmed, None)
+            }
+        } else {
+            (trimmed, None)
+        };
+        if clean_host.is_empty() {
+            return;
+        }
+        let port = parsed_port
+            .or_else(|| port_str.trim().parse::<u16>().ok())
+            .unwrap_or(DEFAULT_PORT);
         {
             let mut st = self.inner.lock().unwrap();
             st.did_initiate_conn = true;
             st.last_notice = None;
         }
-        self.network.connect_host_port(host, port);
+        self.network.connect_host_port(clean_host, port);
     }
 
     pub fn disconnect(&self) {
