@@ -316,3 +316,47 @@ fn test_clipboard_deduplicator_text_and_reencoded_png() {
     dedup.force_mark_png(&png_best);
     assert!(!dedup.should_accept_and_mark_png(&png_fast));
 }
+
+#[test]
+fn test_pixel_canvas_rendering_and_bounds_safety() {
+    use magic_kvm_core::canvas_ui::{BrandEmblemMode, PixelCanvas};
+
+    let mut canvas = PixelCanvas::new(160, 120);
+    canvas.clear(0x161922);
+
+    // 验证清屏颜色（BGRA: B=0x22, G=0x19, R=0x16, A=0xFF）
+    assert_eq!(&canvas.bgra[0..4], &[0x22, 0x19, 0x16, 0xFF]);
+
+    let baseline = canvas.bgra.clone();
+
+    // 1. 圆角渐变填充与描边
+    canvas.fill_rrect_vgrad(8.0, 8.0, 64.0, 40.0, 10.0, 0x2F84F6, 0x1A52B8, 1.0);
+    canvas.stroke_rrect(8.0, 8.0, 64.0, 40.0, 10.0, 1.5, 0xFFFFFF, 0.5);
+    assert_ne!(canvas.bgra, baseline, "绘制圆角卡片后像素应发生变化");
+
+    // 2. 品牌徽章（各种模式）
+    for mode in [
+        BrandEmblemMode::Disconnected,
+        BrandEmblemMode::Connecting,
+        BrandEmblemMode::Connected,
+        BrandEmblemMode::ControllingPeer,
+        BrandEmblemMode::ControlledByPeer,
+        BrandEmblemMode::Error,
+    ] {
+        canvas.draw_brand_hero_emblem(12.0, 56.0, 44.0, 0x34D399, mode);
+    }
+
+    // 3. Studio Display 插画（本机/macOS/Windows/离线）与胶囊开关
+    canvas.draw_studio_display(112.0, 16.0, 56.0, false, true, true, 1.0);
+    canvas.draw_studio_display(112.0, 68.0, 56.0, true, true, false, 1.0);
+    canvas.draw_toggle_switch(76.0, 90.0, 1.0, true, false);
+    canvas.draw_toggle_switch(118.0, 90.0, 1.0, false, true);
+
+    // 4. 越界坐标裁剪不应 panic，且所有像素保持不透明
+    canvas.fill_rrect(-20.0, -15.0, 30.0, 25.0, 6.0, 0xFF0000, 0.8);
+    canvas.fill_circle(200.0, 150.0, 40.0, 0x00FF00, 0.5);
+    canvas.fill_radial_glow(-5.0, 125.0, 30.0, 0x0000FF, 0.6);
+
+    assert_eq!(canvas.bgra.len(), 160 * 120 * 4);
+    assert!(canvas.bgra.chunks_exact(4).all(|px| px[3] == 255));
+}

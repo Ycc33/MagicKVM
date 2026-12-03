@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GetDC, InvalidateRect,
-    MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetDIBitsToDevice,
-    SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CAPTUREBLT, DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ, LineTo, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT, BeginPaint, EndPaint,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GdiFlush,
+    GetDC, InvalidateRect, LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect, SelectObject,
+    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, CLEARTYPE_QUALITY, DIB_RGB_COLORS, HALFTONE, HDC,
+    HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -372,6 +372,7 @@ fn capture_virtual_screen_bgra(vx: i32, vy: i32, w: i32, h: i32) -> Option<Vec<u
 
         let old = SelectObject(mem_dc, hbm as HGDIOBJ);
         let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, vx, vy, SRCCOPY | CAPTUREBLT);
+        let _ = GdiFlush();
         let result = if ok != 0 {
             let byte_len = (w as usize) * (h as usize) * 4;
             let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
@@ -991,54 +992,44 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
     };
 
     let mem_dc = CreateCompatibleDC(hdc);
-    let mem_bm = CreateCompatibleBitmap(hdc, st.w, st.h);
-    let old_bm = SelectObject(mem_dc, mem_bm as HGDIOBJ);
-
     let mut bmi: BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = st.w;
-    bmi.bmiHeader.biHeight = -st.h;
+    bmi.bmiHeader.biHeight = -st.h; // top-down，与 orig_bgra / dim_bgra 行序完全一致，实现 1:1 零拉伸直拷贝
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    // 1. 先整屏铺暗色遮罩底图
-    SetDIBitsToDevice(
-        mem_dc,
-        0,
-        0,
-        st.w as u32,
-        st.h as u32,
-        0,
-        0,
-        0,
-        st.h as u32,
-        st.dim_bgra.as_ptr() as *const _,
-        &bmi,
-        DIB_RGB_COLORS,
-    );
+    let mut dib_bits: *mut c_void = std::ptr::null_mut();
+    let mem_bm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut dib_bits, std::ptr::null_mut(), 0);
+    if mem_bm.is_null() || dib_bits.is_null() {
+        DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    let old_bm = SelectObject(mem_dc, mem_bm as HGDIOBJ);
+
+    let total_bytes = (st.w as usize) * (st.h as usize) * 4;
+    let dst_slice = std::slice::from_raw_parts_mut(dib_bits as *mut u8, total_bytes);
+    // 1. 先 1:1 内存拷贝整屏暗色遮罩底图
+    if st.dim_bgra.len() >= total_bytes {
+        dst_slice.copy_from_slice(&st.dim_bgra[..total_bytes]);
+    }
 
     if let Some(sel) = st.selection {
         let sw = (sel.right - sel.left).max(0);
         let sh = (sel.bottom - sel.top).max(0);
         if sw > 0 && sh > 0 {
-            // 2. 选区内恢复原亮度像素（支持马赛克预览）
-            let src_top = st.h - sel.bottom;
-            StretchDIBits(
-                mem_dc,
-                sel.left,
-                sel.top,
-                sw,
-                sh,
-                sel.left,
-                src_top,
-                sw,
-                sh,
-                st.orig_bgra.as_ptr() as *const _,
-                &bmi,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
+            // 2. 1:1 内存行拷贝选区内原图清晰像素（完全消除 GDI StretchDIBits 重采样）
+            let stride = (st.w as usize) * 4;
+            let row_bytes = (sw as usize) * 4;
+            for row in 0..(sh as usize) {
+                let y = (sel.top as usize) + row;
+                let off = y * stride + (sel.left as usize) * 4;
+                if off + row_bytes <= total_bytes && off + row_bytes <= st.orig_bgra.len() {
+                    dst_slice[off..off + row_bytes].copy_from_slice(&st.orig_bgra[off..off + row_bytes]);
+                }
+            }
 
             // 3. 绘制所有选区内标注（并裁在选区内）
             let clip_rgn = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(
@@ -1089,22 +1080,15 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
             let hww = (hw.right - hw.left).max(0);
             let hwh = (hw.bottom - hw.top).max(0);
             if hww > 0 && hwh > 0 {
-                let src_top = st.h - hw.bottom;
-                StretchDIBits(
-                    mem_dc,
-                    hw.left,
-                    hw.top,
-                    hww,
-                    hwh,
-                    hw.left,
-                    src_top,
-                    hww,
-                    hwh,
-                    st.orig_bgra.as_ptr() as *const _,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+                let stride = (st.w as usize) * 4;
+                let row_bytes = (hww as usize) * 4;
+                for row in 0..(hwh as usize) {
+                    let y = (hw.top as usize) + row;
+                    let off = y * stride + (hw.left as usize) * 4;
+                    if off + row_bytes <= total_bytes && off + row_bytes <= st.orig_bgra.len() {
+                        dst_slice[off..off + row_bytes].copy_from_slice(&st.orig_bgra[off..off + row_bytes]);
+                    }
+                }
                 let pen = CreatePen(PS_SOLID as i32, 2, 0x00F7_8020);
                 let old_pen = SelectObject(mem_dc, pen as _);
                 let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(5);
@@ -1124,7 +1108,8 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
         draw_magnifier(mem_dc, st);
     }
 
-    // 一次性单次 BitBlt 上屏，彻底消除闪烁
+    let _ = GdiFlush();
+    // 一次性单次 BitBlt 上屏，彻底消除闪烁与模糊
     BitBlt(hdc, 0, 0, st.w, st.h, mem_dc, 0, 0, SRCCOPY);
     SelectObject(mem_dc, old_bm);
     let _ = DeleteObject(mem_bm as _);
@@ -1841,6 +1826,7 @@ unsafe fn render_selection_png(
     for ann in &st.annotations {
         draw_annotation_gdi(mem_dc, ann, &st.orig_bgra, st.w, st.h, sel.left, sel.top);
     }
+    let _ = GdiFlush();
 
     let byte_len = (cw as usize) * (ch as usize) * 4;
     let bgra = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
@@ -2082,10 +2068,15 @@ unsafe extern "system" fn pin_wnd_proc(
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
 
-                SetStretchBltMode(
-                    hdc,
-                    if dst_w == st.img_w && dst_h == st.img_h { 3 } else { HALFTONE as i32 },
-                );
+                let stretch_mode = if dst_w == st.img_w && dst_h == st.img_h {
+                    3 // COLORONCOLOR
+                } else {
+                    HALFTONE as i32
+                };
+                SetStretchBltMode(hdc, stretch_mode);
+                if stretch_mode == HALFTONE as i32 {
+                    let _ = SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
+                }
                 StretchDIBits(
                     hdc,
                     0,
@@ -2181,15 +2172,26 @@ unsafe fn show_pin_menu(hwnd: HWND) {
 // MARK: - PNG 编解码与保存对话框
 
 pub fn encode_bgra_to_png(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    encode_bgra_to_png_with_dpi(w, h, bgra, crate::win32::display::system_dpi())
+}
+
+pub fn encode_bgra_to_png_with_dpi(w: u32, h: u32, bgra: &[u8], dpi: u32) -> Option<Vec<u8>> {
     let mut rgba = Vec::with_capacity(bgra.len());
     for px in bgra.chunks_exact(4) {
         rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
     }
+    let effective_dpi = dpi.max(72) as f64;
+    let pppm = (effective_dpi * 39.37007874015748).round() as u32;
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
+        enc.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: pppm,
+            yppu: pppm,
+            unit: png::Unit::Meter,
+        }));
         let mut writer = enc.write_header().ok()?;
         writer.write_image_data(&rgba).ok()?;
     }
@@ -2379,7 +2381,22 @@ fn sample_hex(bgra: &[u8], w: i32, h: i32, x: i32, y: i32) -> String {
 
 unsafe fn create_font(height: i32, weight: i32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
     let name = to_w("Microsoft YaHei UI");
-    CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 0, 0, name.as_ptr())
+    CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        name.as_ptr(),
+    )
 }
 
 unsafe fn draw_ui_text(hdc: HDC, text: &str, mut rc: RECT, color: u32, height: i32) {

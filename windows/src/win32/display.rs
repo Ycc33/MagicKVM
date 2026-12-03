@@ -1,11 +1,12 @@
 use std::sync::Mutex;
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
@@ -16,8 +17,25 @@ use crate::protocol::ScreenBounds;
 
 pub fn init_per_monitor_dpi() {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+        }
     }
+}
+
+pub fn system_dpi() -> u32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi >= 96 { dpi } else { 96 }
+}
+
+pub fn window_dpi(hwnd: HWND) -> u32 {
+    if !hwnd.is_null() {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi >= 96 {
+            return dpi;
+        }
+    }
+    system_dpi()
 }
 
 pub struct DisplayGeometry {

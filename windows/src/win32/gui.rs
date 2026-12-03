@@ -1,21 +1,26 @@
-use std::ffi::OsString;
+use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetStockObject, UpdateWindow, HFONT, WHITE_BRUSH,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, GdiFlush, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DIB_RGB_COLORS,
+    HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
-use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Ole::OleInitialize;
-use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
+use windows_sys::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, OpenClipboard,
+    RemoveClipboardFormatListener,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Ole::{OleInitialize, CF_UNICODETEXT};
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHBrowseForFolderW, SHGetPathFromIDListW,
@@ -24,21 +29,24 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, IDC_ARROW, IDI_APPLICATION,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LBS_NOTIFY, MF_SEPARATOR, MF_STRING, MSG,
-    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, IsWindowVisible, LoadCursorW,
+    LoadIconW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
+use crate::canvas_ui::{BrandEmblemMode, PixelCanvas};
+use crate::crypto::PeerPlatform;
 use crate::peer::NetworkSessionState;
 use crate::protocol::ScreenEdge;
 use crate::transfer::{TransferDirection, TransferStatus};
+use crate::win32::display;
 use crate::win32::drop_overlay::EdgeDropOverlay;
 use crate::win32::{
     snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW,
@@ -50,96 +58,233 @@ const TRAY_ICON_ID: u32 = 1001;
 const ID_HK_SNIP_CAA: i32 = 1;
 const ID_HK_SNIP_F1: i32 = 2;
 
-// 控件 ID
-const ID_BTN_REFRESH_NET: i32 = 101;
-const ID_BTN_CONNECT_PEER: i32 = 102;
-const ID_BTN_CONNECT_MANUAL: i32 = 103;
-const ID_BTN_DISCONNECT: i32 = 104;
-const ID_BTN_PAIR_ACCEPT: i32 = 105;
-const ID_BTN_PAIR_REJECT: i32 = 106;
-const ID_BTN_REMOVE_TRUST: i32 = 107;
-const ID_BTN_EDGE_LEFT: i32 = 108;
-const ID_BTN_EDGE_RIGHT: i32 = 109;
-const ID_BTN_EDGE_TOP: i32 = 110;
-const ID_BTN_EDGE_BOTTOM: i32 = 111;
-const ID_CHK_EDGE_DROP: i32 = 112;
-const ID_CHK_CLIPBOARD: i32 = 113;
-const ID_CHK_SMART_KEYS: i32 = 114;
-const ID_BTN_SYNC_CLIPBOARD: i32 = 115;
-const ID_BTN_CHANGE_DIR: i32 = 116;
-const ID_BTN_OPEN_DIR: i32 = 117;
-const ID_BTN_SEND_FILE: i32 = 118;
-const ID_BTN_SEND_FOLDER: i32 = 119;
-const ID_BTN_CLEAR_TRANSFERS: i32 = 120;
-const ID_BTN_RETURN_LOCAL: i32 = 121;
-const ID_BTN_COPY_IP: i32 = 122;
-const ID_BTN_SNIP: i32 = 123;
-const ID_BTN_CLOSE_PINS: i32 = 124;
-const ID_CHK_F1_SNIP: i32 = 125;
-const ID_CHK_AUTO_PIN_REMOTE: i32 = 126;
-const ID_CHK_AUTO_SAVE_SNIP: i32 = 127;
-const ID_CHK_ARCHIVE_SNIP: i32 = 128;
-const ID_BTN_OPEN_SHOT_DIR: i32 = 129;
-const ID_BTN_CHANGE_SHOT_DIR: i32 = 130;
-const ID_BTN_RESET_SHOT_DIR: i32 = 131;
-const ID_BTN_RESET_DROP_DIR: i32 = 132;
-const ID_TAB_0: i32 = 140;
-const ID_TAB_1: i32 = 141;
-const ID_TAB_2: i32 = 142;
-const ID_TAB_3: i32 = 143;
-const ID_LIST_DISCOVERED: i32 = 201;
-const ID_EDIT_IP: i32 = 202;
-const ID_EDIT_PORT: i32 = 203;
-const ID_COMBO_TRUSTED: i32 = 204;
-const ID_LIST_TRANSFERS: i32 = 205;
 const ID_TRAY_SHOW: i32 = 901;
 const ID_TRAY_SNIP: i32 = 902;
 const ID_TRAY_CLOSE_PINS: i32 = 903;
 const ID_TRAY_RETURN: i32 = 904;
 const ID_TRAY_EXIT: i32 = 905;
 
+// 暗色 Studio 主题色板（对齐 macOS v1.2.14）
+const BG_WINDOW: u32 = 0x12141B;
+const BG_CARD: u32 = 0x1A1D26;
+const BG_CARD_ALT: u32 = 0x1F232E;
+const BG_STAGE_TOP: u32 = 0x1D212B;
+const BG_STAGE_BOT: u32 = 0x151821;
+const BG_INPUT: u32 = 0x13161E;
+const ACCENT_BLUE: u32 = 0x2F84F6;
+const ACCENT_BLUE_HOVER: u32 = 0x459BFF;
+const COLOR_GREEN: u32 = 0x34D399;
+const COLOR_ORANGE: u32 = 0xF59E0B;
+const COLOR_PURPLE: u32 = 0xA855F7;
+const COLOR_RED: u32 = 0xF87171;
+const TEXT_PRIMARY: u32 = 0xF2F5FA;
+const TEXT_SECONDARY: u32 = 0x9CA3AF;
+const TEXT_MUTED: u32 = 0x6B7280;
+
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_VCENTER: u32 = 0x0004;
+const DT_CENTER: u32 = 0x0001;
+const DT_LEFT: u32 = 0x0000;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+const DT_NOPREFIX: u32 = 0x0800;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusField {
+    None,
+    ManualIp,
+    ManualPort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorKind {
+    Arrow,
+    Hand,
+    IBeam,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UiAction {
+    MainTab(usize),
+    SubTab(usize),
+    Snip,
+    ClosePins,
+    ReturnLocal,
+    Disconnect,
+    PairAccept,
+    PairReject,
+    ResetEdgeDefault,
+    SetEdge(ScreenEdge),
+    RefreshDiscovery,
+    ConnectDiscovered(usize),
+    FocusIp,
+    FocusPort,
+    ConnectManual,
+    ToggleF1,
+    ToggleAutoPin,
+    ToggleAutoSave,
+    ToggleArchive,
+    ToggleClipboard,
+    ToggleSmartKeys,
+    ToggleAutoReconnect,
+    ToggleEdgeDrop,
+    SyncClipboard,
+    OpenShotDir,
+    ResetShotDir,
+    ChangeShotDir,
+    OpenDropDir,
+    ResetDropDir,
+    ChangeDropDir,
+    SendFiles,
+    SendFolder,
+    ClearTransfers,
+    CopyLocalIp,
+    RemoveTrusted(String),
+}
+
+#[derive(Clone)]
+struct HitRegion {
+    rect: RECT,
+    action: UiAction,
+    cursor: CursorKind,
+}
+
+#[derive(Clone)]
+enum DragKind {
+    GridPeer,
+    DiscoveredPeer {
+        index: usize,
+        name: String,
+        is_windows: bool,
+    },
+}
+
+struct DragState {
+    kind: DragKind,
+    start_x: i32,
+    start_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GridCellRect {
+    col: usize,
+    row: usize,
+    rect: RECT,
+}
+
+struct FontSet {
+    #[allow(dead_code)]
+    dpi: u32,
+    title: HFONT,
+    section: HFONT,
+    body: HFONT,
+    body_bold: HFONT,
+    caption: HFONT,
+    small: HFONT,
+    mono: HFONT,
+    code_lg: HFONT,
+}
+
+impl FontSet {
+    unsafe fn create(dpi: u32) -> Self {
+        let s = (dpi as f32 / 96.0).max(1.0);
+        let mk = |pt: f32, weight: i32, face: &str| -> HFONT {
+            let h = -(pt * s).round() as i32;
+            let w = to_w(face);
+            CreateFontW(
+                h,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                w.as_ptr(),
+            )
+        };
+        Self {
+            dpi,
+            title: mk(19.0, 700, "Microsoft YaHei UI"),
+            section: mk(14.0, 600, "Microsoft YaHei UI"),
+            body: mk(13.0, 400, "Microsoft YaHei UI"),
+            body_bold: mk(13.0, 600, "Microsoft YaHei UI"),
+            caption: mk(11.5, 400, "Microsoft YaHei UI"),
+            small: mk(10.5, 600, "Microsoft YaHei UI"),
+            mono: mk(12.5, 500, "Consolas"),
+            code_lg: mk(26.0, 700, "Consolas"),
+        }
+    }
+
+    unsafe fn destroy(&mut self) {
+        for f in [
+            self.title,
+            self.section,
+            self.body,
+            self.body_bold,
+            self.caption,
+            self.small,
+            self.mono,
+            self.code_lg,
+        ] {
+            if !f.is_null() {
+                let _ = DeleteObject(f as _);
+            }
+        }
+    }
+}
+
+struct TextCmd {
+    text: String,
+    rect: RECT,
+    color_rgb: u32,
+    font_kind: FontKind,
+    flags: u32,
+}
+
+#[derive(Clone, Copy)]
+enum FontKind {
+    Title,
+    Section,
+    Body,
+    BodyBold,
+    Caption,
+    Small,
+    Mono,
+    CodeLg,
+}
+
 struct GuiState {
+    #[allow(dead_code)]
+    hwnd: HWND,
     coord: Arc<WinCoordinator>,
     overlay: EdgeDropOverlay,
-    font: HFONT,
-    font_bold: HFONT,
-    lbl_status: HWND,
-    btn_return_local: HWND,
-    btn_disconnect: HWND,
-    lbl_local_info: HWND,
-    btn_copy_ip: HWND,
-    list_discovered: HWND,
-    btn_connect_peer: HWND,
-    edit_ip: HWND,
-    edit_port: HWND,
-    lbl_pairing: HWND,
-    btn_pair_accept: HWND,
-    btn_pair_reject: HWND,
-    combo_trusted: HWND,
-    btn_remove_trust: HWND,
-    btn_edge_left: HWND,
-    btn_edge_right: HWND,
-    btn_edge_top: HWND,
-    btn_edge_bottom: HWND,
-    chk_edge_drop: HWND,
-    chk_clipboard: HWND,
-    chk_smart_keys: HWND,
-    chk_f1_snip: HWND,
-    chk_auto_pin_remote: HWND,
-    chk_auto_save_snip: HWND,
-    chk_archive_snip: HWND,
-    lbl_shot_dir: HWND,
-    btn_close_pins: HWND,
-    lbl_drop_dir: HWND,
-    lbl_notice: HWND,
-    progress_bar: HWND,
-    list_transfers: HWND,
-    tab_btns: [HWND; 4],
-    tab_ctrls: [Vec<HWND>; 4],
+    dpi: u32,
+    fonts: FontSet,
     active_tab: usize,
-    last_snapshot_trusted_ids: Vec<String>,
-    last_first_ip: Option<String>,
+    active_subtab: usize,
+    manual_ip: String,
+    manual_port: String,
+    focus: FocusField,
+    hover_x: i32,
+    hover_y: i32,
+    mouse_tracked: bool,
+    hits: Vec<HitRegion>,
+    grid_cells: Vec<GridCellRect>,
+    peer_card_rect: Option<RECT>,
+    discovered_drag_rects: Vec<(RECT, usize, String, bool)>,
+    drag: Option<DragState>,
+    transfer_scroll: i32,
+    trusted_scroll: i32,
     f1_hotkey_registered: bool,
+    copied_ip_feedback: bool,
 }
 
 unsafe impl Send for GuiState {}
@@ -150,11 +295,6 @@ static GUI_STATE: OnceLock<std::sync::Mutex<Option<GuiState>>> = OnceLock::new()
 pub fn run_gui() {
     unsafe {
         let _ = OleInitialize(std::ptr::null());
-        let icc = INITCOMMONCONTROLSEX {
-            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS,
-        };
-        InitCommonControlsEx(&icc);
     }
 
     let coord = match WinCoordinator::create() {
@@ -171,34 +311,49 @@ pub fn run_gui() {
     }));
 
     let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let cls_name = to_w("MagicKVMMainConsoleClass");
-    let win_title = to_w("MagicKVM — 局域网键鼠共享 & 文件直传 (Mac / Windows)");
+    let cls_name = to_w("MagicKVMStudioConsoleClass");
+    let win_title = to_w("MagicKVM — 多设备跨屏控制 · 截图标注 · 文件直传");
 
     unsafe {
         let wc = WNDCLASSW {
-            style: 0,
+            style: 0x0008, // CS_DBLCLKS
             lpfnWndProc: Some(main_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hmod,
             hIcon: load_app_icon(hmod),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(WHITE_BRUSH as i32),
+            hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: cls_name.as_ptr(),
         };
         RegisterClassW(&wc);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
+        let init_dpi = display::system_dpi();
+        let s = (init_dpi as f32 / 96.0).max(1.0);
+        let win_w = (980.0 * s).round() as i32;
+        let win_h = (740.0 * s).round() as i32;
+        let primary = coord.display.primary_bounds();
+        let pos_x = (primary.x + (primary.width - win_w as f64) * 0.5).max(primary.x + 20.0) as i32;
+        let pos_y = (primary.y + (primary.height - win_h as f64) * 0.5).max(primary.y + 20.0) as i32;
+
+        let style = WS_OVERLAPPED
+            | WS_CAPTION
+            | WS_SYSMENU
+            | WS_MINIMIZEBOX
+            | WS_MAXIMIZEBOX
+            | WS_THICKFRAME
+            | WS_CLIPCHILDREN;
+
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
             win_title.as_ptr(),
             style,
-            120,
-            60,
-            960,
-            740,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hmod,
@@ -209,12 +364,36 @@ pub fn run_gui() {
             return;
         }
 
+        enable_dark_window_frame(hwnd);
         DragAcceptFiles(hwnd, 1);
         let _ = RegisterHotKey(hwnd, ID_HK_SNIP_CAA, MOD_CONTROL | MOD_ALT, 0x41);
 
-        let font = create_ui_font(-14, 400);
-        let font_bold = create_ui_font(-15, 700);
-        let state = build_controls(hwnd, hmod, font, font_bold, Arc::clone(&coord), overlay);
+        let actual_dpi = display::window_dpi(hwnd);
+        let fonts = FontSet::create(actual_dpi);
+        let state = GuiState {
+            hwnd,
+            coord: Arc::clone(&coord),
+            overlay,
+            dpi: actual_dpi,
+            fonts,
+            active_tab: 0,
+            active_subtab: 0,
+            manual_ip: String::new(),
+            manual_port: "52525".to_string(),
+            focus: FocusField::None,
+            hover_x: -1000,
+            hover_y: -1000,
+            mouse_tracked: false,
+            hits: Vec::new(),
+            grid_cells: Vec::new(),
+            peer_card_rect: None,
+            discovered_drag_rects: Vec::new(),
+            drag: None,
+            transfer_scroll: 0,
+            trusted_scroll: 0,
+            f1_hotkey_registered: false,
+            copied_ip_feedback: false,
+        };
 
         let cell = GUI_STATE.get_or_init(|| std::sync::Mutex::new(None));
         *cell.lock().unwrap() = Some(state);
@@ -222,9 +401,10 @@ pub fn run_gui() {
         coord.set_ui_hwnd(hwnd);
         let _ = AddClipboardFormatListener(hwnd);
         add_tray_icon(hwnd);
-        refresh_ui();
+        sync_f1_hotkey(hwnd);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -236,441 +416,43 @@ pub fn run_gui() {
         let _ = UnregisterHotKey(hwnd, ID_HK_SNIP_F1);
         remove_tray_icon(hwnd);
         coord.shutdown();
-        if let Some(st) = cell.lock().unwrap().take() {
-            let _ = DeleteObject(st.font as _);
-            let _ = DeleteObject(st.font_bold as _);
+        if let Some(mut st) = cell.lock().unwrap().take() {
+            st.fonts.destroy();
             st.overlay.hide();
         }
     }
 }
 
-unsafe fn build_controls(
-    hwnd: HWND,
-    hmod: windows_sys::Win32::Foundation::HMODULE,
-    font: HFONT,
-    font_bold: HFONT,
-    coord: Arc<WinCoordinator>,
-    overlay: EdgeDropOverlay,
-) -> GuiState {
-    // 顶部状态栏 & 快速截图入口
-    let lbl_status = create_ctrl(hwnd, hmod, "STATIC", "状态：等待连接", 20, 16, 480, 26, 0, 0, font_bold);
-    let _ = create_ctrl(hwnd, hmod, "BUTTON", "立即截图 (Ctrl+Alt+A)", 510, 12, 164, 32, BS_PUSHBUTTON as u32, ID_BTN_SNIP, font);
-    let btn_return_local = create_ctrl(hwnd, hmod, "BUTTON", "切回本机 (Ctrl+Alt+Esc)", 682, 12, 174, 32, BS_PUSHBUTTON as u32, ID_BTN_RETURN_LOCAL, font);
-    let btn_disconnect = create_ctrl(hwnd, hmod, "BUTTON", "断开", 864, 12, 74, 32, BS_PUSHBUTTON as u32, ID_BTN_DISCONNECT, font);
-
-    // 4 大分页切换栏
-    let tab_btn0 = create_ctrl(hwnd, hmod, "BUTTON", "● 设备与屏幕布局", 18, 52, 180, 30, BS_PUSHBUTTON as u32, ID_TAB_0, font_bold);
-    let tab_btn1 = create_ctrl(hwnd, hmod, "BUTTON", "截图标注与保存", 206, 52, 170, 30, BS_PUSHBUTTON as u32, ID_TAB_1, font);
-    let tab_btn2 = create_ctrl(hwnd, hmod, "BUTTON", "文件传输与存储", 384, 52, 170, 30, BS_PUSHBUTTON as u32, ID_TAB_2, font);
-    let tab_btn3 = create_ctrl(hwnd, hmod, "BUTTON", "安全与本机网络", 562, 52, 170, 30, BS_PUSHBUTTON as u32, ID_TAB_3, font);
-
-    // ========== Tab 0: 设备与屏幕布局 ==========
-    let mut tab0: Vec<HWND> = Vec::new();
-    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "局域网发现与快捷连接", 18, 94, 445, 290, BS_GROUPBOX as u32, 0, font_bold));
-    tab0.push(create_ctrl(hwnd, hmod, "STATIC", "局域网自动发现的 Mac / Windows：", 32, 122, 290, 22, 0, 0, font));
-    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "刷新发现", 372, 118, 76, 26, BS_PUSHBUTTON as u32, ID_BTN_REFRESH_NET, font));
-    let list_discovered = create_ctrl(hwnd, hmod, "LISTBOX", "", 32, 150, 330, 140, (LBS_NOTIFY as u32) | WS_BORDER | WS_VSCROLL, ID_LIST_DISCOVERED, font);
-    let btn_connect_peer = create_ctrl(hwnd, hmod, "BUTTON", "连接选中", 372, 150, 76, 32, BS_PUSHBUTTON as u32, ID_BTN_CONNECT_PEER, font);
-    tab0.push(list_discovered);
-    tab0.push(btn_connect_peer);
-    tab0.push(create_ctrl(hwnd, hmod, "STATIC", "手动 IP 直连：", 32, 302, 110, 24, 0, 0, font));
-    let edit_ip = create_ctrl(hwnd, hmod, "EDIT", "", 32, 330, 245, 28, WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT_IP, font);
-    let edit_port = create_ctrl(hwnd, hmod, "EDIT", "52525", 285, 330, 77, 28, WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, ID_EDIT_PORT, font);
-    tab0.push(edit_ip);
-    tab0.push(edit_port);
-    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "直连", 372, 330, 76, 28, BS_PUSHBUTTON as u32, ID_BTN_CONNECT_MANUAL, font));
-
-    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "安全配对确认（6 位安全码）", 18, 396, 445, 250, BS_GROUPBOX as u32, 0, font_bold));
-    let lbl_pairing = create_ctrl(hwnd, hmod, "STATIC", "当前无待确认的配对请求。", 32, 428, 416, 48, 0, 0, font_bold);
-    let btn_pair_accept = create_ctrl(hwnd, hmod, "BUTTON", "确认配对码一致并记住设备", 32, 492, 240, 34, BS_PUSHBUTTON as u32, ID_BTN_PAIR_ACCEPT, font);
-    let btn_pair_reject = create_ctrl(hwnd, hmod, "BUTTON", "拒绝配对", 282, 492, 166, 34, BS_PUSHBUTTON as u32, ID_BTN_PAIR_REJECT, font);
-    let lbl_notice = create_ctrl(hwnd, hmod, "STATIC", "提示：两台电脑核对一次 6 位配对码后即可自动信任重连。", 32, 550, 416, 56, 0, 0, font);
-    tab0.push(lbl_pairing);
-    tab0.push(btn_pair_accept);
-    tab0.push(btn_pair_reject);
-    tab0.push(lbl_notice);
-
-    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "跨屏屏幕方位与键盘/剪贴板协同", 478, 94, 456, 552, BS_GROUPBOX as u32, 0, font_bold));
-    tab0.push(create_ctrl(hwnd, hmod, "STATIC", "选择对端 Mac / PC 位于本机屏幕哪一侧（多台支持在 Mac 端 5×3 网格自由编排）：", 494, 128, 424, 36, 0, 0, font));
-    let btn_edge_left = create_ctrl(hwnd, hmod, "BUTTON", "放左侧", 494, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_LEFT, font);
-    let btn_edge_right = create_ctrl(hwnd, hmod, "BUTTON", "放右侧", 600, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_RIGHT, font);
-    let btn_edge_top = create_ctrl(hwnd, hmod, "BUTTON", "放上方", 706, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_TOP, font);
-    let btn_edge_bottom = create_ctrl(hwnd, hmod, "BUTTON", "放下方", 812, 174, 96, 32, BS_PUSHBUTTON as u32, ID_BTN_EDGE_BOTTOM, font);
-    let chk_clipboard = create_ctrl(hwnd, hmod, "BUTTON", "跨屏时自动同步剪贴板（文本 / 高清截图 / 文件）", 494, 230, 424, 26, BS_AUTOCHECKBOX as u32, ID_CHK_CLIPBOARD, font);
-    let chk_smart_keys = create_ctrl(hwnd, hmod, "BUTTON", "跨系统智能快捷键（Mac ⌘ Command ↔ Win Ctrl）", 494, 266, 424, 26, BS_AUTOCHECKBOX as u32, ID_CHK_SMART_KEYS, font);
-    tab0.push(btn_edge_left);
-    tab0.push(btn_edge_right);
-    tab0.push(btn_edge_top);
-    tab0.push(btn_edge_bottom);
-    tab0.push(chk_clipboard);
-    tab0.push(chk_smart_keys);
-    tab0.push(create_ctrl(hwnd, hmod, "BUTTON", "立即同步剪贴板", 494, 314, 150, 32, BS_PUSHBUTTON as u32, ID_BTN_SYNC_CLIPBOARD, font));
-
-    // ========== Tab 1: 截图标注与保存 ==========
-    let mut tab1: Vec<HWND> = Vec::new();
-    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "1:1 高清截图标注与桌面贴图", 18, 94, 916, 230, BS_GROUPBOX as u32, 0, font_bold));
-    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "立即区域截图 (Ctrl+Alt+A)", 38, 128, 200, 34, BS_PUSHBUTTON as u32, ID_BTN_SNIP, font_bold));
-    let btn_close_pins = create_ctrl(hwnd, hmod, "BUTTON", "关闭全部贴图 (0)", 254, 128, 160, 34, BS_PUSHBUTTON as u32, ID_BTN_CLOSE_PINS, font);
-    tab1.push(btn_close_pins);
-    let chk_f1_snip = create_ctrl(hwnd, hmod, "BUTTON", "同时启用 F1 一键快速截图（默认 Ctrl+Alt+A 始终有效）", 38, 180, 560, 26, BS_AUTOCHECKBOX as u32, ID_CHK_F1_SNIP, font);
-    let chk_auto_pin_remote = create_ctrl(hwnd, hmod, "BUTTON", "收到对端局域网直享截图时自动弹出桌面置顶贴图窗", 38, 214, 560, 26, BS_AUTOCHECKBOX as u32, ID_CHK_AUTO_PIN_REMOTE, font);
-    tab1.push(chk_f1_snip);
-    tab1.push(chk_auto_pin_remote);
-    tab1.push(create_ctrl(hwnd, hmod, "STATIC", "快捷键：C 复制色值 · T / F3 贴图 · Ctrl+Enter 局域网发送给对端 · Enter 复制 · Ctrl+S 保存 · 右键退回或退出", 38, 262, 870, 44, 0, 0, font));
-
-    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "截图保存方式与默认保存位置", 18, 340, 916, 220, BS_GROUPBOX as u32, 0, font_bold));
-    let chk_auto_save_snip = create_ctrl(hwnd, hmod, "BUTTON", "点击保存 / 按 Ctrl+S 时直接一键自动保存到下方截图目录（不再弹出另存为窗口）", 38, 376, 760, 26, BS_AUTOCHECKBOX as u32, ID_CHK_AUTO_SAVE_SNIP, font);
-    let chk_archive_snip = create_ctrl(hwnd, hmod, "BUTTON", "收到对端共享截图时自动归档保存至下方截图目录", 38, 410, 760, 26, BS_AUTOCHECKBOX as u32, ID_CHK_ARCHIVE_SNIP, font);
-    let lbl_shot_dir = create_ctrl(hwnd, hmod, "STATIC", "截图保存目录：Pictures\\MagicKVM", 38, 456, 610, 28, 0, 0, font);
-    tab1.push(chk_auto_save_snip);
-    tab1.push(chk_archive_snip);
-    tab1.push(lbl_shot_dir);
-    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "打开目录", 662, 452, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_OPEN_SHOT_DIR, font));
-    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "恢复默认", 752, 452, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_RESET_SHOT_DIR, font));
-    tab1.push(create_ctrl(hwnd, hmod, "BUTTON", "更改目录…", 842, 452, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_CHANGE_SHOT_DIR, font));
-
-    // ========== Tab 2: 文件传输与存储 ==========
-    let mut tab2: Vec<HWND> = Vec::new();
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "接收文件保存位置与边缘投送", 18, 94, 916, 130, BS_GROUPBOX as u32, 0, font_bold));
-    let chk_edge_drop = create_ctrl(hwnd, hmod, "BUTTON", "拖着文件靠近屏幕边缘时自动弹出悬浮投送条（松手即发）", 38, 128, 560, 26, BS_AUTOCHECKBOX as u32, ID_CHK_EDGE_DROP, font);
-    let lbl_drop_dir = create_ctrl(hwnd, hmod, "STATIC", "接收文件保存目录：Downloads", 38, 168, 610, 28, 0, 0, font);
-    tab2.push(chk_edge_drop);
-    tab2.push(lbl_drop_dir);
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "打开目录", 662, 164, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_OPEN_DIR, font));
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "恢复默认", 752, 164, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_RESET_DROP_DIR, font));
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "更改目录…", 842, 164, 82, 30, BS_PUSHBUTTON as u32, ID_BTN_CHANGE_DIR, font));
-
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "局域网极速文件传输（可直接把文件/文件夹拖入本窗口）", 18, 240, 916, 406, BS_GROUPBOX as u32, 0, font_bold));
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "选择文件发送…", 38, 274, 150, 32, BS_PUSHBUTTON as u32, ID_BTN_SEND_FILE, font));
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "选择文件夹发送…", 200, 274, 160, 32, BS_PUSHBUTTON as u32, ID_BTN_SEND_FOLDER, font));
-    tab2.push(create_ctrl(hwnd, hmod, "BUTTON", "清除已完成记录", 760, 274, 150, 32, BS_PUSHBUTTON as u32, ID_BTN_CLEAR_TRANSFERS, font));
-    let progress_bar = CreateWindowExW(
-        0,
-        PROGRESS_CLASSW,
-        std::ptr::null(),
-        WS_CHILD | WS_VISIBLE,
-        38,
-        318,
-        872,
-        18,
-        hwnd,
-        0 as _,
-        hmod,
-        std::ptr::null(),
-    );
-    SendMessageW(progress_bar, PBM_SETRANGE32, 0, 100);
-    let list_transfers = create_ctrl(hwnd, hmod, "LISTBOX", "", 38, 348, 872, 280, WS_BORDER | WS_VSCROLL, ID_LIST_TRANSFERS, font);
-    tab2.push(progress_bar);
-    tab2.push(list_transfers);
-
-    // ========== Tab 3: 安全与本机网络 ==========
-    let mut tab3: Vec<HWND> = Vec::new();
-    tab3.push(create_ctrl(hwnd, hmod, "BUTTON", "本机网络信息与服务端口", 18, 94, 916, 140, BS_GROUPBOX as u32, 0, font_bold));
-    let lbl_local_info = create_ctrl(hwnd, hmod, "STATIC", "本机 IP 加载中…", 38, 128, 720, 60, 0, 0, font);
-    let btn_copy_ip = create_ctrl(hwnd, hmod, "BUTTON", "复制局域网 IP", 780, 128, 130, 32, BS_PUSHBUTTON as u32, ID_BTN_COPY_IP, font);
-    tab3.push(lbl_local_info);
-    tab3.push(btn_copy_ip);
-
-    tab3.push(create_ctrl(hwnd, hmod, "BUTTON", "已信任设备管理（Ed25519 公钥指纹免确认重连）", 18, 252, 916, 200, BS_GROUPBOX as u32, 0, font_bold));
-    let combo_trusted = create_ctrl(hwnd, hmod, "COMBOBOX", "", 38, 294, 520, 160, (CBS_DROPDOWNLIST as u32) | WS_VSCROLL, ID_COMBO_TRUSTED, font);
-    let btn_remove_trust = create_ctrl(hwnd, hmod, "BUTTON", "移除信任", 574, 294, 120, 30, BS_PUSHBUTTON as u32, ID_BTN_REMOVE_TRUST, font);
-    tab3.push(combo_trusted);
-    tab3.push(btn_remove_trust);
-
-    for ctrl in tab1.iter().chain(tab2.iter()).chain(tab3.iter()) {
-        let _ = ShowWindow(*ctrl, SW_HIDE);
+unsafe fn enable_dark_window_frame(hwnd: HWND) {
+    let dll_name = to_w("dwmapi.dll");
+    let hmod = LoadLibraryW(dll_name.as_ptr());
+    if hmod.is_null() {
+        return;
     }
-
-    GuiState {
-        coord,
-        overlay,
-        font,
-        font_bold,
-        lbl_status,
-        btn_return_local,
-        btn_disconnect,
-        lbl_local_info,
-        btn_copy_ip,
-        list_discovered,
-        btn_connect_peer,
-        edit_ip,
-        edit_port,
-        lbl_pairing,
-        btn_pair_accept,
-        btn_pair_reject,
-        combo_trusted,
-        btn_remove_trust,
-        btn_edge_left,
-        btn_edge_right,
-        btn_edge_top,
-        btn_edge_bottom,
-        chk_edge_drop,
-        chk_clipboard,
-        chk_smart_keys,
-        chk_f1_snip,
-        chk_auto_pin_remote,
-        chk_auto_save_snip,
-        chk_archive_snip,
-        lbl_shot_dir,
-        btn_close_pins,
-        lbl_drop_dir,
-        lbl_notice,
-        progress_bar,
-        list_transfers,
-        tab_btns: [tab_btn0, tab_btn1, tab_btn2, tab_btn3],
-        tab_ctrls: [tab0, tab1, tab2, tab3],
-        active_tab: 0,
-        last_snapshot_trusted_ids: Vec::new(),
-        last_first_ip: None,
-        f1_hotkey_registered: false,
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+    let proc = GetProcAddress(hmod, b"DwmSetWindowAttribute\0".as_ptr());
+    if let Some(raw_fn) = proc {
+        let f: DwmSetWindowAttributeFn = std::mem::transmute(raw_fn);
+        let dark: u32 = 1;
+        // DWMWA_USE_IMMERSIVE_DARK_MODE (20) & legacy (19)
+        let _ = f(hwnd, 20, &dark as *const u32 as *const c_void, 4);
+        let _ = f(hwnd, 19, &dark as *const u32 as *const c_void, 4);
+        // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2)
+        let round: u32 = 2;
+        let _ = f(hwnd, 33, &round as *const u32 as *const c_void, 4);
     }
 }
 
-unsafe fn create_ctrl(
-    parent: HWND,
-    hmod: windows_sys::Win32::Foundation::HMODULE,
-    class_name: &str,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    extra_style: u32,
-    id: i32,
-    font: HFONT,
-) -> HWND {
-    let cls = to_w(class_name);
-    let txt = to_w(text);
-    let hwnd = CreateWindowExW(
-        0,
-        cls.as_ptr(),
-        txt.as_ptr(),
-        WS_CHILD | WS_VISIBLE | extra_style,
-        x,
-        y,
-        w,
-        h,
-        parent,
-        id as isize as _,
-        hmod,
-        std::ptr::null(),
-    );
-    if !hwnd.is_null() && !font.is_null() {
-        SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
-    }
-    hwnd
-}
-
-unsafe fn create_ui_font(height: i32, weight: i32) -> HFONT {
-    let name = to_w("Microsoft YaHei UI");
-    CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 0, 0, name.as_ptr())
-}
-
-fn refresh_ui() {
+unsafe fn sync_f1_hotkey(hwnd: HWND) {
     let Some(cell) = GUI_STATE.get() else { return };
     let mut guard = cell.lock().unwrap();
     let Some(st) = guard.as_mut() else { return };
-    let snap: UiSnapshot = st.coord.snapshot();
-
-    let status_text = match &snap.kvm_role {
-        KvmRole::ControllingPeer(name) => format!("状态：正在控制 {name}（按 Ctrl+Alt+Esc 强制切回本机）"),
-        KvmRole::ControlledByPeer(name) => format!("状态：正被 {name} 控制"),
-        KvmRole::Idle => match &snap.session_state {
-            NetworkSessionState::Idle => "状态：等待连接".to_string(),
-            NetworkSessionState::Connecting { target_name } => format!("状态：正在连接 {target_name}…"),
-            NetworkSessionState::AwaitingPairing { remote_name, remote_platform, .. } => {
-                format!("状态：等待配对 — {remote_name} ({})", remote_platform.display_name())
-            }
-            NetworkSessionState::Connected { remote_name, remote_platform, .. } => {
-                format!(
-                    "状态：已连接 {remote_name} ({}) · 鼠标移向{}切屏",
-                    remote_platform.display_name(),
-                    snap.edge_towards_peer.display_name()
-                )
-            }
-            NetworkSessionState::Error(err) => format!("状态异常：{err}"),
-        },
-    };
-    set_window_text(st.lbl_status, &status_text);
-
-    let is_connected = matches!(snap.session_state, NetworkSessionState::Connected { .. });
-    let is_busy = matches!(
-        snap.session_state,
-        NetworkSessionState::Connecting { .. }
-            | NetworkSessionState::AwaitingPairing { .. }
-            | NetworkSessionState::Connected { .. }
-    );
-    unsafe {
-        EnableWindow(st.btn_return_local, if snap.kvm_role != KvmRole::Idle { 1 } else { 0 });
-        EnableWindow(st.btn_disconnect, if is_busy { 1 } else { 0 });
-        EnableWindow(st.btn_connect_peer, if !is_busy && !snap.discovered_peers.is_empty() { 1 } else { 0 });
-    }
-
-    let ips_str = if snap.local_ips.is_empty() {
-        "未检测到局域网 IP".to_string()
-    } else {
-        snap.local_ips
-            .iter()
-            .map(|ip| ip.to_string())
-            .collect::<Vec<_>>()
-            .join(" / ")
-    };
-    st.last_first_ip = snap.local_ips.first().map(|ip| ip.to_string());
-    let port_str = snap.listening_port.map(|p| p.to_string()).unwrap_or_else(|| "未就绪".into());
-    set_window_text(
-        st.lbl_local_info,
-        &format!("设备：{} | 端口：{}\r\nIP：{}", snap.local_device_name, port_str, ips_str),
-    );
-    unsafe {
-        EnableWindow(st.btn_copy_ip, if st.last_first_ip.is_some() { 1 } else { 0 });
-    }
-
-    // 刷新发现设备列表（尽量保持当前选中项）
-    unsafe {
-        let prev_sel = SendMessageW(st.list_discovered, LB_GETCURSEL, 0, 0);
-        SendMessageW(st.list_discovered, LB_RESETCONTENT, 0, 0);
-        for peer in &snap.discovered_peers {
-            let line = format!(
-                "{} [{}] ({})",
-                peer.device_name,
-                peer.platform.display_name(),
-                peer.addr.ip()
-            );
-            let wline = to_w(&line);
-            SendMessageW(st.list_discovered, LB_ADDSTRING, 0, wline.as_ptr() as LPARAM);
-        }
-        if !snap.discovered_peers.is_empty() {
-            let target_sel = if prev_sel >= 0 && (prev_sel as usize) < snap.discovered_peers.len() {
-                prev_sel
-            } else {
-                0
-            };
-            SendMessageW(
-                st.list_discovered,
-                windows_sys::Win32::UI::WindowsAndMessaging::LB_SETCURSEL,
-                target_sel as WPARAM,
-                0,
-            );
-        }
-    }
-
-    // 配对区
-    match &snap.session_state {
-        NetworkSessionState::AwaitingPairing {
-            remote_name,
-            remote_platform,
-            pairing_code,
-            local_accepted,
-            remote_accepted,
-            ..
-        } => {
-            let msg = if *local_accepted && !*remote_accepted {
-                format!(
-                    "配对码：{pairing_code} — 已同意 [{remote_name} ({})]，等待对方确认…",
-                    remote_platform.display_name()
-                )
-            } else {
-                format!(
-                    "安全配对码：{pairing_code}\r\n请核对 [{remote_name} ({})] 屏幕上的 6 位数字是否一致：",
-                    remote_platform.display_name()
-                )
-            };
-            set_window_text(st.lbl_pairing, &msg);
-            unsafe {
-                EnableWindow(st.btn_pair_accept, if !*local_accepted { 1 } else { 0 });
-                EnableWindow(st.btn_pair_reject, 1);
-            }
-        }
-        _ => {
-            set_window_text(st.lbl_pairing, "当前无待确认的配对请求。");
-            unsafe {
-                EnableWindow(st.btn_pair_accept, 0);
-                EnableWindow(st.btn_pair_reject, 0);
-            }
-        }
-    }
-
-    // 已信任设备下拉
-    let trusted_ids: Vec<String> = snap.trusted_peers.iter().map(|p| p.device_id.clone()).collect();
-    if trusted_ids != st.last_snapshot_trusted_ids {
-        st.last_snapshot_trusted_ids = trusted_ids;
-        unsafe {
-            SendMessageW(st.combo_trusted, CB_RESETCONTENT, 0, 0);
-            for p in &snap.trusted_peers {
-                let txt = to_w(&format!("{} ({}…)", p.device_name, &p.device_id[..p.device_id.len().min(8)]));
-                SendMessageW(st.combo_trusted, CB_ADDSTRING, 0, txt.as_ptr() as LPARAM);
-            }
-            if !snap.trusted_peers.is_empty() {
-                SendMessageW(st.combo_trusted, CB_SETCURSEL, 0, 0);
-            }
-        }
-    }
-    unsafe {
-        EnableWindow(st.btn_remove_trust, if snap.trusted_peers.is_empty() { 0 } else { 1 });
-    }
-
-    // 边缘按钮文字高亮
-    set_window_text(st.btn_edge_left, if snap.edge_towards_peer == ScreenEdge::Left { "● 放左侧" } else { "放左侧" });
-    set_window_text(st.btn_edge_right, if snap.edge_towards_peer == ScreenEdge::Right { "● 放右侧" } else { "放右侧" });
-    set_window_text(st.btn_edge_top, if snap.edge_towards_peer == ScreenEdge::Top { "● 放上方" } else { "放上方" });
-    set_window_text(st.btn_edge_bottom, if snap.edge_towards_peer == ScreenEdge::Bottom { "● 放下方" } else { "放下方" });
-
-    unsafe {
-        SendMessageW(st.chk_edge_drop, BM_SETCHECK, if snap.edge_drop_enabled { 1 } else { 0 }, 0);
-        SendMessageW(st.chk_clipboard, BM_SETCHECK, if snap.clipboard_sync_enabled { 1 } else { 0 }, 0);
-        SendMessageW(st.chk_smart_keys, BM_SETCHECK, if snap.smart_modifier_mapping { 1 } else { 0 }, 0);
-        SendMessageW(st.chk_f1_snip, BM_SETCHECK, if snap.f1_screenshot_enabled { 1 } else { 0 }, 0);
-        SendMessageW(st.chk_auto_pin_remote, BM_SETCHECK, if snap.auto_pin_remote_screenshot { 1 } else { 0 }, 0);
-        SendMessageW(st.chk_auto_save_snip, BM_SETCHECK, if snap.auto_save_screenshot { 1 } else { 0 }, 0);
-        SendMessageW(st.chk_archive_snip, BM_SETCHECK, if snap.archive_incoming_screenshot { 1 } else { 0 }, 0);
-        EnableWindow(st.btn_close_pins, if snap.pinned_count > 0 { 1 } else { 0 });
-
-        let main_hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(st.chk_f1_snip);
-        if !main_hwnd.is_null() {
-            if snap.f1_screenshot_enabled && !st.f1_hotkey_registered {
-                st.f1_hotkey_registered = RegisterHotKey(main_hwnd, ID_HK_SNIP_F1, 0, 0x70) != 0;
-            } else if !snap.f1_screenshot_enabled && st.f1_hotkey_registered {
-                let _ = UnregisterHotKey(main_hwnd, ID_HK_SNIP_F1);
-                st.f1_hotkey_registered = false;
-            }
-        }
-    }
-    set_window_text(st.btn_close_pins, &format!("关闭贴图 ({})", snap.pinned_count));
-
-    set_window_text(st.lbl_drop_dir, &format!("接收文件保存目录：{}", snap.drop_dir.display()));
-    set_window_text(st.lbl_shot_dir, &format!("截图保存目录：{}", snap.screenshot_save_dir.display()));
-    if let Some(notice) = &snap.last_notice {
-        set_window_text(st.lbl_notice, notice);
-    } else if is_connected {
-        set_window_text(st.lbl_notice, "提示：抓起文件拖向跨屏边缘松手即传；跨屏时自动互通剪贴板。");
-    }
-
-    // 进度条与传输列表
-    let pct = snap
-        .transfers
-        .first()
-        .map(|r| (r.fraction_completed() * 100.0).round() as usize)
-        .unwrap_or(0);
-    unsafe {
-        SendMessageW(st.progress_bar, PBM_SETPOS, pct as WPARAM, 0);
-        SendMessageW(st.list_transfers, LB_RESETCONTENT, 0, 0);
-        for r in &snap.transfers {
-            let dir_tag = if r.direction == TransferDirection::Sending { "发送" } else { "接收" };
-            let st_tag = match &r.status {
-                TransferStatus::InProgress => format!("{:.0}%", r.fraction_completed() * 100.0),
-                TransferStatus::Completed => "校验完成".to_string(),
-                TransferStatus::Failed(e) => format!("失败: {e}"),
-            };
-            let line = format!(
-                "[{dir_tag}] {} — {} ({}/{})",
-                r.title,
-                st_tag,
-                format_bytes(r.completed_bytes),
-                format_bytes(r.total_bytes)
-            );
-            let wline = to_w(&line);
-            SendMessageW(st.list_transfers, LB_ADDSTRING, 0, wline.as_ptr() as LPARAM);
-        }
+    let want = st.coord.snapshot().f1_screenshot_enabled;
+    if want && !st.f1_hotkey_registered {
+        st.f1_hotkey_registered = RegisterHotKey(hwnd, ID_HK_SNIP_F1, 0, 0x70) != 0;
+    } else if !want && st.f1_hotkey_registered {
+        let _ = UnregisterHotKey(hwnd, ID_HK_SNIP_F1);
+        st.f1_hotkey_registered = false;
     }
 }
 
@@ -682,6 +464,7 @@ unsafe extern "system" fn main_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => 0,
+        WM_ERASEBKGND => 1,
         WM_CLIPBOARDUPDATE => {
             if let Some(cell) = GUI_STATE.get() {
                 if let Some(st) = cell.lock().unwrap().as_ref() {
@@ -691,7 +474,8 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_APP_STATE_CHANGED => {
-            refresh_ui();
+            sync_f1_hotkey(hwnd);
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
         WM_APP_EDGE_DROP_SHOW => {
@@ -751,6 +535,342 @@ unsafe extern "system" fn main_wnd_proc(
                     st.coord.display.refresh();
                 }
             }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam & 0xFFFF) as u32;
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    if new_dpi >= 96 && new_dpi != st.dpi {
+                        st.dpi = new_dpi;
+                        st.fonts.destroy();
+                        st.fonts = FontSet::create(new_dpi);
+                    }
+                }
+            }
+            let suggested = lparam as *const RECT;
+            if !suggested.is_null() {
+                let r = &*suggested;
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_SIZE => {
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_PAINT => {
+            paint_main_window(hwnd);
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) as u32 == 1 {
+                let cursor_kind = GUI_STATE
+                    .get()
+                    .and_then(|c| c.lock().unwrap().as_ref().map(|st| current_cursor_kind(st)))
+                    .unwrap_or(CursorKind::Arrow);
+                let idc = match cursor_kind {
+                    CursorKind::Arrow => IDC_ARROW,
+                    CursorKind::Hand => IDC_HAND,
+                    CursorKind::IBeam => IDC_IBEAM,
+                };
+                SetCursor(LoadCursorW(std::ptr::null_mut(), idc));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut need_track = false;
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    st.hover_x = x;
+                    st.hover_y = y;
+                    if !st.mouse_tracked {
+                        st.mouse_tracked = true;
+                        need_track = true;
+                    }
+                    if let Some(d) = st.drag.as_mut() {
+                        d.cur_x = x;
+                        d.cur_y = y;
+                        if !d.active && ((x - d.start_x).abs() > 6 || (y - d.start_y).abs() > 6) {
+                            d.active = true;
+                        }
+                    }
+                }
+            }
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_MOUSELEAVE => {
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    st.mouse_tracked = false;
+                    st.hover_x = -1000;
+                    st.hover_y = -1000;
+                }
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let _ = SetFocus(hwnd);
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut started_drag = false;
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    st.hover_x = x;
+                    st.hover_y = y;
+                    // 检查是否按在对端显示器卡片或局域网发现芯片上准备拖拽
+                    if st.active_tab == 0 && st.active_subtab == 0 {
+                        let hit_btn = hit_action_at(&st.hits, x, y);
+                        if hit_btn.is_none() {
+                            if let Some(pr) = st.peer_card_rect {
+                                if pt_in_rect(&pr, x, y) {
+                                    st.drag = Some(DragState {
+                                        kind: DragKind::GridPeer,
+                                        start_x: x,
+                                        start_y: y,
+                                        cur_x: x,
+                                        cur_y: y,
+                                        active: false,
+                                    });
+                                    started_drag = true;
+                                }
+                            }
+                            if !started_drag {
+                                for (r, idx, name, is_win) in &st.discovered_drag_rects {
+                                    if pt_in_rect(r, x, y) {
+                                        st.drag = Some(DragState {
+                                            kind: DragKind::DiscoveredPeer {
+                                                index: *idx,
+                                                name: name.clone(),
+                                                is_windows: *is_win,
+                                            },
+                                            start_x: x,
+                                            start_y: y,
+                                            cur_x: x,
+                                            cur_y: y,
+                                            active: false,
+                                        });
+                                        started_drag = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if started_drag {
+                SetCapture(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let _ = ReleaseCapture();
+
+            let mut drag_drop_result: Option<(DragKind, ScreenEdge)> = None;
+            let mut clicked_action: Option<UiAction> = None;
+
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    if let Some(d) = st.drag.take() {
+                        if d.active {
+                            if let Some(edge) = edge_for_drop_point(&st.grid_cells, x, y) {
+                                drag_drop_result = Some((d.kind, edge));
+                            }
+                        } else {
+                            // 未拖动则作为普通点击处理
+                            if let DragKind::DiscoveredPeer { index, .. } = d.kind {
+                                clicked_action = Some(UiAction::ConnectDiscovered(index));
+                            }
+                        }
+                    } else {
+                        clicked_action = hit_action_at(&st.hits, x, y);
+                        if !matches!(clicked_action, Some(UiAction::FocusIp) | Some(UiAction::FocusPort)) {
+                            st.focus = FocusField::None;
+                        }
+                    }
+                }
+            }
+
+            if let Some((kind, edge)) = drag_drop_result {
+                if let Some(coord) = get_coord() {
+                    coord.set_edge_towards_peer(edge);
+                    if let DragKind::DiscoveredPeer { index, .. } = kind {
+                        coord.connect_discovered(index);
+                    }
+                }
+            } else if let Some(act) = clicked_action {
+                execute_action(hwnd, act);
+            }
+
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            // 双击 5×3 网格空位直接将对端摆到该方位
+            let target_edge = GUI_STATE.get().and_then(|c| {
+                let g = c.lock().unwrap();
+                let st = g.as_ref()?;
+                if st.active_tab == 0 && st.active_subtab == 0 {
+                    edge_for_drop_point(&st.grid_cells, x, y)
+                } else {
+                    None
+                }
+            });
+            if let Some(edge) = target_edge {
+                if let Some(coord) = get_coord() {
+                    coord.set_edge_towards_peer(edge);
+                }
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            let step = if delta > 0 { -1 } else { 1 };
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    if st.active_tab == 2 {
+                        st.transfer_scroll = (st.transfer_scroll + step).max(0);
+                    } else if st.active_tab == 3 {
+                        st.trusted_scroll = (st.trusted_scroll + step).max(0);
+                    }
+                }
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
+            let mut trigger_connect = false;
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    if st.focus != FocusField::None {
+                        match vk {
+                            0x08 => {
+                                // Backspace
+                                match st.focus {
+                                    FocusField::ManualIp => { st.manual_ip.pop(); }
+                                    FocusField::ManualPort => { st.manual_port.pop(); }
+                                    FocusField::None => {}
+                                }
+                            }
+                            0x09 => {
+                                // Tab
+                                st.focus = match st.focus {
+                                    FocusField::ManualIp => FocusField::ManualPort,
+                                    FocusField::ManualPort => FocusField::ManualIp,
+                                    FocusField::None => FocusField::None,
+                                };
+                            }
+                            0x0D => {
+                                // Enter
+                                trigger_connect = true;
+                            }
+                            0x1B => {
+                                // Esc
+                                st.focus = FocusField::None;
+                            }
+                            0x56 if ctrl => {
+                                // Ctrl+V 粘贴
+                                if let Some(pasted) = read_clipboard_text_simple(hwnd) {
+                                    let cleaned = pasted.trim();
+                                    match st.focus {
+                                        FocusField::ManualIp => {
+                                            if let Some((h, p)) = cleaned.split_once(':') {
+                                                st.manual_ip = h.trim().chars().take(64).collect();
+                                                let digits: String = p.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+                                                if !digits.is_empty() {
+                                                    st.manual_port = digits;
+                                                }
+                                            } else {
+                                                st.manual_ip.push_str(&cleaned.chars().filter(|c| !c.is_control()).take(64).collect::<String>());
+                                            }
+                                        }
+                                        FocusField::ManualPort => {
+                                            let digits: String = cleaned.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+                                            if !digits.is_empty() {
+                                                st.manual_port = digits;
+                                            }
+                                        }
+                                        FocusField::None => {}
+                                    }
+                                }
+                            }
+                            0x41 if ctrl => {
+                                // Ctrl+A 清空方便重输
+                                match st.focus {
+                                    FocusField::ManualIp => st.manual_ip.clear(),
+                                    FocusField::ManualPort => st.manual_port.clear(),
+                                    FocusField::None => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if trigger_connect {
+                execute_action(hwnd, UiAction::ConnectManual);
+            }
+            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_CHAR => {
+            let ch = char::from_u32(wparam as u32);
+            if let Some(c) = ch {
+                if !c.is_control() {
+                    if let Some(cell) = GUI_STATE.get() {
+                        if let Some(st) = cell.lock().unwrap().as_mut() {
+                            match st.focus {
+                                FocusField::ManualIp => {
+                                    if st.manual_ip.len() < 64
+                                        && (c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
+                                    {
+                                        st.manual_ip.push(c);
+                                    }
+                                }
+                                FocusField::ManualPort => {
+                                    if st.manual_port.len() < 5 && c.is_ascii_digit() {
+                                        st.manual_port.push(c);
+                                    }
+                                }
+                                FocusField::None => {}
+                            }
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
             0
         }
         WM_DROPFILES => {
@@ -769,17 +889,31 @@ unsafe extern "system" fn main_wnd_proc(
             }
             DragFinish(hdrop);
             if !paths.is_empty() {
-                if let Some(cell) = GUI_STATE.get() {
-                    if let Some(st) = cell.lock().unwrap().as_ref() {
-                        st.coord.send_files(paths);
-                    }
+                if let Some(coord) = get_coord() {
+                    coord.send_files(paths);
                 }
             }
             0
         }
         WM_COMMAND => {
             let cmd_id = (wparam & 0xFFFF) as i32;
-            handle_command(hwnd, cmd_id);
+            match cmd_id {
+                ID_TRAY_SHOW => {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                ID_TRAY_SNIP => trigger_snip_from_ui(hwnd, false),
+                ID_TRAY_CLOSE_PINS => snipaste::close_all_pinned_windows(),
+                ID_TRAY_RETURN => {
+                    if let Some(c) = get_coord() {
+                        c.force_return_local_control(None);
+                    }
+                }
+                ID_TRAY_EXIT => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
             0
         }
         WM_TRAY_ICON => {
@@ -793,7 +927,6 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_CLOSE => {
-            // 关闭主窗口仅隐藏到系统托盘，保持后台键鼠共享运行
             let _ = ShowWindow(hwnd, SW_HIDE);
             0
         }
@@ -806,184 +939,2054 @@ unsafe extern "system" fn main_wnd_proc(
     }
 }
 
-unsafe fn handle_command(hwnd: HWND, id: i32) {
+fn get_coord() -> Option<Arc<WinCoordinator>> {
+    GUI_STATE
+        .get()
+        .and_then(|c| c.lock().unwrap().as_ref().map(|st| Arc::clone(&st.coord)))
+}
+
+unsafe fn execute_action(hwnd: HWND, action: UiAction) {
     let Some(cell) = GUI_STATE.get() else { return };
-    // 先提取需要的句柄与快照信息，避免在调用 coord 或系统对话框时长期持有 GUI_STATE 锁
-        let (
-        coord,
-        list_disc,
-        edit_ip,
-        edit_port,
-        combo_trusted,
-        chk_edge,
-        chk_clip,
-        chk_smart,
-        chk_f1,
-        chk_auto_pin,
-        chk_auto_save_snip,
-        chk_archive_snip,
-        first_ip,
-        trusted_ids,
-    ) = {
-        let guard = cell.lock().unwrap();
-        let Some(st) = guard.as_ref() else { return };
-        (
-            Arc::clone(&st.coord),
-            st.list_discovered,
-            st.edit_ip,
-            st.edit_port,
-            st.combo_trusted,
-            st.chk_edge_drop,
-            st.chk_clipboard,
-            st.chk_smart_keys,
-            st.chk_f1_snip,
-            st.chk_auto_pin_remote,
-            st.chk_auto_save_snip,
-            st.chk_archive_snip,
-            st.last_first_ip.clone(),
-            st.last_snapshot_trusted_ids.clone(),
-        )
+    let coord = match get_coord() {
+        Some(c) => c,
+        None => return,
     };
 
-    match id {
-        ID_BTN_REFRESH_NET => coord.refresh_network_discovery(),
-        ID_BTN_COPY_IP => {
-            if let Some(ip) = first_ip {
-                coord.copy_local_text_to_clipboard(&ip);
+    match action {
+        UiAction::MainTab(idx) => {
+            if let Some(st) = cell.lock().unwrap().as_mut() {
+                st.active_tab = idx.min(3);
+                st.focus = FocusField::None;
+                st.copied_ip_feedback = false;
             }
         }
-        ID_BTN_CONNECT_PEER => {
-            let idx = SendMessageW(list_disc, LB_GETCURSEL, 0, 0);
-            if idx >= 0 {
-                coord.connect_discovered(idx as usize);
+        UiAction::SubTab(idx) => {
+            if let Some(st) = cell.lock().unwrap().as_mut() {
+                st.active_subtab = idx.min(2);
+                st.focus = FocusField::None;
             }
         }
-        ID_BTN_CONNECT_MANUAL => {
-            let ip = get_window_text(edit_ip);
-            let port = get_window_text(edit_port);
-            coord.connect_manual(&ip, &port);
-        }
-        ID_BTN_DISCONNECT => coord.disconnect(),
-        ID_BTN_RETURN_LOCAL => coord.force_return_local_control(None),
-        ID_BTN_PAIR_ACCEPT => coord.respond_to_pairing(true),
-        ID_BTN_PAIR_REJECT => coord.respond_to_pairing(false),
-        ID_BTN_REMOVE_TRUST => {
-            let sel = SendMessageW(combo_trusted, CB_GETCURSEL, 0, 0);
-            if sel >= 0 {
-                if let Some(dev_id) = trusted_ids.get(sel as usize) {
-                    coord.remove_trusted_peer(dev_id);
-                }
+        UiAction::Snip => trigger_snip_from_ui(hwnd, true),
+        UiAction::ClosePins => snipaste::close_all_pinned_windows(),
+        UiAction::ReturnLocal => coord.force_return_local_control(None),
+        UiAction::Disconnect => coord.disconnect(),
+        UiAction::PairAccept => coord.respond_to_pairing(true),
+        UiAction::PairReject => coord.respond_to_pairing(false),
+        UiAction::ResetEdgeDefault => coord.set_edge_towards_peer(ScreenEdge::Right),
+        UiAction::SetEdge(edge) => coord.set_edge_towards_peer(edge),
+        UiAction::RefreshDiscovery => coord.refresh_network_discovery(),
+        UiAction::ConnectDiscovered(idx) => coord.connect_discovered(idx),
+        UiAction::FocusIp => {
+            if let Some(st) = cell.lock().unwrap().as_mut() {
+                st.focus = FocusField::ManualIp;
             }
         }
-        ID_BTN_EDGE_LEFT => coord.set_edge_towards_peer(ScreenEdge::Left),
-        ID_BTN_EDGE_RIGHT => coord.set_edge_towards_peer(ScreenEdge::Right),
-        ID_BTN_EDGE_TOP => coord.set_edge_towards_peer(ScreenEdge::Top),
-        ID_BTN_EDGE_BOTTOM => coord.set_edge_towards_peer(ScreenEdge::Bottom),
-        ID_CHK_EDGE_DROP => {
-            let checked = SendMessageW(chk_edge, BM_GETCHECK, 0, 0) != 0;
-            coord.set_edge_drop_enabled(checked);
-        }
-        ID_CHK_CLIPBOARD => {
-            let checked = SendMessageW(chk_clip, BM_GETCHECK, 0, 0) != 0;
-            coord.set_clipboard_sync_enabled(checked);
-        }
-        ID_CHK_SMART_KEYS => {
-            let checked = SendMessageW(chk_smart, BM_GETCHECK, 0, 0) != 0;
-            coord.set_smart_modifier_mapping(checked);
-        }
-        ID_CHK_F1_SNIP => {
-            let checked = SendMessageW(chk_f1, BM_GETCHECK, 0, 0) != 0;
-            coord.set_f1_screenshot_enabled(checked);
-        }
-        ID_CHK_AUTO_PIN_REMOTE => {
-            let checked = SendMessageW(chk_auto_pin, BM_GETCHECK, 0, 0) != 0;
-            coord.set_auto_pin_remote_screenshot(checked);
-        }
-        ID_CHK_AUTO_SAVE_SNIP => {
-            let checked = SendMessageW(chk_auto_save_snip, BM_GETCHECK, 0, 0) != 0;
-            coord.set_auto_save_screenshot(checked);
-        }
-        ID_CHK_ARCHIVE_SNIP => {
-            let checked = SendMessageW(chk_archive_snip, BM_GETCHECK, 0, 0) != 0;
-            coord.set_archive_incoming_screenshot(checked);
-        }
-        ID_TAB_0 | ID_TAB_1 | ID_TAB_2 | ID_TAB_3 => {
-            switch_active_tab((id - ID_TAB_0) as usize);
-        }
-        ID_BTN_SNIP => trigger_snip_from_ui(hwnd, true),
-        ID_BTN_CLOSE_PINS | ID_TRAY_CLOSE_PINS => snipaste::close_all_pinned_windows(),
-        ID_TRAY_SNIP => trigger_snip_from_ui(hwnd, false),
-        ID_BTN_SYNC_CLIPBOARD => coord.sync_clipboard_now(),
-        ID_BTN_OPEN_DIR => {
-            let dir = coord.snapshot().drop_dir;
-            let _ = std::fs::create_dir_all(&dir);
-            let op = to_w("open");
-            let path_w = to_w(&dir.to_string_lossy());
-            ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
-        }
-        ID_BTN_CHANGE_DIR => {
-            if let Some(folder) = pick_folder_dialog(hwnd, "选择接收文件保存目录") {
-                coord.set_drop_directory(folder);
+        UiAction::FocusPort => {
+            if let Some(st) = cell.lock().unwrap().as_mut() {
+                st.focus = FocusField::ManualPort;
             }
         }
-        ID_BTN_RESET_DROP_DIR => coord.reset_drop_directory(),
-        ID_BTN_OPEN_SHOT_DIR => {
+        UiAction::ConnectManual => {
+            let (ip, port) = {
+                let g = cell.lock().unwrap();
+                g.as_ref()
+                    .map(|st| (st.manual_ip.clone(), st.manual_port.clone()))
+                    .unwrap_or_default()
+            };
+            if !ip.trim().is_empty() {
+                coord.connect_manual(&ip, &port);
+            }
+        }
+        UiAction::ToggleF1 => {
+            let next = !coord.snapshot().f1_screenshot_enabled;
+            coord.set_f1_screenshot_enabled(next);
+            sync_f1_hotkey(hwnd);
+        }
+        UiAction::ToggleAutoPin => {
+            let next = !coord.snapshot().auto_pin_remote_screenshot;
+            coord.set_auto_pin_remote_screenshot(next);
+        }
+        UiAction::ToggleAutoSave => {
+            let next = !coord.snapshot().auto_save_screenshot;
+            coord.set_auto_save_screenshot(next);
+        }
+        UiAction::ToggleArchive => {
+            let next = !coord.snapshot().archive_incoming_screenshot;
+            coord.set_archive_incoming_screenshot(next);
+        }
+        UiAction::ToggleClipboard => {
+            let next = !coord.snapshot().clipboard_sync_enabled;
+            coord.set_clipboard_sync_enabled(next);
+        }
+        UiAction::ToggleSmartKeys => {
+            let next = !coord.snapshot().smart_modifier_mapping;
+            coord.set_smart_modifier_mapping(next);
+        }
+        UiAction::ToggleAutoReconnect => {
+            let next = !coord.snapshot().auto_reconnect_enabled;
+            coord.set_auto_reconnect_enabled(next);
+        }
+        UiAction::ToggleEdgeDrop => {
+            let next = !coord.snapshot().edge_drop_enabled;
+            coord.set_edge_drop_enabled(next);
+        }
+        UiAction::SyncClipboard => coord.sync_clipboard_now(),
+        UiAction::OpenShotDir => {
             let dir = coord.snapshot().screenshot_save_dir;
             let _ = std::fs::create_dir_all(&dir);
             let op = to_w("open");
             let path_w = to_w(&dir.to_string_lossy());
             ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
         }
-        ID_BTN_CHANGE_SHOT_DIR => {
+        UiAction::ResetShotDir => coord.reset_screenshot_directory(),
+        UiAction::ChangeShotDir => {
             if let Some(folder) = pick_folder_dialog(hwnd, "选择截图保存目录") {
                 coord.set_screenshot_save_directory(folder);
             }
         }
-        ID_BTN_RESET_SHOT_DIR => coord.reset_screenshot_directory(),
-        ID_BTN_SEND_FILE => {
+        UiAction::OpenDropDir => {
+            let dir = coord.snapshot().drop_dir;
+            let _ = std::fs::create_dir_all(&dir);
+            let op = to_w("open");
+            let path_w = to_w(&dir.to_string_lossy());
+            ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
+        }
+        UiAction::ResetDropDir => coord.reset_drop_directory(),
+        UiAction::ChangeDropDir => {
+            if let Some(folder) = pick_folder_dialog(hwnd, "选择接收文件保存目录") {
+                coord.set_drop_directory(folder);
+            }
+        }
+        UiAction::SendFiles => {
             let files = pick_files_dialog(hwnd);
             if !files.is_empty() {
                 coord.send_files(files);
             }
         }
-        ID_BTN_SEND_FOLDER => {
+        UiAction::SendFolder => {
             if let Some(folder) = pick_folder_dialog(hwnd, "选择要发送的文件夹") {
                 coord.send_files(vec![folder]);
             }
         }
-        ID_BTN_CLEAR_TRANSFERS => coord.clear_completed_transfers(),
-        ID_TRAY_SHOW => {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+        UiAction::ClearTransfers => coord.clear_completed_transfers(),
+        UiAction::CopyLocalIp => {
+            let snap = coord.snapshot();
+            if let Some(ip) = snap.local_ips.first() {
+                let text = if let Some(port) = snap.listening_port {
+                    format!("{ip}:{port}")
+                } else {
+                    ip.to_string()
+                };
+                coord.copy_local_text_to_clipboard(&text);
+                if let Some(st) = cell.lock().unwrap().as_mut() {
+                    st.copied_ip_feedback = true;
+                }
+            }
         }
-        ID_TRAY_RETURN => coord.force_return_local_control(None),
-        ID_TRAY_EXIT => {
-            let _ = DestroyWindow(hwnd);
-        }
-        _ => {}
+        UiAction::RemoveTrusted(dev_id) => coord.remove_trusted_peer(&dev_id),
     }
 }
 
-unsafe fn switch_active_tab(next_idx: usize) {
-    let Some(cell) = GUI_STATE.get() else { return };
+// MARK: - 现代暗色 Studio 自绘主渲染引擎（对齐 macOS v1.2.14）
+
+unsafe fn paint_main_window(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+
+    let mut rc: RECT = std::mem::zeroed();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+
+    let Some(cell) = GUI_STATE.get() else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
     let mut guard = cell.lock().unwrap();
-    let Some(st) = guard.as_mut() else { return };
-    let target = next_idx.min(3);
-    st.active_tab = target;
-    let labels = ["设备与屏幕布局", "截图标注与保存", "文件传输与存储", "安全与本机网络"];
-    for (idx, group) in st.tab_ctrls.iter().enumerate() {
-        let cmd = if idx == target { SW_SHOW } else { SW_HIDE };
-        for &ctrl in group {
-            let _ = ShowWindow(ctrl, cmd);
+    let Some(st) = guard.as_mut() else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
+
+    let snap = st.coord.snapshot();
+    let scale = (st.dpi as f32 / 96.0).max(1.0);
+    let mut canvas = PixelCanvas::new(w, h);
+    canvas.clear(BG_WINDOW);
+
+    st.hits.clear();
+    st.grid_cells.clear();
+    st.peer_card_rect = None;
+    st.discovered_drag_rects.clear();
+    let mut texts: Vec<TextCmd> = Vec::with_capacity(96);
+
+    let px = (18.0 * scale).round() as i32;
+    let mut cur_y = (14.0 * scale).round() as i32;
+    let content_w = (w - px * 2).max(200);
+
+    // 1. 顶部品牌与状态横幅（Header Banner）
+    let header_h = (68.0 * scale).round() as i32;
+    draw_header_banner(
+        &mut canvas,
+        &mut texts,
+        st,
+        &snap,
+        px,
+        cur_y,
+        content_w,
+        header_h,
+        scale,
+    );
+    cur_y += header_h + (10.0 * scale).round() as i32;
+
+    // 2. 条件配对确认卡（AwaitingPairing 时自动在顶栏下方高亮浮现）
+    if let NetworkSessionState::AwaitingPairing {
+        ref remote_device_id,
+        ref remote_name,
+        remote_platform,
+        ref pairing_code,
+        local_accepted,
+        remote_accepted,
+        ..
+    } = snap.session_state
+    {
+        let pair_h = (82.0 * scale).round() as i32;
+        draw_pairing_banner(
+            &mut canvas,
+            &mut texts,
+            st,
+            px,
+            cur_y,
+            content_w,
+            pair_h,
+            scale,
+            remote_device_id,
+            remote_name,
+            remote_platform,
+            pairing_code,
+            local_accepted,
+            remote_accepted,
+        );
+        cur_y += pair_h + (10.0 * scale).round() as i32;
+    }
+
+    // 3. 四大主分页磨砂轨道
+    let nav_h = (40.0 * scale).round() as i32;
+    draw_main_tab_bar(&mut canvas, &mut texts, st, px, cur_y, content_w, nav_h, scale);
+    cur_y += nav_h + (12.0 * scale).round() as i32;
+
+    // 4. 分页主体内容区
+    let avail_h = (h - cur_y - (14.0 * scale).round() as i32).max(160);
+    match st.active_tab {
+        0 => draw_tab_layout_and_peers(&mut canvas, &mut texts, st, &snap, px, cur_y, content_w, avail_h, scale),
+        1 => draw_tab_screenshot(&mut canvas, &mut texts, st, &snap, px, cur_y, content_w, avail_h, scale),
+        2 => draw_tab_files(&mut canvas, &mut texts, st, &snap, px, cur_y, content_w, avail_h, scale),
+        _ => draw_tab_security(&mut canvas, &mut texts, st, &snap, px, cur_y, content_w, avail_h, scale),
+    }
+
+    // 5. 若正在拖拽显示器，在最顶层绘制跟随鼠标的半透明 Studio Display 虚影
+    if let Some(ref d) = st.drag {
+        if d.active {
+            let (label, is_win) = match &d.kind {
+                DragKind::GridPeer => {
+                    let (n, is_w) = current_peer_summary(&snap);
+                    (n, is_w)
+                }
+                DragKind::DiscoveredPeer { name, is_windows, .. } => (name.clone(), *is_windows),
+            };
+            let gw = (128.0 * scale).round();
+            let gh = (76.0 * scale).round();
+            let gx = d.cur_x as f32 - gw * 0.5;
+            let gy = d.cur_y as f32 - gh * 0.5;
+            canvas.fill_rrect(gx, gy, gw, gh, 10.0 * scale, 0x1E2536, 0.90);
+            canvas.stroke_rrect(gx, gy, gw, gh, 10.0 * scale, 1.4, ACCENT_BLUE, 0.92);
+            canvas.draw_studio_display(
+                d.cur_x as f32,
+                gy + 8.0 * scale,
+                46.0 * scale,
+                is_win,
+                true,
+                false,
+                0.95,
+            );
+            texts.push(TextCmd {
+                text: label,
+                rect: make_rect(
+                    gx as i32 + 6,
+                    (gy + gh - 22.0 * scale) as i32,
+                    gw as i32 - 12,
+                    (18.0 * scale) as i32,
+                ),
+                color_rgb: TEXT_PRIMARY,
+                font_kind: FontKind::Small,
+                flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            });
         }
-        let title = if idx == target {
-            format!("● {}", labels[idx])
+    }
+
+    // 6. 写入顶向下 DIBSection，叠加 ClearType 文本，一次性 BitBlt 上屏
+    let mem_dc = CreateCompatibleDC(hdc);
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if !hbm.is_null() && !bits.is_null() {
+        let old_bm = SelectObject(mem_dc, hbm as HGDIOBJ);
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, canvas.bgra.len());
+        dst.copy_from_slice(&canvas.bgra);
+
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        for cmd in &texts {
+            let font = match cmd.font_kind {
+                FontKind::Title => st.fonts.title,
+                FontKind::Section => st.fonts.section,
+                FontKind::Body => st.fonts.body,
+                FontKind::BodyBold => st.fonts.body_bold,
+                FontKind::Caption => st.fonts.caption,
+                FontKind::Small => st.fonts.small,
+                FontKind::Mono => st.fonts.mono,
+                FontKind::CodeLg => st.fonts.code_lg,
+            };
+            let old_f = SelectObject(mem_dc, font as HGDIOBJ);
+            SetTextColor(mem_dc, rgb_to_colorref(cmd.color_rgb));
+            let mut wtxt: Vec<u16> = cmd.text.encode_utf16().collect();
+            let mut r = cmd.rect;
+            DrawTextW(mem_dc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut r, cmd.flags);
+            SelectObject(mem_dc, old_f);
+        }
+
+        let _ = GdiFlush();
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bm);
+        let _ = DeleteObject(hbm as _);
+    }
+    DeleteDC(mem_dc);
+    EndPaint(hwnd, &ps);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_header_banner(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    s: f32,
+) {
+    canvas.fill_rrect(x as f32, y as f32, w as f32, h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, h as f32, 14.0 * s, 1.0, 0xFFFFFF, 0.085);
+
+    let (emblem_mode, status_rgb, status_title, status_sub) = header_status_info(snap);
+    let emb_size = 44.0 * s;
+    let emb_x = x as f32 + 14.0 * s;
+    let emb_y = y as f32 + (h as f32 - emb_size) * 0.5;
+    canvas.draw_brand_hero_emblem(emb_x, emb_y, emb_size, status_rgb, emblem_mode);
+
+    let text_x = (emb_x + emb_size + 14.0 * s) as i32;
+    let title_y = y + (11.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "MagicKVM".into(),
+        rect: make_rect(text_x, title_y, (108.0 * s) as i32, (24.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Title,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    // 状态胶囊
+    let pill_x = text_x + (110.0 * s) as i32;
+    let pill_y = y + (13.0 * s) as i32;
+    let pill_w = ((status_title.chars().count() as f32 * 11.5 + 28.0) * s).clamp(76.0 * s, 260.0 * s) as i32;
+    let pill_h = (22.0 * s) as i32;
+    canvas.fill_rrect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, status_rgb, 0.16);
+    canvas.stroke_rrect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, 0.9, status_rgb, 0.35);
+    canvas.fill_circle(pill_x as f32 + 10.0 * s, pill_y as f32 + pill_h as f32 * 0.5, 3.3 * s, status_rgb, 1.0);
+    texts.push(TextCmd {
+        text: status_title,
+        rect: make_rect(pill_x + (18.0 * s) as i32, pill_y, pill_w - (24.0 * s) as i32, pill_h),
+        color_rgb: status_rgb,
+        font_kind: FontKind::Small,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
+    // 右侧操作按钮从右向左排布
+    let mut rx = x + w - (14.0 * s) as i32;
+    let btn_h = (32.0 * s) as i32;
+    let btn_y = y + (h - btn_h) / 2;
+
+    let is_busy = matches!(
+        snap.session_state,
+        NetworkSessionState::Connecting { .. }
+            | NetworkSessionState::AwaitingPairing { .. }
+            | NetworkSessionState::Connected { .. }
+    );
+    if is_busy {
+        let bw = (88.0 * s) as i32;
+        rx -= bw;
+        let r = make_rect(rx, btn_y, bw, btn_h);
+        let label = if matches!(snap.session_state, NetworkSessionState::Connected { .. }) {
+            "断开连接"
         } else {
-            labels[idx].to_string()
+            "取消连接"
         };
-        set_window_text(st.tab_btns[idx], &title);
+        draw_pill_button(canvas, texts, st, r, label, PillTone::DangerSubtle, s, UiAction::Disconnect);
+        rx -= (8.0 * s) as i32;
+    }
+
+    if snap.kvm_role != KvmRole::Idle {
+        let bw = (146.0 * s) as i32;
+        rx -= bw;
+        let r = make_rect(rx, btn_y, bw, btn_h);
+        draw_pill_button(canvas, texts, st, r, "切回本机 Ctrl+Alt+Esc", PillTone::Orange, s, UiAction::ReturnLocal);
+        rx -= (8.0 * s) as i32;
+    }
+
+    let snip_w = (148.0 * s) as i32;
+    rx -= snip_w;
+    let snip_r = make_rect(rx, btn_y, snip_w, btn_h);
+    draw_pill_button(canvas, texts, st, snip_r, "立即截图 Ctrl+Alt+A", PillTone::Accent, s, UiAction::Snip);
+
+    let sub_w = (rx - text_x - (12.0 * s) as i32).max(120);
+    texts.push(TextCmd {
+        text: status_sub,
+        rect: make_rect(text_x, y + (40.0 * s) as i32, sub_w, (18.0 * s) as i32),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pairing_banner(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    s: f32,
+    remote_id: &str,
+    remote_name: &str,
+    remote_platform: PeerPlatform,
+    code: &str,
+    local_accepted: bool,
+    remote_accepted: bool,
+) {
+    canvas.fill_rrect(x as f32, y as f32, w as f32, h as f32, 13.0 * s, 0x1A2538, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, h as f32, 13.0 * s, 1.1, ACCENT_BLUE, 0.55);
+
+    let lx = x + (16.0 * s) as i32;
+    texts.push(TextCmd {
+        text: format!("安全配对确认 — {} ({})", remote_name, remote_platform.display_name()),
+        rect: make_rect(lx, y + (12.0 * s) as i32, w - (280.0 * s) as i32, (22.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+    let hint = if local_accepted && !remote_accepted {
+        "本机已同意，正在等待对方设备上点击确认…".to_string()
+    } else if remote_accepted {
+        format!("对方已同意配对，请核对 6 位安全码一致后点击信任（{}）", &remote_id[..remote_id.len().min(8)])
+    } else {
+        format!("请核对两台设备上显示的 6 位安全配对码完全一致（{}）", &remote_id[..remote_id.len().min(8)])
+    };
+    texts.push(TextCmd {
+        text: hint,
+        rect: make_rect(lx, y + (42.0 * s) as i32, w - (360.0 * s) as i32, (20.0 * s) as i32),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
+    // 右侧大号 6 位安全码 + 按钮
+    let code_w = (124.0 * s) as i32;
+    let code_h = (42.0 * s) as i32;
+    let code_x = x + w - code_w - (242.0 * s) as i32;
+    let code_y = y + (h - code_h) / 2;
+    canvas.fill_rrect(code_x as f32, code_y as f32, code_w as f32, code_h as f32, 10.0 * s, ACCENT_BLUE, 0.16);
+    canvas.stroke_rrect(code_x as f32, code_y as f32, code_w as f32, code_h as f32, 10.0 * s, 0.9, ACCENT_BLUE, 0.40);
+    texts.push(TextCmd {
+        text: code.to_string(),
+        rect: make_rect(code_x, code_y, code_w, code_h),
+        color_rgb: 0x60A5FA,
+        font_kind: FontKind::CodeLg,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    let btn_h = (32.0 * s) as i32;
+    let btn_y = y + (h - btn_h) / 2;
+    let rej_w = (72.0 * s) as i32;
+    let rej_x = x + w - (14.0 * s) as i32 - rej_w;
+    draw_pill_button(
+        canvas,
+        texts,
+        st,
+        make_rect(rej_x, btn_y, rej_w, btn_h),
+        "拒绝",
+        PillTone::DangerSubtle,
+        s,
+        UiAction::PairReject,
+    );
+    if !local_accepted {
+        let acc_w = (140.0 * s) as i32;
+        let acc_x = rej_x - (8.0 * s) as i32 - acc_w;
+        draw_pill_button(
+            canvas,
+            texts,
+            st,
+            make_rect(acc_x, btn_y, acc_w, btn_h),
+            "确认配对并记住",
+            PillTone::Accent,
+            s,
+            UiAction::PairAccept,
+        );
     }
 }
+
+fn draw_main_tab_bar(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    s: f32,
+) {
+    canvas.fill_rrect(x as f32, y as f32, w as f32, h as f32, 11.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, h as f32, 11.0 * s, 0.9, 0xFFFFFF, 0.08);
+
+    let tabs = [
+        ("屏幕布局与设备", 148.0),
+        ("截图标注", 104.0),
+        ("文件传输与存储", 144.0),
+        ("安全与信任设备", 144.0),
+    ];
+    let mut tx = x + (5.0 * s) as i32;
+    let ty = y + (4.0 * s) as i32;
+    let th = h - (8.0 * s) as i32;
+    for (idx, (label, base_w)) in tabs.iter().enumerate() {
+        let tw = (*base_w * s) as i32;
+        let r = make_rect(tx, ty, tw, th);
+        let selected = st.active_tab == idx;
+        let hovered = pt_in_rect(&r, st.hover_x, st.hover_y);
+        if selected {
+            canvas.fill_rrect(r.left as f32, r.top as f32, tw as f32, th as f32, 8.0 * s, ACCENT_BLUE, 0.22);
+            canvas.stroke_rrect(r.left as f32, r.top as f32, tw as f32, th as f32, 8.0 * s, 0.9, ACCENT_BLUE, 0.48);
+        } else if hovered {
+            canvas.fill_rrect(r.left as f32, r.top as f32, tw as f32, th as f32, 8.0 * s, 0xFFFFFF, 0.06);
+        }
+        texts.push(TextCmd {
+            text: (*label).into(),
+            rect: r,
+            color_rgb: if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            font_kind: if selected { FontKind::BodyBold } else { FontKind::Body },
+            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+        st.hits.push(HitRegion {
+            rect: r,
+            action: UiAction::MainTab(idx),
+            cursor: CursorKind::Hand,
+        });
+        tx += tw + (6.0 * s) as i32;
+    }
+}
+
+// MARK: - 分页 0：屏幕布局与设备（5×3 可视化拖拽矩阵 + 局域网发现 + 手动 IP）
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_layout_and_peers(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    s: f32,
+) {
+    // 顶部子导航轨道：显示器拓扑 | 热键配置 | 协同高级
+    let sub_h = (34.0 * s) as i32;
+    let sub_track_w = (316.0 * s) as i32;
+    canvas.fill_rrect(x as f32, y as f32, sub_track_w as f32, sub_h as f32, 9.5 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, sub_track_w as f32, sub_h as f32, 9.5 * s, 0.8, 0xFFFFFF, 0.08);
+    let sub_labels = ["显示器拓扑", "热键配置", "协同高级"];
+    let mut sx = x + (4.0 * s) as i32;
+    let sb_w = (sub_track_w - (16.0 * s) as i32) / 3;
+    for (idx, lbl) in sub_labels.iter().enumerate() {
+        let r = make_rect(sx, y + (3.0 * s) as i32, sb_w, sub_h - (6.0 * s) as i32);
+        let sel = st.active_subtab == idx;
+        let hov = pt_in_rect(&r, st.hover_x, st.hover_y);
+        if sel {
+            canvas.fill_rrect(r.left as f32, r.top as f32, sb_w as f32, (r.bottom - r.top) as f32, 7.0 * s, 0xFFFFFF, 0.12);
+            canvas.stroke_rrect(r.left as f32, r.top as f32, sb_w as f32, (r.bottom - r.top) as f32, 7.0 * s, 0.8, 0xFFFFFF, 0.16);
+        } else if hov {
+            canvas.fill_rrect(r.left as f32, r.top as f32, sb_w as f32, (r.bottom - r.top) as f32, 7.0 * s, 0xFFFFFF, 0.05);
+        }
+        texts.push(TextCmd {
+            text: (*lbl).into(),
+            rect: r,
+            color_rgb: if sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            font_kind: if sel { FontKind::BodyBold } else { FontKind::Caption },
+            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+        st.hits.push(HitRegion {
+            rect: r,
+            action: UiAction::SubTab(idx),
+            cursor: CursorKind::Hand,
+        });
+        sx += sb_w + (4.0 * s) as i32;
+    }
+
+    if st.active_subtab == 0 {
+        let is_conn = matches!(snap.session_state, NetworkSessionState::Connected { .. });
+        let rst_w = (96.0 * s) as i32;
+        let rst_r = make_rect(x + w - rst_w, y + (3.0 * s) as i32, rst_w, sub_h - (6.0 * s) as i32);
+        draw_pill_button(canvas, texts, st, rst_r, "默认放右侧", PillTone::Subtle, s, UiAction::ResetEdgeDefault);
+
+        let badge_w = (98.0 * s) as i32;
+        let badge_r = make_rect(rst_r.left - badge_w - (8.0 * s) as i32, y + (4.0 * s) as i32, badge_w, sub_h - (8.0 * s) as i32);
+        canvas.fill_rrect(badge_r.left as f32, badge_r.top as f32, badge_w as f32, (badge_r.bottom - badge_r.top) as f32, 13.0 * s, BG_CARD, 1.0);
+        canvas.stroke_rrect(badge_r.left as f32, badge_r.top as f32, badge_w as f32, (badge_r.bottom - badge_r.top) as f32, 13.0 * s, 0.8, 0xFFFFFF, 0.09);
+        canvas.fill_circle(
+            badge_r.left as f32 + 12.0 * s,
+            (badge_r.top + badge_r.bottom) as f32 * 0.5,
+            3.3 * s,
+            if is_conn { COLOR_GREEN } else { TEXT_MUTED },
+            1.0,
+        );
+        texts.push(TextCmd {
+            text: format!("在线 {} 台", if is_conn { 1 } else { 0 }),
+            rect: make_rect(badge_r.left + (20.0 * s) as i32, badge_r.top, badge_w - (24.0 * s) as i32, badge_r.bottom - badge_r.top),
+            color_rgb: TEXT_SECONDARY,
+            font_kind: FontKind::Caption,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+    }
+
+    let body_y = y + sub_h + (10.0 * scale_of(st)) as i32;
+    let body_h = (h - sub_h - (10.0 * s) as i32).max(160);
+
+    match st.active_subtab {
+        0 => draw_subtab_topology(canvas, texts, st, snap, x, body_y, w, body_h, s),
+        1 => draw_subtab_hotkeys(canvas, texts, st, snap, x, body_y, w, s),
+        _ => draw_subtab_advanced(canvas, texts, st, snap, x, body_y, w, s),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_subtab_topology(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    s: f32,
+) {
+    let lan_h = (152.0 * s) as i32;
+    let stage_h = (h - lan_h - (12.0 * s) as i32).max((260.0 * s) as i32);
+
+    // 1. 5×3 空间矩阵舞台
+    canvas.fill_rrect_vgrad(x as f32, y as f32, w as f32, stage_h as f32, 16.0 * s, BG_STAGE_TOP, BG_STAGE_BOT, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, stage_h as f32, 16.0 * s, 1.0, 0xFFFFFF, 0.11);
+
+    texts.push(TextCmd {
+        text: "拖动显示器排布多机桌面空间方位".into(),
+        rect: make_rect(x, y + (10.0 * s) as i32, w, (20.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    texts.push(TextCmd {
+        text: "按住对端屏幕（或下方局域网设备）拖到本机左 / 右 / 上 / 下格位，鼠标划过相邻边缘即刻跨屏".into(),
+        rect: make_rect(x, y + (32.0 * s) as i32, w, (18.0 * s) as i32),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    let pad = (14.0 * s) as i32;
+    let mat_x = x + pad;
+    let mat_y = y + (56.0 * s) as i32;
+    let mat_w = w - pad * 2;
+    let mat_h = (stage_h - (68.0 * s) as i32).max((180.0 * s) as i32);
+    canvas.fill_rrect(mat_x as f32, mat_y as f32, mat_w as f32, mat_h as f32, 12.0 * s, 0x0E1016, 0.78);
+    canvas.stroke_rrect(mat_x as f32, mat_y as f32, mat_w as f32, mat_h as f32, 12.0 * s, 0.8, 0xFFFFFF, 0.08);
+
+    let cell_gap = (6.0 * s) as i32;
+    let inner_pad = (8.0 * s) as i32;
+    let cw = (mat_w - inner_pad * 2 - cell_gap * 4) / 5;
+    let ch = (mat_h - inner_pad * 2 - cell_gap * 2) / 3;
+
+    let (peer_col, peer_row) = match snap.edge_towards_peer {
+        ScreenEdge::Left => (1usize, 1usize),
+        ScreenEdge::Right => (3, 1),
+        ScreenEdge::Top => (2, 0),
+        ScreenEdge::Bottom => (2, 2),
+    };
+    let is_connected = matches!(snap.session_state, NetworkSessionState::Connected { .. });
+    let (peer_name, peer_is_win) = current_peer_summary(snap);
+
+    let drag_target_edge = st.drag.as_ref().filter(|d| d.active).and_then(|d| {
+        edge_for_raw_pos(mat_x + inner_pad, mat_y + inner_pad, cw, ch, cell_gap, d.cur_x, d.cur_y)
+    });
+
+    for row in 0..3usize {
+        for col in 0..5usize {
+            let cx = mat_x + inner_pad + (col as i32) * (cw + cell_gap);
+            let cy = mat_y + inner_pad + (row as i32) * (ch + cell_gap);
+            let cr = make_rect(cx, cy, cw, ch);
+            st.grid_cells.push(GridCellRect { col, row, rect: cr });
+
+            let is_local = col == 2 && row == 1;
+            let is_peer = col == peer_col && row == peer_row;
+            let is_hov = pt_in_rect(&cr, st.hover_x, st.hover_y);
+            let is_drag_target = drag_target_edge.map(|e| {
+                let (tc, tr) = edge_to_cell(e);
+                tc == col && tr == row
+            }).unwrap_or(false);
+
+            let (bg_rgb, bg_a, border_rgb, border_a) = if is_drag_target {
+                (ACCENT_BLUE, 0.28, ACCENT_BLUE, 0.90)
+            } else if is_local {
+                (ACCENT_BLUE, if is_hov { 0.18 } else { 0.12 }, ACCENT_BLUE, 0.50)
+            } else if is_peer && is_connected {
+                (COLOR_GREEN, if is_hov { 0.14 } else { 0.09 }, COLOR_GREEN, 0.45)
+            } else if is_peer {
+                (0xFFFFFF, if is_hov { 0.09 } else { 0.055 }, 0xFFFFFF, 0.18)
+            } else {
+                (0xFFFFFF, if is_hov { 0.045 } else { 0.022 }, 0xFFFFFF, if is_hov { 0.14 } else { 0.055 })
+            };
+            canvas.fill_rrect(cx as f32, cy as f32, cw as f32, ch as f32, 10.0 * s, bg_rgb, bg_a);
+            canvas.stroke_rrect(
+                cx as f32,
+                cy as f32,
+                cw as f32,
+                ch as f32,
+                10.0 * s,
+                if is_drag_target { 1.5 } else { 0.9 },
+                border_rgb,
+                border_a,
+            );
+
+            if is_local {
+                let disp_w = (48.0 * s).min((cw as f32) * 0.42);
+                canvas.draw_studio_display(
+                    cx as f32 + cw as f32 * 0.5,
+                    cy as f32 + (8.0 * s),
+                    disp_w,
+                    true,
+                    true,
+                    true,
+                    1.0,
+                );
+                texts.push(TextCmd {
+                    text: snap.local_device_name.clone(),
+                    rect: make_rect(cx + 6, cy + ch - (38.0 * s) as i32, cw - 12, (16.0 * s) as i32),
+                    color_rgb: TEXT_PRIMARY,
+                    font_kind: FontKind::Small,
+                    flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                });
+                let cap_w = (58.0 * s) as i32;
+                let cap_h = (16.0 * s) as i32;
+                let cap_x = cx + (cw - cap_w) / 2;
+                let cap_y = cy + ch - (20.0 * s) as i32;
+                canvas.fill_rrect(cap_x as f32, cap_y as f32, cap_w as f32, cap_h as f32, cap_h as f32 * 0.5, ACCENT_BLUE, 0.80);
+                texts.push(TextCmd {
+                    text: "本机主控".into(),
+                    rect: make_rect(cap_x, cap_y, cap_w, cap_h),
+                    color_rgb: 0xFFFFFF,
+                    font_kind: FontKind::Small,
+                    flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                });
+            } else if is_peer {
+                st.peer_card_rect = Some(cr);
+                let disp_w = (48.0 * s).min((cw as f32) * 0.42);
+                canvas.draw_studio_display(
+                    cx as f32 + cw as f32 * 0.5,
+                    cy as f32 + (8.0 * s),
+                    disp_w,
+                    peer_is_win,
+                    is_connected,
+                    false,
+                    1.0,
+                );
+                texts.push(TextCmd {
+                    text: peer_name.clone(),
+                    rect: make_rect(cx + 6, cy + ch - (38.0 * s) as i32, cw - 12, (16.0 * s) as i32),
+                    color_rgb: TEXT_PRIMARY,
+                    font_kind: FontKind::Small,
+                    flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                });
+
+                let cap_w = (88.0 * s).min((cw - 14) as f32) as i32;
+                let cap_h = (17.0 * s) as i32;
+                let cap_x = cx + (cw - cap_w) / 2;
+                let cap_y = cy + ch - (21.0 * s) as i32;
+                let cap_r = make_rect(cap_x, cap_y, cap_w, cap_h);
+                if is_connected {
+                    if is_hov {
+                        canvas.fill_rrect(cap_x as f32, cap_y as f32, cap_w as f32, cap_h as f32, cap_h as f32 * 0.5, COLOR_RED, 0.24);
+                        texts.push(TextCmd {
+                            text: "断开连接".into(),
+                            rect: cap_r,
+                            color_rgb: COLOR_RED,
+                            font_kind: FontKind::Small,
+                            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        });
+                        st.hits.push(HitRegion {
+                            rect: cap_r,
+                            action: UiAction::Disconnect,
+                            cursor: CursorKind::Hand,
+                        });
+                    } else {
+                        canvas.fill_rrect(cap_x as f32, cap_y as f32, cap_w as f32, cap_h as f32, cap_h as f32 * 0.5, COLOR_GREEN, 0.18);
+                        let plat_lbl = if peer_is_win { "在线 · Win" } else { "在线 · macOS" };
+                        texts.push(TextCmd {
+                            text: plat_lbl.into(),
+                            rect: cap_r,
+                            color_rgb: COLOR_GREEN,
+                            font_kind: FontKind::Small,
+                            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        });
+                    }
+                } else {
+                    canvas.fill_rrect(cap_x as f32, cap_y as f32, cap_w as f32, cap_h as f32, cap_h as f32 * 0.5, 0xFFFFFF, 0.08);
+                    let lbl = if !snap.discovered_peers.is_empty() { "点击连入" } else { "待连接 · 可拖" };
+                    texts.push(TextCmd {
+                        text: lbl.into(),
+                        rect: cap_r,
+                        color_rgb: if !snap.discovered_peers.is_empty() { 0x60A5FA } else { TEXT_SECONDARY },
+                        font_kind: FontKind::Small,
+                        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    });
+                    if !snap.discovered_peers.is_empty() {
+                        st.hits.push(HitRegion {
+                            rect: cap_r,
+                            action: UiAction::ConnectDiscovered(0),
+                            cursor: CursorKind::Hand,
+                        });
+                    }
+                }
+            } else {
+                // 空槽位显示柔和 + 号，提示可拖拽至此或双击放置
+                let plus_a = if is_drag_target { 0.85 } else if is_hov { 0.35 } else { 0.09 };
+                let mx = cx as f32 + cw as f32 * 0.5;
+                let my = cy as f32 + ch as f32 * 0.5;
+                canvas.draw_line_aa(mx - 6.0 * s, my, mx + 6.0 * s, my, 1.3 * s, 0xFFFFFF, plus_a);
+                canvas.draw_line_aa(mx, my - 6.0 * s, mx, my + 6.0 * s, 1.3 * s, 0xFFFFFF, plus_a);
+            }
+        }
+    }
+
+    // 2. 底部局域网发现设备与手动 IP 直连卡片
+    let lan_y = y + stage_h + (12.0 * s) as i32;
+    canvas.fill_rrect(x as f32, lan_y as f32, w as f32, lan_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, lan_y as f32, w as f32, lan_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let lx = x + (14.0 * s) as i32;
+    let ly = lan_y + (10.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "局域网发现设备（点击连入，或拖至上方网格任意方位）".into(),
+        rect: make_rect(lx, ly, w - (120.0 * s) as i32, (20.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::BodyBold,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    let ref_w = (76.0 * s) as i32;
+    draw_pill_button(
+        canvas,
+        texts,
+        st,
+        make_rect(x + w - (14.0 * s) as i32 - ref_w, ly - 2, ref_w, (24.0 * s) as i32),
+        "刷新发现",
+        PillTone::Subtle,
+        s,
+        UiAction::RefreshDiscovery,
+    );
+
+    let chip_y = ly + (28.0 * s) as i32;
+    let chip_h = (48.0 * s) as i32;
+    if snap.discovered_peers.is_empty() {
+        let empty_r = make_rect(lx, chip_y, w - (28.0 * s) as i32, chip_h);
+        canvas.fill_rrect(empty_r.left as f32, empty_r.top as f32, (empty_r.right - empty_r.left) as f32, chip_h as f32, 9.0 * s, 0xFFFFFF, 0.03);
+        texts.push(TextCmd {
+            text: "暂未扫描到其他在线 MagicKVM 设备，请确认同一局域网，或直接使用下方手动 IP 直连。".into(),
+            rect: make_rect(empty_r.left + 12, empty_r.top, empty_r.right - empty_r.left - 24, chip_h),
+            color_rgb: TEXT_SECONDARY,
+            font_kind: FontKind::Caption,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        });
+    } else {
+        let mut cx = lx;
+        let max_right = x + w - (14.0 * s) as i32;
+        for (idx, peer) in snap.discovered_peers.iter().enumerate() {
+            let chip_w = (224.0 * s) as i32;
+            if cx + chip_w > max_right {
+                break;
+            }
+            let r = make_rect(cx, chip_y, chip_w, chip_h);
+            let is_this_conn = match &snap.session_state {
+                NetworkSessionState::Connected { remote_device_id, remote_name, .. } => {
+                    peer.device_id.as_deref() == Some(remote_device_id.as_str()) || peer.device_name == *remote_name
+                }
+                _ => false,
+            };
+            let hov = pt_in_rect(&r, st.hover_x, st.hover_y);
+            canvas.fill_rrect(r.left as f32, r.top as f32, chip_w as f32, chip_h as f32, 10.0 * s, BG_CARD_ALT, if hov { 1.0 } else { 0.85 });
+            canvas.stroke_rrect(
+                r.left as f32,
+                r.top as f32,
+                chip_w as f32,
+                chip_h as f32,
+                10.0 * s,
+                0.9,
+                if is_this_conn { COLOR_GREEN } else { 0xFFFFFF },
+                if is_this_conn { 0.42 } else if hov { 0.22 } else { 0.10 },
+            );
+
+            canvas.draw_studio_display(
+                r.left as f32 + 22.0 * s,
+                r.top as f32 + 10.0 * s,
+                26.0 * s,
+                peer.platform == PeerPlatform::Windows,
+                is_this_conn,
+                false,
+                1.0,
+            );
+            let text_left = r.left + (42.0 * s) as i32;
+            let btn_w = (54.0 * s) as i32;
+            texts.push(TextCmd {
+                text: peer.device_name.clone(),
+                rect: make_rect(text_left, r.top + (7.0 * s) as i32, chip_w - (46.0 * s) as i32 - btn_w, (17.0 * s) as i32),
+                color_rgb: TEXT_PRIMARY,
+                font_kind: FontKind::BodyBold,
+                flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            });
+            texts.push(TextCmd {
+                text: format!("{} · {}", peer.platform.display_name(), peer.addr.ip()),
+                rect: make_rect(text_left, r.top + (25.0 * s) as i32, chip_w - (46.0 * s) as i32 - btn_w, (15.0 * s) as i32),
+                color_rgb: TEXT_SECONDARY,
+                font_kind: FontKind::Small,
+                flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            });
+
+            let br = make_rect(r.right - btn_w - (8.0 * s) as i32, r.top + (12.0 * s) as i32, btn_w, (24.0 * s) as i32);
+            if is_this_conn {
+                canvas.fill_rrect(br.left as f32, br.top as f32, btn_w as f32, 24.0 * s, 12.0 * s, COLOR_GREEN, 0.18);
+                texts.push(TextCmd {
+                    text: "已连接".into(),
+                    rect: br,
+                    color_rgb: COLOR_GREEN,
+                    font_kind: FontKind::Small,
+                    flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                });
+            } else {
+                draw_pill_button(canvas, texts, st, br, "连入", PillTone::Accent, s, UiAction::ConnectDiscovered(idx));
+            }
+
+            st.discovered_drag_rects.push((r, idx, peer.device_name.clone(), peer.platform == PeerPlatform::Windows));
+            cx += chip_w + (8.0 * s) as i32;
+        }
+    }
+
+    // 手动 IP 直连行
+    let div_y = chip_y + chip_h + (10.0 * s) as i32;
+    canvas.draw_line_aa(lx as f32, div_y as f32, (x + w - (14.0 * s) as i32) as f32, div_y as f32, 1.0, 0xFFFFFF, 0.08);
+
+    let row_y = div_y + (10.0 * s) as i32;
+    let row_h = (32.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "手动 IP 直连".into(),
+        rect: make_rect(lx, row_y, (86.0 * s) as i32, row_h),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    let ip_x = lx + (92.0 * s) as i32;
+    let ip_w = (230.0 * s) as i32;
+    let ip_r = make_rect(ip_x, row_y, ip_w, row_h);
+    draw_text_input(
+        canvas,
+        texts,
+        st,
+        ip_r,
+        &st.manual_ip.clone(),
+        "对方局域网 IP（如 192.168.1.25）",
+        st.focus == FocusField::ManualIp,
+        false,
+        s,
+        UiAction::FocusIp,
+    );
+
+    let colon_x = ip_x + ip_w + (4.0 * s) as i32;
+    texts.push(TextCmd {
+        text: ":".into(),
+        rect: make_rect(colon_x, row_y, (12.0 * s) as i32, row_h),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Mono,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    let port_x = colon_x + (14.0 * s) as i32;
+    let port_w = (74.0 * s) as i32;
+    let port_r = make_rect(port_x, row_y, port_w, row_h);
+    draw_text_input(
+        canvas,
+        texts,
+        st,
+        port_r,
+        &st.manual_port.clone(),
+        "52525",
+        st.focus == FocusField::ManualPort,
+        true,
+        s,
+        UiAction::FocusPort,
+    );
+
+    let conn_x = port_x + port_w + (10.0 * s) as i32;
+    let conn_w = (96.0 * s) as i32;
+    let ip_empty = st.manual_ip.trim().is_empty();
+    draw_pill_button(
+        canvas,
+        texts,
+        st,
+        make_rect(conn_x, row_y, conn_w, row_h),
+        "连接设备",
+        if ip_empty { PillTone::Subtle } else { PillTone::Accent },
+        s,
+        UiAction::ConnectManual,
+    );
+
+    if let Some(ref notice) = snap.last_notice {
+        let nx = conn_x + conn_w + (14.0 * s) as i32;
+        let nw = (x + w - (14.0 * s) as i32 - nx).max(0);
+        if nw > 80 {
+            texts.push(TextCmd {
+                text: notice.clone(),
+                rect: make_rect(nx, row_y, nw, row_h),
+                color_rgb: 0x93C5FD,
+                font_kind: FontKind::Caption,
+                flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_subtab_hotkeys(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    s: f32,
+) {
+    let card1_h = (205.0 * s) as i32;
+    canvas.fill_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let lx = x + (16.0 * s) as i32;
+    let mut cy = y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "全局热键与截屏触发".into(),
+        rect: make_rect(lx, cy, w - 32, (22.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    cy += (34.0 * s) as i32;
+
+    draw_keycap_setting_row(canvas, texts, lx, cy, w - (32.0 * s) as i32, s, "紧急切回本机控制", "在任意被控屏上按下即可立刻中断跨屏并返回本机桌面", "Ctrl + Alt + Esc");
+    cy += (46.0 * s) as i32;
+    draw_keycap_setting_row(canvas, texts, lx, cy, w - (32.0 * s) as i32, s, "默认区域截图标注热键", "全局随时按下即可冻屏框选、自动捕获应用窗口与标注", "Ctrl + Alt + A");
+    cy += (50.0 * s) as i32;
+    draw_toggle_row(
+        canvas,
+        texts,
+        st,
+        lx,
+        cy,
+        w - (32.0 * s) as i32,
+        s,
+        "同时启用 F1 一键快速截图",
+        "主机与受控从机按下 F1 均可直接在当前屏幕触发截图",
+        snap.f1_screenshot_enabled,
+        UiAction::ToggleF1,
+    );
+
+    let card2_y = y + card1_h + (12.0 * s) as i32;
+    let card2_h = (170.0 * s) as i32;
+    canvas.fill_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+    let mut gy = card2_y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "截图标注画布快捷键速查".into(),
+        rect: make_rect(lx, gy, w - 32, (22.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    gy += (32.0 * s) as i32;
+    for (k, desc) in [
+        ("Shift 拖拽 / 滚轮", "Shift 画严格水平/垂直/45° 直线与正方形；文字输入时滚轮实时调节字号"),
+        ("C / 右键", "C 复制指针所在像素 #RRGGBB 色值；右键退出当前绘图工具或取消截图"),
+        ("T 或 F3", "将选区置顶贴在桌面（贴图上滚轮缩放 25%–300%，右键调节透明度）"),
+        ("Enter / Ctrl+Enter", "Enter 复制高清截图到剪贴板；Ctrl+Enter 直接发送至对端桌面贴图"),
+    ] {
+        let kw = (138.0 * s) as i32;
+        let kh = (22.0 * s) as i32;
+        canvas.fill_rrect(lx as f32, gy as f32, kw as f32, kh as f32, 6.0 * s, 0xFFFFFF, 0.07);
+        texts.push(TextCmd {
+            text: k.into(),
+            rect: make_rect(lx, gy, kw, kh),
+            color_rgb: TEXT_PRIMARY,
+            font_kind: FontKind::Small,
+            flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+        texts.push(TextCmd {
+            text: desc.into(),
+            rect: make_rect(lx + kw + (12.0 * s) as i32, gy, w - kw - (56.0 * s) as i32, kh),
+            color_rgb: TEXT_SECONDARY,
+            font_kind: FontKind::Caption,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        });
+        gy += (29.0 * s) as i32;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_subtab_advanced(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    s: f32,
+) {
+    let card_h = (280.0 * s) as i32;
+    canvas.fill_rrect(x as f32, y as f32, w as f32, card_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, card_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let lx = x + (16.0 * s) as i32;
+    let row_w = w - (32.0 * s) as i32;
+    let mut cy = y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "跨屏协同与系统行为".into(),
+        rect: make_rect(lx, cy, row_w, (22.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    cy += (36.0 * s) as i32;
+
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "自动同步剪贴板（文本 / 高清截图 / 文件）",
+        "支持 Win+V 剪贴板历史防回环去重，跨屏或复制后自动互通",
+        snap.clipboard_sync_enabled,
+        UiAction::ToggleClipboard,
+    );
+    cy += (50.0 * s) as i32;
+
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "Mac ↔ Windows 自动互映 ⌘ Command 与 Ctrl 快捷键",
+        "跨系统操控时自动保持一致的复制 / 粘贴 / 全选肌肉记忆",
+        snap.smart_modifier_mapping,
+        UiAction::ToggleSmartKeys,
+    );
+    cy += (50.0 * s) as i32;
+
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "断线后自动重连（网络恢复或对端上线自动拉回）",
+        "采用事件驱动 + 指数退避（2s → 4s → 8s → 15s），零常驻空转",
+        snap.auto_reconnect_enabled,
+        UiAction::ToggleAutoReconnect,
+    );
+    cy += (56.0 * s) as i32;
+
+    canvas.draw_line_aa(lx as f32, cy as f32, (lx + row_w) as f32, cy as f32, 1.0, 0xFFFFFF, 0.08);
+    cy += (14.0 * s) as i32;
+
+    texts.push(TextCmd {
+        text: "快捷跨屏方位切换".into(),
+        rect: make_rect(lx, cy, (140.0 * s) as i32, (30.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::BodyBold,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    let mut ex = lx + (150.0 * s) as i32;
+    for (edge, lbl) in [
+        (ScreenEdge::Left, "放左侧"),
+        (ScreenEdge::Right, "放右侧"),
+        (ScreenEdge::Top, "放上方"),
+        (ScreenEdge::Bottom, "放下方"),
+    ] {
+        let bw = (72.0 * s) as i32;
+        let tone = if snap.edge_towards_peer == edge { PillTone::Accent } else { PillTone::Subtle };
+        draw_pill_button(canvas, texts, st, make_rect(ex, cy, bw, (30.0 * s) as i32), lbl, tone, s, UiAction::SetEdge(edge));
+        ex += bw + (8.0 * s) as i32;
+    }
+}
+
+// MARK: - 分页 1：截图标注
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_screenshot(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    _h: i32,
+    s: f32,
+) {
+    let lx = x + (16.0 * s) as i32;
+    let row_w = w - (32.0 * s) as i32;
+
+    let card1_h = (224.0 * s) as i32;
+    canvas.fill_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let mut cy = y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "1:1 高清无损截图标注与桌面贴图".into(),
+        rect: make_rect(lx, cy, row_w - (290.0 * s) as i32, (24.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    let btn_w = (154.0 * s) as i32;
+    draw_pill_button(
+        canvas, texts, st,
+        make_rect(x + w - (16.0 * s) as i32 - btn_w, cy - 2, btn_w, (30.0 * s) as i32),
+        "立即截图 Ctrl+Alt+A", PillTone::Accent, s, UiAction::Snip,
+    );
+    if snap.pinned_count > 0 {
+        let pw = (118.0 * s) as i32;
+        draw_pill_button(
+            canvas, texts, st,
+            make_rect(x + w - (24.0 * s) as i32 - btn_w - pw, cy - 2, pw, (30.0 * s) as i32),
+            &format!("关闭贴图 ({})", snap.pinned_count), PillTone::Subtle, s, UiAction::ClosePins,
+        );
+    }
+
+    cy += (42.0 * s) as i32;
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "按 F1 一键触发区域截图",
+        "支持 1:1 原生高分屏物理像素抓屏、窗口自动捕获与鼠标滚轮实时调文字字号",
+        snap.f1_screenshot_enabled, UiAction::ToggleF1,
+    );
+    cy += (50.0 * s) as i32;
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "收到对端局域网直享截图时自动弹出桌面置顶贴图",
+        "贴图窗口支持滚轮 25%–300% 缩放与右键调节透明度",
+        snap.auto_pin_remote_screenshot, UiAction::ToggleAutoPin,
+    );
+    cy += (50.0 * s) as i32;
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "收到对端共享截图时自动归档保存到下方截图目录",
+        "同时以无损 PNG 优先格式写入本机系统剪贴板",
+        snap.archive_incoming_screenshot, UiAction::ToggleArchive,
+    );
+
+    let card2_y = y + card1_h + (12.0 * s) as i32;
+    let card2_h = (158.0 * s) as i32;
+    canvas.fill_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let mut sy = card2_y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "截图保存方式与默认位置".into(),
+        rect: make_rect(lx, sy, row_w, (22.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    sy += (34.0 * s) as i32;
+    draw_toggle_row(
+        canvas, texts, st, lx, sy, row_w, s,
+        "点击保存 / 按 Ctrl+S 时直接一键自动保存到默认截图目录",
+        "关闭时每次保存都会弹出系统“另存为”窗口",
+        snap.auto_save_screenshot, UiAction::ToggleAutoSave,
+    );
+    sy += (52.0 * s) as i32;
+
+    draw_path_bar(
+        canvas,
+        texts,
+        st,
+        lx,
+        sy,
+        row_w,
+        s,
+        &snap.screenshot_save_dir.to_string_lossy(),
+        UiAction::OpenShotDir,
+        UiAction::ResetShotDir,
+        UiAction::ChangeShotDir,
+    );
+}
+
+// MARK: - 分页 2：文件传输与存储
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_files(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    s: f32,
+) {
+    let lx = x + (16.0 * s) as i32;
+    let row_w = w - (32.0 * s) as i32;
+
+    let card1_h = (138.0 * s) as i32;
+    canvas.fill_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let mut cy = y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "文件接收目录与边缘拖拽投送".into(),
+        rect: make_rect(lx, cy, row_w, (22.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    cy += (30.0 * s) as i32;
+    draw_path_bar(
+        canvas,
+        texts,
+        st,
+        lx,
+        cy,
+        row_w,
+        s,
+        &snap.drop_dir.to_string_lossy(),
+        UiAction::OpenDropDir,
+        UiAction::ResetDropDir,
+        UiAction::ChangeDropDir,
+    );
+    cy += (44.0 * s) as i32;
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
+        "开启屏幕边缘拖拽热区浮窗投送",
+        "拖着文件或文件夹靠近跨屏边缘自动弹出投送条，松手即发",
+        snap.edge_drop_enabled, UiAction::ToggleEdgeDrop,
+    );
+
+    let card2_y = y + card1_h + (12.0 * s) as i32;
+    let card2_h = (h - card1_h - (12.0 * s) as i32).max((240.0 * s) as i32);
+    canvas.fill_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let ty = card2_y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "局域网极速文件传输（SHA-256 校验）".into(),
+        rect: make_rect(lx, ty, (300.0 * s) as i32, (24.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    let mut rx = x + w - (16.0 * s) as i32;
+    let bh = (28.0 * s) as i32;
+    let b_folder_w = (106.0 * s) as i32;
+    rx -= b_folder_w;
+    draw_pill_button(canvas, texts, st, make_rect(rx, ty - 2, b_folder_w, bh), "发送文件夹…", PillTone::Subtle, s, UiAction::SendFolder);
+    rx -= (8.0 * s) as i32;
+    let b_file_w = (98.0 * s) as i32;
+    rx -= b_file_w;
+    draw_pill_button(canvas, texts, st, make_rect(rx, ty - 2, b_file_w, bh), "发送文件…", PillTone::Accent, s, UiAction::SendFiles);
+    rx -= (8.0 * s) as i32;
+    let b_clip_w = (90.0 * s) as i32;
+    rx -= b_clip_w;
+    draw_pill_button(canvas, texts, st, make_rect(rx, ty - 2, b_clip_w, bh), "同步剪贴板", PillTone::Subtle, s, UiAction::SyncClipboard);
+
+    // 虚线拖拽投送舱
+    let drop_y = ty + (36.0 * s) as i32;
+    let drop_h = (66.0 * s) as i32;
+    canvas.fill_rrect(lx as f32, drop_y as f32, row_w as f32, drop_h as f32, 11.0 * s, 0xFFFFFF, 0.025);
+    canvas.draw_dashed_rrect(lx as f32, drop_y as f32, row_w as f32, drop_h as f32, 11.0 * s, 1.3, 0xFFFFFF, 0.22);
+    texts.push(TextCmd {
+        text: "可直接将文件或文件夹拖入此窗口任意区域，或拖向跨屏边缘松手即发".into(),
+        rect: make_rect(lx, drop_y, row_w, drop_h),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Body,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    // 传输记录列表
+    let list_hdr_y = drop_y + drop_h + (10.0 * s) as i32;
+    texts.push(TextCmd {
+        text: format!("传输记录（{} 条）", snap.transfers.len()),
+        rect: make_rect(lx, list_hdr_y, (160.0 * s) as i32, (20.0 * s) as i32),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    if !snap.transfers.is_empty() {
+        let cw = (82.0 * s) as i32;
+        draw_pill_button(
+            canvas, texts, st,
+            make_rect(x + w - (16.0 * s) as i32 - cw, list_hdr_y - 2, cw, (22.0 * s) as i32),
+            "清空已完成", PillTone::Subtle, s, UiAction::ClearTransfers,
+        );
+    }
+
+    let mut ry = list_hdr_y + (26.0 * s) as i32;
+    let max_y = card2_y + card2_h - (12.0 * s) as i32;
+    let row_h = (48.0 * s) as i32;
+    let max_scroll = snap.transfers.len().saturating_sub(1) as i32;
+    st.transfer_scroll = st.transfer_scroll.clamp(0, max_scroll);
+    for rec in snap.transfers.iter().skip(st.transfer_scroll as usize) {
+        if ry + row_h > max_y {
+            break;
+        }
+        canvas.fill_rrect(lx as f32, ry as f32, row_w as f32, row_h as f32, 9.0 * s, BG_CARD_ALT, 1.0);
+        canvas.stroke_rrect(lx as f32, ry as f32, row_w as f32, row_h as f32, 9.0 * s, 0.7, 0xFFFFFF, 0.08);
+
+        let dir_tag = if rec.direction == TransferDirection::Sending { "发送" } else { "接收" };
+        let dir_col = if rec.direction == TransferDirection::Sending { 0x60A5FA } else { COLOR_GREEN };
+        texts.push(TextCmd {
+            text: format!("[{dir_tag}] {}", rec.title),
+            rect: make_rect(lx + (10.0 * s) as i32, ry + (6.0 * s) as i32, row_w - (180.0 * s) as i32, (18.0 * s) as i32),
+            color_rgb: TEXT_PRIMARY,
+            font_kind: FontKind::BodyBold,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        });
+        texts.push(TextCmd {
+            text: format!("{} / {}", format_bytes(rec.completed_bytes), format_bytes(rec.total_bytes)),
+            rect: make_rect(lx + row_w - (168.0 * s) as i32, ry + (6.0 * s) as i32, (158.0 * s) as i32, (18.0 * s) as i32),
+            color_rgb: TEXT_SECONDARY,
+            font_kind: FontKind::Mono,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+
+        match &rec.status {
+            TransferStatus::InProgress => {
+                let bar_y = (ry + (30.0 * s) as i32) as f32;
+                let bar_w = (row_w - (20.0 * s) as i32) as f32;
+                let bar_h = 6.0 * s;
+                canvas.fill_rrect((lx + (10.0 * s) as i32) as f32, bar_y, bar_w, bar_h, bar_h * 0.5, 0xFFFFFF, 0.10);
+                let fill_w = (bar_w * rec.fraction_completed() as f32).max(bar_h);
+                canvas.fill_rrect((lx + (10.0 * s) as i32) as f32, bar_y, fill_w, bar_h, bar_h * 0.5, dir_col, 0.95);
+            }
+            TransferStatus::Completed => {
+                texts.push(TextCmd {
+                    text: "传输完成（已写入剪贴板并完成 SHA-256 校验）".into(),
+                    rect: make_rect(lx + (10.0 * s) as i32, ry + (25.0 * s) as i32, row_w - 20, (16.0 * s) as i32),
+                    color_rgb: COLOR_GREEN,
+                    font_kind: FontKind::Small,
+                    flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                });
+            }
+            TransferStatus::Failed(reason) => {
+                texts.push(TextCmd {
+                    text: format!("失败：{reason}"),
+                    rect: make_rect(lx + (10.0 * s) as i32, ry + (25.0 * s) as i32, row_w - 20, (16.0 * s) as i32),
+                    color_rgb: COLOR_RED,
+                    font_kind: FontKind::Small,
+                    flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                });
+            }
+        }
+        ry += row_h + (7.0 * s) as i32;
+    }
+}
+
+// MARK: - 分页 3：安全与信任设备
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_security(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    snap: &UiSnapshot,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    s: f32,
+) {
+    let lx = x + (16.0 * s) as i32;
+    let row_w = w - (32.0 * s) as i32;
+
+    let card1_h = (132.0 * s) as i32;
+    canvas.fill_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let ty = y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "本机网络节点信息".into(),
+        rect: make_rect(lx, ty, (260.0 * s) as i32, (24.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    let cp_w = (96.0 * s) as i32;
+    draw_pill_button(
+        canvas, texts, st,
+        make_rect(x + w - (16.0 * s) as i32 - cp_w, ty - 2, cp_w, (28.0 * s) as i32),
+        if st.copied_ip_feedback { "已复制地址" } else { "复制地址" },
+        PillTone::Subtle, s, UiAction::CopyLocalIp,
+    );
+
+    // 三列 Bento 指标卡
+    let met_y = ty + (36.0 * s) as i32;
+    let met_h = (64.0 * s) as i32;
+    let gap = (10.0 * s) as i32;
+    let mw = (row_w - gap * 2) / 3;
+    let port_str = snap.listening_port.map(|p| p.to_string()).unwrap_or_else(|| "未启动".into());
+    let ips_str = if snap.local_ips.is_empty() {
+        "无活跃局域网".into()
+    } else {
+        snap.local_ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>().join(" · ")
+    };
+    let metrics = [
+        ("本机名称", snap.local_device_name.as_str(), FontKind::BodyBold),
+        ("TCP 监听端口", port_str.as_str(), FontKind::Mono),
+        ("局域网 IPv4 地址", ips_str.as_str(), FontKind::Mono),
+    ];
+    for (idx, (k, v, fk)) in metrics.iter().enumerate() {
+        let mx = lx + (idx as i32) * (mw + gap);
+        canvas.fill_rrect(mx as f32, met_y as f32, mw as f32, met_h as f32, 10.0 * s, BG_CARD_ALT, 1.0);
+        canvas.stroke_rrect(mx as f32, met_y as f32, mw as f32, met_h as f32, 10.0 * s, 0.8, 0xFFFFFF, 0.08);
+        texts.push(TextCmd {
+            text: (*k).into(),
+            rect: make_rect(mx + (12.0 * s) as i32, met_y + (10.0 * s) as i32, mw - 24, (16.0 * s) as i32),
+            color_rgb: TEXT_SECONDARY,
+            font_kind: FontKind::Small,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+        texts.push(TextCmd {
+            text: (*v).into(),
+            rect: make_rect(mx + (12.0 * s) as i32, met_y + (30.0 * s) as i32, mw - 24, (22.0 * s) as i32),
+            color_rgb: TEXT_PRIMARY,
+            font_kind: *fk,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        });
+    }
+
+    // 已信任设备列表卡
+    let card2_y = y + card1_h + (12.0 * s) as i32;
+    let card2_h = (h - card1_h - (12.0 * s) as i32).max((200.0 * s) as i32);
+    canvas.fill_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let mut cy = card2_y + (14.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "已信任设备列表（Curve25519 + Ed25519 公钥指纹免确认重连）".into(),
+        rect: make_rect(lx, cy, row_w, (22.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Section,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    cy += (34.0 * s) as i32;
+
+    if snap.trusted_peers.is_empty() {
+        canvas.fill_rrect(lx as f32, cy as f32, row_w as f32, 46.0 * s, 10.0 * s, 0xFFFFFF, 0.03);
+        texts.push(TextCmd {
+            text: "暂无已信任设备。首次配对通过 6 位安全确认码后会自动保存公钥指纹。".into(),
+            rect: make_rect(lx + 14, cy, row_w - 28, (46.0 * s) as i32),
+            color_rgb: TEXT_SECONDARY,
+            font_kind: FontKind::Caption,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+    } else {
+        let max_y = card2_y + card2_h - (12.0 * s) as i32;
+        let row_h = (48.0 * s) as i32;
+        let max_scroll = snap.trusted_peers.len().saturating_sub(1) as i32;
+        st.trusted_scroll = st.trusted_scroll.clamp(0, max_scroll);
+        for peer in snap.trusted_peers.iter().skip(st.trusted_scroll as usize) {
+            if cy + row_h > max_y {
+                break;
+            }
+            canvas.fill_rrect(lx as f32, cy as f32, row_w as f32, row_h as f32, 10.0 * s, BG_CARD_ALT, 1.0);
+            canvas.stroke_rrect(lx as f32, cy as f32, row_w as f32, row_h as f32, 10.0 * s, 0.8, 0xFFFFFF, 0.08);
+            canvas.fill_circle(lx as f32 + 18.0 * s, cy as f32 + row_h as f32 * 0.5, 4.5 * s, COLOR_GREEN, 0.9);
+            texts.push(TextCmd {
+                text: peer.device_name.clone(),
+                rect: make_rect(lx + (34.0 * s) as i32, cy + (6.0 * s) as i32, row_w - (160.0 * s) as i32, (18.0 * s) as i32),
+                color_rgb: TEXT_PRIMARY,
+                font_kind: FontKind::BodyBold,
+                flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            });
+            texts.push(TextCmd {
+                text: format!("指纹 ID: {}…", &peer.device_id[..peer.device_id.len().min(12)]),
+                rect: make_rect(lx + (34.0 * s) as i32, cy + (25.0 * s) as i32, row_w - (160.0 * s) as i32, (16.0 * s) as i32),
+                color_rgb: TEXT_SECONDARY,
+                font_kind: FontKind::Mono,
+                flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            });
+            let rm_w = (82.0 * s) as i32;
+            draw_pill_button(
+                canvas, texts, st,
+                make_rect(lx + row_w - rm_w - (10.0 * s) as i32, cy + (10.0 * s) as i32, rm_w, (28.0 * s) as i32),
+                "取消信任", PillTone::DangerSubtle, s, UiAction::RemoveTrusted(peer.device_id.clone()),
+            );
+            cy += row_h + (8.0 * s) as i32;
+        }
+    }
+}
+
+// MARK: - 通用 UI 控件绘制辅助
+
+#[derive(Clone, Copy)]
+enum PillTone {
+    Accent,
+    Orange,
+    Subtle,
+    DangerSubtle,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_button(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    rect: RECT,
+    label: &str,
+    tone: PillTone,
+    s: f32,
+    action: UiAction,
+) {
+    let w = (rect.right - rect.left) as f32;
+    let h = (rect.bottom - rect.top) as f32;
+    let hov = pt_in_rect(&rect, st.hover_x, st.hover_y);
+    let r = 8.5 * s;
+
+    let (bg_rgb, bg_a, bd_rgb, bd_a, txt_rgb) = match tone {
+        PillTone::Accent => (
+            if hov { ACCENT_BLUE_HOVER } else { ACCENT_BLUE },
+            1.0,
+            0xFFFFFF,
+            0.22,
+            0xFFFFFF,
+        ),
+        PillTone::Orange => (COLOR_ORANGE, if hov { 1.0 } else { 0.90 }, 0xFFFFFF, 0.22, 0xFFFFFF),
+        PillTone::Subtle => (
+            0xFFFFFF,
+            if hov { 0.13 } else { 0.07 },
+            0xFFFFFF,
+            if hov { 0.22 } else { 0.11 },
+            TEXT_PRIMARY,
+        ),
+        PillTone::DangerSubtle => (
+            if hov { COLOR_RED } else { 0xFFFFFF },
+            if hov { 0.20 } else { 0.06 },
+            if hov { COLOR_RED } else { 0xFFFFFF },
+            if hov { 0.45 } else { 0.10 },
+            if hov { COLOR_RED } else { TEXT_SECONDARY },
+        ),
+    };
+    canvas.fill_rrect(rect.left as f32, rect.top as f32, w, h, r, bg_rgb, bg_a);
+    canvas.stroke_rrect(rect.left as f32, rect.top as f32, w, h, r, 0.85, bd_rgb, bd_a);
+    texts.push(TextCmd {
+        text: label.to_string(),
+        rect,
+        color_rgb: txt_rgb,
+        font_kind: FontKind::Small,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    st.hits.push(HitRegion {
+        rect,
+        action,
+        cursor: CursorKind::Hand,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_input(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    rect: RECT,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    centered: bool,
+    s: f32,
+    action: UiAction,
+) {
+    let w = (rect.right - rect.left) as f32;
+    let h = (rect.bottom - rect.top) as f32;
+    canvas.fill_rrect(rect.left as f32, rect.top as f32, w, h, 8.0 * s, BG_INPUT, 1.0);
+    canvas.stroke_rrect(
+        rect.left as f32,
+        rect.top as f32,
+        w,
+        h,
+        8.0 * s,
+        if focused { 1.3 } else { 0.85 },
+        if focused { ACCENT_BLUE } else { 0xFFFFFF },
+        if focused { 0.85 } else { 0.13 },
+    );
+    let shown = if value.is_empty() && !focused {
+        placeholder.to_string()
+    } else if focused {
+        format!("{value}|")
+    } else {
+        value.to_string()
+    };
+    let align = if centered { DT_CENTER } else { DT_LEFT };
+    texts.push(TextCmd {
+        text: shown,
+        rect: make_rect(rect.left + (9.0 * s) as i32, rect.top, (w as i32) - (18.0 * s) as i32, h as i32),
+        color_rgb: if value.is_empty() && !focused { TEXT_MUTED } else { TEXT_PRIMARY },
+        font_kind: FontKind::Mono,
+        flags: align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+    st.hits.push(HitRegion {
+        rect,
+        action,
+        cursor: CursorKind::IBeam,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toggle_row(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    x: i32,
+    y: i32,
+    w: i32,
+    s: f32,
+    title: &str,
+    subtitle: &str,
+    is_on: bool,
+    action: UiAction,
+) {
+    let sw_w = (36.0 * s) as i32;
+    let sw_h = (20.0 * s) as i32;
+    let sw_x = x + w - sw_w;
+    let sw_y = y + (8.0 * s) as i32;
+    let hit_r = make_rect(x, y, w, (38.0 * s) as i32);
+    let hov = pt_in_rect(&hit_r, st.hover_x, st.hover_y);
+
+    texts.push(TextCmd {
+        text: title.to_string(),
+        rect: make_rect(x, y, w - sw_w - (14.0 * s) as i32, (20.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::BodyBold,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+    texts.push(TextCmd {
+        text: subtitle.to_string(),
+        rect: make_rect(x, y + (20.0 * s) as i32, w - sw_w - (14.0 * s) as i32, (16.0 * s) as i32),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
+    canvas.draw_toggle_switch(sw_x as f32, sw_y as f32, s, is_on, hov);
+    st.hits.push(HitRegion {
+        rect: make_rect(sw_x - 6, sw_y - 6, sw_w + 12, sw_h + 12),
+        action,
+        cursor: CursorKind::Hand,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_keycap_setting_row(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    x: i32,
+    y: i32,
+    w: i32,
+    s: f32,
+    title: &str,
+    subtitle: &str,
+    keycap: &str,
+) {
+    let kw = (138.0 * s) as i32;
+    let kh = (26.0 * s) as i32;
+    let kx = x + w - kw;
+    let ky = y + (5.0 * s) as i32;
+    texts.push(TextCmd {
+        text: title.to_string(),
+        rect: make_rect(x, y, w - kw - (14.0 * s) as i32, (20.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::BodyBold,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+    texts.push(TextCmd {
+        text: subtitle.to_string(),
+        rect: make_rect(x, y + (20.0 * s) as i32, w - kw - (14.0 * s) as i32, (16.0 * s) as i32),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+    canvas.fill_rrect(kx as f32, ky as f32, kw as f32, kh as f32, 7.0 * s, 0xFFFFFF, 0.08);
+    canvas.stroke_rrect(kx as f32, ky as f32, kw as f32, kh as f32, 7.0 * s, 0.8, 0xFFFFFF, 0.14);
+    texts.push(TextCmd {
+        text: keycap.to_string(),
+        rect: make_rect(kx, ky, kw, kh),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Mono,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_path_bar(
+    canvas: &mut PixelCanvas,
+    texts: &mut Vec<TextCmd>,
+    st: &mut GuiState,
+    x: i32,
+    y: i32,
+    w: i32,
+    s: f32,
+    path_str: &str,
+    act_open: UiAction,
+    act_reset: UiAction,
+    act_change: UiAction,
+) {
+    let bh = (30.0 * s) as i32;
+    let b3_w = (88.0 * s) as i32;
+    let b2_w = (76.0 * s) as i32;
+    let b1_w = (76.0 * s) as i32;
+    let gap = (8.0 * s) as i32;
+    let path_w = (w - b1_w - b2_w - b3_w - gap * 3).max(120);
+
+    canvas.fill_rrect(x as f32, y as f32, path_w as f32, bh as f32, 8.0 * s, BG_INPUT, 1.0);
+    canvas.stroke_rrect(x as f32, y as f32, path_w as f32, bh as f32, 8.0 * s, 0.8, 0xFFFFFF, 0.10);
+    texts.push(TextCmd {
+        text: path_str.to_string(),
+        rect: make_rect(x + (10.0 * s) as i32, y, path_w - (20.0 * s) as i32, bh),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::Mono,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
+    let mut bx = x + path_w + gap;
+    draw_pill_button(canvas, texts, st, make_rect(bx, y, b1_w, bh), "打开目录", PillTone::Subtle, s, act_open);
+    bx += b1_w + gap;
+    draw_pill_button(canvas, texts, st, make_rect(bx, y, b2_w, bh), "恢复默认", PillTone::Subtle, s, act_reset);
+    bx += b2_w + gap;
+    draw_pill_button(canvas, texts, st, make_rect(bx, y, b3_w, bh), "更改目录…", PillTone::Accent, s, act_change);
+}
+
+// MARK: - 状态与几何辅助
+
+fn header_status_info(snap: &UiSnapshot) -> (BrandEmblemMode, u32, String, String) {
+    match &snap.kvm_role {
+        KvmRole::ControllingPeer(name) => (
+            BrandEmblemMode::ControllingPeer,
+            ACCENT_BLUE,
+            format!("正在控制 {name}"),
+            "当前键盘与鼠标已无缝切换至对端电脑，按 Ctrl+Alt+Esc 可随时强制切回本机".into(),
+        ),
+        KvmRole::ControlledByPeer(name) => (
+            BrandEmblemMode::ControlledByPeer,
+            COLOR_PURPLE,
+            format!("正被 {name} 控制"),
+            "远端键鼠正在操控本机桌面；按下 F1 或 Ctrl+Alt+A 可在本机直接触发高清截图标注".into(),
+        ),
+        KvmRole::Idle => match &snap.session_state {
+            NetworkSessionState::Connected { remote_name, remote_platform, .. } => (
+                BrandEmblemMode::Connected,
+                COLOR_GREEN,
+                format!("已连接：{} ({})", remote_name, remote_platform.display_name()),
+                format!(
+                    "拖动下方显示器摆好位置后，把鼠标滑向{}边缘即可丝滑跨屏并自动互通剪贴板",
+                    snap.edge_towards_peer.display_name()
+                ),
+            ),
+            NetworkSessionState::Connecting { target_name } => (
+                BrandEmblemMode::Connecting,
+                COLOR_ORANGE,
+                format!("连接中：{target_name}"),
+                "正在交换 Curve25519 会话密钥与 Ed25519 身份指纹…".into(),
+            ),
+            NetworkSessionState::AwaitingPairing { remote_name, .. } => (
+                BrandEmblemMode::Connecting,
+                COLOR_ORANGE,
+                format!("等待配对：{remote_name}"),
+                "请核对下方 6 位安全配对码一致后点击「确认配对并记住」".into(),
+            ),
+            NetworkSessionState::Error(err) => (
+                BrandEmblemMode::Error,
+                COLOR_RED,
+                "连接异常".into(),
+                err.clone(),
+            ),
+            NetworkSessionState::Idle => (
+                BrandEmblemMode::Disconnected,
+                TEXT_SECONDARY,
+                "等待连接".into(),
+                "点击下方局域网设备一键连入，或直接拖入上方 5×3 网格设定左右/上下跨屏位置".into(),
+            ),
+        },
+    }
+}
+
+fn current_peer_summary(snap: &UiSnapshot) -> (String, bool) {
+    match &snap.session_state {
+        NetworkSessionState::Connected { remote_name, remote_platform, .. }
+        | NetworkSessionState::AwaitingPairing { remote_name, remote_platform, .. } => {
+            (remote_name.clone(), *remote_platform == PeerPlatform::Windows)
+        }
+        _ => {
+            if let Some(first) = snap.discovered_peers.first() {
+                (first.device_name.clone(), first.platform == PeerPlatform::Windows)
+            } else {
+                ("对端电脑".into(), false)
+            }
+        }
+    }
+}
+
+fn edge_to_cell(edge: ScreenEdge) -> (usize, usize) {
+    match edge {
+        ScreenEdge::Left => (1, 1),
+        ScreenEdge::Right => (3, 1),
+        ScreenEdge::Top => (2, 0),
+        ScreenEdge::Bottom => (2, 2),
+    }
+}
+
+fn edge_for_drop_point(cells: &[GridCellRect], x: i32, y: i32) -> Option<ScreenEdge> {
+    for c in cells {
+        if pt_in_rect(&c.rect, x, y) {
+            if c.col == 2 && c.row == 1 {
+                return None;
+            }
+            let dx = c.col as i32 - 2;
+            let dy = c.row as i32 - 1;
+            if dx.abs() >= dy.abs() {
+                return Some(if dx < 0 { ScreenEdge::Left } else { ScreenEdge::Right });
+            } else {
+                return Some(if dy < 0 { ScreenEdge::Top } else { ScreenEdge::Bottom });
+            }
+        }
+    }
+    None
+}
+
+fn edge_for_raw_pos(x0: i32, y0: i32, cw: i32, ch: i32, gap: i32, x: i32, y: i32) -> Option<ScreenEdge> {
+    if x < x0 || y < y0 {
+        return None;
+    }
+    let col = ((x - x0) / (cw + gap).max(1)) as usize;
+    let row = ((y - y0) / (ch + gap).max(1)) as usize;
+    if col >= 5 || row >= 3 || (col == 2 && row == 1) {
+        return None;
+    }
+    let dx = col as i32 - 2;
+    let dy = row as i32 - 1;
+    if dx.abs() >= dy.abs() {
+        Some(if dx < 0 { ScreenEdge::Left } else { ScreenEdge::Right })
+    } else {
+        Some(if dy < 0 { ScreenEdge::Top } else { ScreenEdge::Bottom })
+    }
+}
+
+fn hit_action_at(hits: &[HitRegion], x: i32, y: i32) -> Option<UiAction> {
+    for h in hits.iter().rev() {
+        if pt_in_rect(&h.rect, x, y) {
+            return Some(h.action.clone());
+        }
+    }
+    None
+}
+
+fn current_cursor_kind(st: &GuiState) -> CursorKind {
+    for h in st.hits.iter().rev() {
+        if pt_in_rect(&h.rect, st.hover_x, st.hover_y) {
+            return h.cursor;
+        }
+    }
+    if let Some(pr) = st.peer_card_rect {
+        if pt_in_rect(&pr, st.hover_x, st.hover_y) {
+            return CursorKind::Hand;
+        }
+    }
+    for (r, _, _, _) in &st.discovered_drag_rects {
+        if pt_in_rect(r, st.hover_x, st.hover_y) {
+            return CursorKind::Hand;
+        }
+    }
+    CursorKind::Arrow
+}
+
+fn scale_of(st: &GuiState) -> f32 {
+    (st.dpi as f32 / 96.0).max(1.0)
+}
+
+fn make_rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn rgb_to_colorref(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    (b << 16) | (g << 8) | r
+}
+
+unsafe fn read_clipboard_text_simple(hwnd: HWND) -> Option<String> {
+    if OpenClipboard(hwnd) == 0 {
+        return None;
+    }
+    let h = GetClipboardData(CF_UNICODETEXT as u32);
+    let out = if !h.is_null() {
+        let ptr = GlobalLock(h as _) as *const u16;
+        if !ptr.is_null() {
+            let max_u16 = GlobalSize(h as _) / 2;
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..nul]);
+            let _ = GlobalUnlock(h as _);
+            Some(s)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let _ = CloseClipboard();
+    out
+}
+
+// MARK: - 系统托盘、文件对话框与截图触发
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
@@ -1002,7 +3005,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT as usize, s3.as_ptr());
 
-    let mut pt = std::mem::zeroed();
+    let mut pt = POINT { x: 0, y: 0 };
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
@@ -1018,13 +3021,15 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = load_app_icon(hmod);
-    let tip = to_w("MagicKVM — 局域网键鼠共享 & 文件直传");
+    let tip = to_w("MagicKVM — 多设备跨屏控制 · 截图标注 · 文件直传");
     let len = tip.len().min(nid.szTip.len());
     nid.szTip[..len].copy_from_slice(&tip[..len]);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
-unsafe fn load_app_icon(hmod: windows_sys::Win32::Foundation::HMODULE) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+unsafe fn load_app_icon(
+    hmod: windows_sys::Win32::Foundation::HMODULE,
+) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     let embedded = LoadIconW(hmod, 1usize as *const u16);
     if !embedded.is_null() {
         embedded
@@ -1041,13 +3046,11 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-// MARK: - 系统文件/目录选择弹窗（手写 comdlg32 FFI 零多余依赖）
-
 #[repr(C)]
 struct OpenFileNameW {
     l_struct_size: u32,
     hwnd_owner: HWND,
-    h_instance: *mut core::ffi::c_void,
+    h_instance: *mut c_void,
     lpstr_filter: *const u16,
     lpstr_custom_filter: *mut u16,
     n_max_cust_filter: u32,
@@ -1063,9 +3066,9 @@ struct OpenFileNameW {
     n_file_extension: u16,
     lpstr_def_ext: *const u16,
     l_cust_data: isize,
-    lpfn_hook: *const core::ffi::c_void,
+    lpfn_hook: *const c_void,
     lp_template_name: *const u16,
-    pv_reserved: *mut core::ffi::c_void,
+    pv_reserved: *mut c_void,
     dw_reserved: u32,
     flags_ex: u32,
 }
@@ -1140,23 +3143,6 @@ unsafe fn pick_folder_dialog(hwnd: HWND, title: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
 }
 
-unsafe fn get_window_text(hwnd: HWND) -> String {
-    let len = GetWindowTextLengthW(hwnd);
-    if len <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; len as usize + 1];
-    let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
-}
-
-fn set_window_text(hwnd: HWND, text: &str) {
-    let w = to_w(text);
-    unsafe {
-        let _ = SetWindowTextW(hwnd, w.as_ptr());
-    }
-}
-
 fn to_w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1182,6 +3168,8 @@ fn trigger_snip_from_ui(hwnd: HWND, hide_main: bool) {
         let Some(cell) = GUI_STATE.get() else { return };
         let guard = cell.lock().unwrap();
         guard.as_ref().map(|st| {
+            // 每次截图前刷新最新物理虚拟桌面边界，杜绝高分屏分辨率错配发虚
+            st.coord.display.refresh();
             (
                 st.coord.display.virtual_bounds(),
                 st.coord.make_snip_callbacks(),
@@ -1191,14 +3179,14 @@ fn trigger_snip_from_ui(hwnd: HWND, hide_main: bool) {
     let Some((bounds, cbs)) = ctx else { return };
 
     unsafe {
-        let was_visible = hide_main && windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0;
+        let was_visible = hide_main && IsWindowVisible(hwnd) != 0;
         if was_visible {
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = UpdateWindow(hwnd);
         }
         snipaste::start_snip_overlay(bounds, cbs);
         if was_visible {
-            let _ = ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
 }

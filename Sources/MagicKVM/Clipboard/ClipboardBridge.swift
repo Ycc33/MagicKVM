@@ -97,8 +97,12 @@ public final class ClipboardBridge {
             if let logicalSize, logicalSize.width > 0, logicalSize.height > 0 {
                 rep.size = logicalSize
             } else if rep.pixelsWide > 0, rep.pixelsHigh > 0 {
-                let scale = max(1.0, NSScreen.main?.backingScaleFactor ?? 2.0)
-                rep.size = NSSize(width: CGFloat(rep.pixelsWide) / scale, height: CGFloat(rep.pixelsHigh) / scale)
+                // 若 PNG pHYs 元数据已包含有效非 72-DPI 逻辑尺寸（例如 Windows 150%/200% 高分屏截图），直接保留其原生逻辑尺寸
+                let hasEmbeddedDPI = abs(rep.size.width - CGFloat(rep.pixelsWide)) > 0.5 && rep.size.width > 0
+                if !hasEmbeddedDPI {
+                    let scale = max(1.0, NSScreen.main?.backingScaleFactor ?? 2.0)
+                    rep.size = NSSize(width: CGFloat(rep.pixelsWide) / scale, height: CGFloat(rep.pixelsHigh) / scale)
+                }
             }
             if let tiff = rep.tiffRepresentation {
                 pasteboard.setData(tiff, forType: .tiff)

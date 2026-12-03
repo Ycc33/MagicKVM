@@ -154,11 +154,12 @@ impl ClipboardBridge {
                 return;
             }
             let _ = EmptyClipboard();
-            if let Some(dib) = dib_bytes {
-                set_global_bytes(CF_DIB as u32, &dib);
-            }
+            // 优先注册无损 PNG 格式作为第一顺位，避免聊天/办公软件读取无 DPI 元数据的 CF_DIB 导致放大发虚
             if png_fmt != 0 {
                 set_global_bytes(png_fmt, png_data);
+            }
+            if let Some(dib) = dib_bytes {
+                set_global_bytes(CF_DIB as u32, &dib);
             }
             let _ = CloseClipboard();
         }
@@ -319,6 +320,13 @@ fn register_png_format() -> u32 {
 fn png_to_dib_v3(png_data: &[u8]) -> Option<Vec<u8>> {
     let decoder = png::Decoder::new(Cursor::new(png_data));
     let mut reader = decoder.read_info().ok()?;
+    let default_pppm = ((crate::win32::display::system_dpi() as f64) * 39.37007874015748).round() as i32;
+    let (ppm_x, ppm_y) = match reader.info().pixel_dims {
+        Some(pd) if pd.unit == png::Unit::Meter && pd.xppu > 0 && pd.yppu > 0 => {
+            (pd.xppu as i32, pd.yppu as i32)
+        }
+        _ => (default_pppm, default_pppm),
+    };
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let w = info.width;
@@ -356,8 +364,8 @@ fn png_to_dib_v3(png_data: &[u8]) -> Option<Vec<u8>> {
         biBitCount: 32,
         biCompression: 0, // BI_RGB
         biSizeImage: w * h * 4,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
+        biXPelsPerMeter: ppm_x,
+        biYPelsPerMeter: ppm_y,
         biClrUsed: 0,
         biClrImportant: 0,
     };

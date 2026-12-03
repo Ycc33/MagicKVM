@@ -16,9 +16,15 @@ fn main() {
             .arg(&res_obj)
             .status();
 
-        if let Ok(st) = status {
-            if st.success() {
+        match status {
+            Ok(st) if st.success() => {
                 println!("cargo:rustc-link-arg={}", res_obj.display());
+            }
+            Ok(st) => {
+                panic!("x86_64-w64-mingw32-windres 编译资源失败，退出码: {:?}", st.code());
+            }
+            Err(e) => {
+                panic!("无法执行 x86_64-w64-mingw32-windres 编译资源: {e}");
             }
         }
         // 静态链接运行时，确保单文件免安装运行
