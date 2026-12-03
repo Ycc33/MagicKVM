@@ -19,8 +19,7 @@ public struct StatusMenuView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Image(systemName: "keyboard.badge.ellipsis")
-                    .foregroundStyle(Color.accentColor)
+                Image(nsImage: StatusBarIconRenderer.image(state: coordinator.sessionState, role: coordinator.kvmRole))
                 Text("MagicKVM")
                     .font(.headline)
                 Spacer()
@@ -85,7 +84,7 @@ public struct StatusMenuView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             } else if !coordinator.discoveredPeers.isEmpty {
-                Text("局域网发现的 Mac")
+                Text("局域网发现的设备")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ForEach(coordinator.discoveredPeers) { peer in

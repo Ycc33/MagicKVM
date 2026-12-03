@@ -29,6 +29,7 @@ public final class ScreenshotManager {
     public var autoSaveDirectlyToDirectory: Bool = false
 
     public private(set) var pinnedWindows: [PinnedScreenshotWindow] = []
+    public var onOverlayActiveChanged: ((Bool) -> Void)?
     private var activeSnipWindow: SnipOverlayWindow?
     private var isCapturing: Bool = false
 
@@ -52,9 +53,11 @@ public final class ScreenshotManager {
                 )
                 let overlay = SnipOverlayWindow(captured: captured, canShareToPeer: self.isConnectedToPeer) { [weak self] result in
                     self?.activeSnipWindow = nil
+                    self?.onOverlayActiveChanged?(false)
                     self?.handleSnipResult(result)
                 }
                 self.activeSnipWindow = overlay
+                self.onOverlayActiveChanged?(true)
                 overlay.present()
             } catch {
                 self.delegate?.screenshotManager(self, didFailWithMessage: error.localizedDescription)

@@ -74,6 +74,13 @@ impl PeerConnection {
         stream
             .set_nodelay(true)
             .map_err(|e| format!("设置 TCP_NODELAY 失败: {e}"))?;
+        {
+            let sock_ref = socket2::SockRef::from(&stream);
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(5))
+                .with_interval(Duration::from_secs(2));
+            let _ = sock_ref.set_tcp_keepalive(&keepalive);
+        }
         let read_stream = stream
             .try_clone()
             .map_err(|e| format!("克隆 TCP 句柄失败: {e}"))?;
@@ -586,19 +593,11 @@ impl PeerNetworkManager {
                                 break;
                             }
                             if let Ok(stream) = incoming {
-                                let has_active = {
-                                    let st = mgr.inner.lock().unwrap();
-                                    st.active_conn.is_some()
-                                };
-                                if has_active {
-                                    drop(stream);
-                                    continue;
-                                }
                                 let peer_label = stream
                                     .peer_addr()
                                     .map(|a| a.to_string())
                                     .unwrap_or_else(|_| "局域网来访设备".into());
-                                mgr.attach_stream(stream, peer_label);
+                                mgr.attach_incoming_stream(stream, peer_label);
                             }
                         }
                     });
@@ -793,6 +792,7 @@ impl PeerNetworkManager {
 
         let conn_holder: Arc<Mutex<Option<Arc<PeerConnection>>>> = Arc::new(Mutex::new(None));
         let holder_hs = Arc::clone(&conn_holder);
+        let holder_msg = Arc::clone(&conn_holder);
         let holder_close = Arc::clone(&conn_holder);
 
         let conn_res = PeerConnection::start(
@@ -805,7 +805,8 @@ impl PeerNetworkManager {
                 mgr_hs.on_handshake_done(my_ptr, remote_hello, pairing_code, auto_trusted);
             },
             move |msg| {
-                mgr_msg.on_peer_message(msg);
+                let my_ptr = holder_msg.lock().unwrap().as_ref().map(|c| Arc::as_ptr(c) as usize);
+                mgr_msg.on_peer_message(my_ptr, msg);
             },
             move |err| {
                 let my_ptr = holder_close.lock().unwrap().as_ref().map(|c| Arc::as_ptr(c) as usize);
@@ -826,6 +827,125 @@ impl PeerNetworkManager {
             }
             Err(e) => {
                 self.set_state(NetworkSessionState::Error(e));
+            }
+        }
+    }
+
+    fn attach_incoming_stream(self: &Arc<Self>, stream: TcpStream, peer_label: String) {
+        let (has_active, bulk_producer) = {
+            let st = self.inner.lock().unwrap();
+            (
+                st.active_conn.is_some(),
+                st.bulk_producer.clone().unwrap_or_else(|| Arc::new(|| None)),
+            )
+        };
+        if !has_active {
+            self.attach_stream(stream, peer_label);
+            return;
+        }
+
+        // 当前存在活跃（或尚未察觉断开的半开）连接时，允许候选连接先完成握手验证，
+        // 若确认是同一已信任设备发起重连，再原子接管并关闭旧连接
+        let mgr_hs = Arc::clone(self);
+        let mgr_msg = Arc::clone(self);
+        let mgr_close = Arc::clone(self);
+        let conn_holder: Arc<Mutex<Option<Arc<PeerConnection>>>> = Arc::new(Mutex::new(None));
+        let holder_hs = Arc::clone(&conn_holder);
+        let holder_msg = Arc::clone(&conn_holder);
+        let holder_close = Arc::clone(&conn_holder);
+
+        if let Ok(cand_conn) = PeerConnection::start(
+            stream,
+            self.local_identity.clone(),
+            Arc::clone(&self.trusted_store),
+            bulk_producer,
+            move |remote_hello, pairing_code, auto_trusted| {
+                let cand = holder_hs.lock().unwrap().clone();
+                if let Some(c) = cand {
+                    mgr_hs.on_incoming_candidate_handshake(c, remote_hello, pairing_code, auto_trusted);
+                }
+            },
+            move |msg| {
+                let my_ptr = holder_msg.lock().unwrap().as_ref().map(|c| Arc::as_ptr(c) as usize);
+                mgr_msg.on_peer_message(my_ptr, msg);
+            },
+            move |err| {
+                let my_ptr = holder_close.lock().unwrap().as_ref().map(|c| Arc::as_ptr(c) as usize);
+                mgr_close.on_peer_closed(my_ptr, err);
+            },
+        ) {
+            *conn_holder.lock().unwrap() = Some(cand_conn);
+        }
+    }
+
+    fn on_incoming_candidate_handshake(
+        &self,
+        cand_conn: Arc<PeerConnection>,
+        hello: HandshakeHello,
+        pairing_code: String,
+        auto_trusted: bool,
+    ) {
+        enum Decision {
+            Reject,
+            Takeover {
+                old_conn: Option<Arc<PeerConnection>>,
+                send_accept: Option<Arc<PeerConnection>>,
+                next_state: NetworkSessionState,
+            },
+        }
+
+        let decision = {
+            let mut st = self.inner.lock().unwrap();
+            let current_remote_id = match &st.session_state {
+                NetworkSessionState::AwaitingPairing { remote_device_id, .. }
+                | NetworkSessionState::Connected { remote_device_id, .. } => Some(remote_device_id.as_str()),
+                _ => None,
+            };
+            let same_trusted_peer = auto_trusted
+                && (st.last_connected_device_id.as_deref() == Some(hello.device_id.as_str())
+                    || current_remote_id == Some(hello.device_id.as_str()));
+
+            if st.active_conn.is_none() || same_trusted_peer {
+                let old_conn = st.active_conn.replace(Arc::clone(&cand_conn));
+                let next_state = NetworkSessionState::AwaitingPairing {
+                    remote_device_id: hello.device_id,
+                    remote_name: hello.device_name,
+                    remote_platform: hello.platform,
+                    remote_public_key: hello.identity_public_key_base64,
+                    pairing_code,
+                    local_accepted: auto_trusted,
+                    remote_accepted: false,
+                };
+                st.session_state = next_state.clone();
+                st.auto_reconnect_active = false;
+                st.reconnect_attempt = 0;
+                Decision::Takeover {
+                    old_conn,
+                    send_accept: if auto_trusted { Some(Arc::clone(&cand_conn)) } else { None },
+                    next_state,
+                }
+            } else {
+                Decision::Reject
+            }
+        };
+
+        match decision {
+            Decision::Reject => {
+                cand_conn.close();
+            }
+            Decision::Takeover {
+                old_conn,
+                send_accept,
+                next_state,
+            } => {
+                let _ = self.bump_reconnect_generation();
+                if let Some(old) = old_conn {
+                    old.close();
+                }
+                if let Some(c) = send_accept {
+                    c.send(WireMessage::PairingDecision { accepted: true });
+                }
+                self.observer.on_session_state(next_state);
             }
         }
     }
@@ -862,14 +982,22 @@ impl PeerNetworkManager {
         self.observer.on_session_state(conn_to_send.1);
     }
 
-    fn on_peer_message(&self, msg: WireMessage) {
+    fn on_peer_message(&self, conn_ptr: Option<usize>, msg: WireMessage) {
         if let WireMessage::PairingDecision { accepted } = msg {
+            {
+                let st = self.inner.lock().unwrap();
+                let active_ptr = st.active_conn.as_ref().map(|c| Arc::as_ptr(c) as usize);
+                if conn_ptr != active_ptr {
+                    return;
+                }
+            }
             self.handle_remote_pairing_decision(accepted);
             return;
         }
         let is_connected = {
             let st = self.inner.lock().unwrap();
-            matches!(st.session_state, NetworkSessionState::Connected { .. })
+            let active_ptr = st.active_conn.as_ref().map(|c| Arc::as_ptr(c) as usize);
+            conn_ptr == active_ptr && matches!(st.session_state, NetworkSessionState::Connected { .. })
         };
         if is_connected {
             self.observer.on_message(msg);

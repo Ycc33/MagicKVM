@@ -78,10 +78,8 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = NSImage(
-                systemSymbolName: "keyboard.badge.ellipsis",
-                accessibilityDescription: "MagicKVM"
-            )
+            button.image = StatusBarIconRenderer.image(state: .idle, role: .idle)
+            button.imageScaling = .scaleNone
             button.action = #selector(togglePopover(_:))
             button.target = self
         }
@@ -151,28 +149,9 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusBarIcon(state: NetworkSessionState, role: KVMControlRole) {
-        let symbolName: String
-        switch role {
-        case .controllingPeer:
-            symbolName = "cursorarrow.motionlines"
-        case .controlledByPeer:
-            symbolName = "display.and.arrow.down"
-        case .idle:
-            switch state {
-            case .connected:
-                symbolName = "link.circle.fill"
-            case .awaitingPairing, .connecting:
-                symbolName = "lock.rotation"
-            case .error:
-                symbolName = "exclamationmark.triangle"
-            case .idle:
-                symbolName = "keyboard.badge.ellipsis"
-            }
-        }
-        statusItem?.button?.image = NSImage(
-            systemSymbolName: symbolName,
-            accessibilityDescription: "MagicKVM"
-        )
+        let icon = StatusBarIconRenderer.image(state: state, role: role)
+        icon.accessibilityDescription = "MagicKVM"
+        statusItem?.button?.image = icon
     }
 
     @objc private func openConsoleFromMenu() {

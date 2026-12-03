@@ -28,19 +28,22 @@ public struct ConnectedPeerInfo: Identifiable, Equatable, Sendable {
     public let platform: PeerPlatform
     public let protocolVersion: Int
     public let connectionID: UUID
+    public let isOutgoing: Bool
 
     public init(
         deviceID: String,
         deviceName: String,
         platform: PeerPlatform,
         protocolVersion: Int,
-        connectionID: UUID
+        connectionID: UUID,
+        isOutgoing: Bool = false
     ) {
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.platform = platform
         self.protocolVersion = protocolVersion
         self.connectionID = connectionID
+        self.isOutgoing = isOutgoing
     }
 }
 
@@ -850,7 +853,8 @@ public final class NetworkManager: @unchecked Sendable {
                 deviceName: remoteName,
                 platform: remotePlatform,
                 protocolVersion: protocolVersion,
-                connectionID: connID
+                connectionID: connID,
+                isOutgoing: slot.conn.isOutgoing
             )
             slot.phase = .connected(info: info, publicKey: remoteKey)
             slot.wasEverConnected = true

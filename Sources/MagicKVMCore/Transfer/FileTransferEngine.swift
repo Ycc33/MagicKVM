@@ -96,6 +96,7 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     // 接收状态
     private struct IncomingJob {
+        let senderPeerID: String?
         let manifest: TransferManifest
         let rootDestinationDir: URL
         let topLevelMappedNames: [String: String] // 原始顶层名 -> 防重名后的名称
@@ -176,6 +177,39 @@ public final class FileTransferEngine: @unchecked Sendable {
         }
     }
 
+    /// 仅取消指定对端的未完成收发传输，避免多机连接时误伤其他在线对端
+    public func cancelTransfers(forPeer peerID: String, reason: String) {
+        queue.async {
+            var remainingOutgoing: [OutgoingJob] = []
+            remainingOutgoing.reserveCapacity(self.outgoingQueue.count)
+            for job in self.outgoingQueue {
+                if job.targetPeerID == peerID {
+                    try? job.currentHandle?.close()
+                    self.emitProgress(
+                        id: job.manifest.batchID,
+                        direction: .sending,
+                        purpose: job.manifest.purpose,
+                        title: Self.formatTitle(job.manifest.topLevelNames),
+                        totalBytes: job.manifest.totalBytes,
+                        completedBytes: job.sentBytes,
+                        status: .failed(reason),
+                        savedURLs: []
+                    )
+                } else {
+                    remainingOutgoing.append(job)
+                }
+            }
+            self.outgoingQueue = remainingOutgoing
+
+            let matchingIncomingIDs = self.incomingJobs.compactMap { batchID, job in
+                job.senderPeerID == peerID ? batchID : nil
+            }
+            for batchID in matchingIncomingIDs {
+                self.failIncomingJob(batchID: batchID, reason: reason)
+            }
+        }
+    }
+
     /// 发起多文件/目录发送（targetPeerID 为 nil 时默认发送到当前主连接或任意拉取端）
     public func enqueueSend(urls: [URL], purpose: TransferPurpose, targetPeerID: String? = nil) throws -> TransferProgressRecord {
         let localURLs = urls.filter { $0.isFileURL }
@@ -209,12 +243,12 @@ public final class FileTransferEngine: @unchecked Sendable {
         return initialRecord
     }
 
-    /// 处理远端传来的传输相关控制/数据帧（可指定按发送设备名称分类的子文件夹名）
-    public func handleIncomingMessage(_ message: WireMessage, senderSubfolder: String? = nil) {
+    /// 处理远端传来的传输相关控制/数据帧（可指定来源 peerID 与按设备名分类的子文件夹名）
+    public func handleIncomingMessage(_ message: WireMessage, senderPeerID: String? = nil, senderSubfolder: String? = nil) {
         queue.async {
             switch message {
             case .transferManifest(let manifest):
-                self.handleIncomingManifest(manifest, senderSubfolder: senderSubfolder)
+                self.handleIncomingManifest(manifest, senderPeerID: senderPeerID, senderSubfolder: senderSubfolder)
             case .transferChunk(let batchID, let itemIndex, let offset, let data):
                 self.handleIncomingChunk(batchID: batchID, itemIndex: itemIndex, offset: offset, data: data)
             case .transferItemFinish(let batchID, let itemIndex, let sha256Hex):
@@ -369,7 +403,7 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     // MARK: - 接收逻辑
 
-    private func handleIncomingManifest(_ manifest: TransferManifest, senderSubfolder: String?) {
+    private func handleIncomingManifest(_ manifest: TransferManifest, senderPeerID: String?, senderSubfolder: String?) {
         do {
             let rootDir: URL
             switch manifest.purpose {
@@ -429,6 +463,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             }
 
             let job = IncomingJob(
+                senderPeerID: senderPeerID,
                 manifest: manifest,
                 rootDestinationDir: rootDir,
                 topLevelMappedNames: mappedNames,

@@ -164,6 +164,11 @@ public final class InputCapture: @unchecked Sendable {
         set { stateLock.withLock { _isCmdShiftAScreenshotEnabled = newValue } }
     }
 
+    public var isScreenshotOverlayActive: Bool {
+        get { stateLock.withLock { _isScreenshotOverlayActive } }
+        set { stateLock.withLock { _isScreenshotOverlayActive = newValue } }
+    }
+
     public var isControllingRemote: Bool {
         stateLock.withLock { _isControllingRemote }
     }
@@ -186,6 +191,8 @@ public final class InputCapture: @unchecked Sendable {
     private var _isEdgeDropEnabled: Bool = true
     private var _isF1ScreenshotEnabled: Bool = false
     private var _isCmdShiftAScreenshotEnabled: Bool = false
+    private var _isScreenshotOverlayActive: Bool = false
+    private var _localHeldKeys: Set<UInt16> = []
     private var _parkPoint: CGPoint = .zero
     private var _warpOrigin: CGPoint = .zero
     private var _expectWarpDelta: Bool = false
@@ -430,17 +437,39 @@ public final class InputCapture: @unchecked Sendable {
     }
 
     public func setBeingControlledByRemote(_ active: Bool) {
-        stateLock.withLock {
+        let shouldCleanParkUI = stateLock.withLock { () -> Bool in
             _isBeingControlledByRemote = active
             if active {
                 _hasSlaveExitShield = false
                 _expectSlaveShieldWarp = false
+                // 若双端几乎同时跨屏，立即原子退出主控标志并清理本机隐藏停靠窗态
+                let wasControlling = _isControllingRemote
+                _isControllingRemote = false
+                _remoteButtonMask = 0
+                _alreadyWarpedOnTap = false
+                _expectWarpDelta = false
+                _isParkedAtCenter = false
+                _expectReturnWarpDelta = false
+                return wasControlling
             }
+            return false
         }
         if active {
             DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 MainActor.assumeIsolated {
-                    self?.slaveExitShieldPanel?.orderOut(nil)
+                    self.slaveExitShieldPanel?.orderOut(nil)
+                    if shouldCleanParkUI || self.isUIParkedForRemote || self.isCursorHidden {
+                        self.isUIParkedForRemote = false
+                        NSCursor.setHiddenUntilMouseMoves(false)
+                        if self.isCursorHidden {
+                            NSCursor.unhide()
+                            CGDisplayShowCursor(kCGNullDirectDisplay)
+                            self.isCursorHidden = false
+                        }
+                        self.hideCursorParkWindow()
+                        self.previousFrontmostApp = nil
+                    }
                 }
             }
         }
@@ -556,27 +585,27 @@ public final class InputCapture: @unchecked Sendable {
             CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
             CGWarpMouseCursorPosition(parkPt)
         } else {
-            let wasControlling = stateLock.withLock { () -> Bool in
+            let (wasControlling, isNowBeingControlled) = stateLock.withLock { () -> (Bool, Bool) in
                 let prev = _isControllingRemote
                 _isControllingRemote = false
                 _remoteButtonMask = 0
                 _alreadyWarpedOnTap = false
                 _expectWarpDelta = false
                 _isParkedAtCenter = false
-                if let point = returnPoint {
+                if let point = returnPoint, !_isBeingControlledByRemote {
                     _returnWarpOrigin = _parkPoint
                     _returnTargetPoint = point
                     _expectReturnWarpDelta = true
                 } else {
                     _expectReturnWarpDelta = false
                 }
-                return prev
+                return (prev, _isBeingControlledByRemote)
             }
             let wasParked = isUIParkedForRemote
             isUIParkedForRemote = false
 
             if !wasControlling && !wasParked && !isCursorHidden {
-                if let point = returnPoint {
+                if let point = returnPoint, !isNowBeingControlled {
                     DisplayGeometry.configureZeroEventSuppression()
                     CGWarpMouseCursorPosition(point)
                 }
@@ -589,10 +618,16 @@ public final class InputCapture: @unchecked Sendable {
                 CGDisplayShowCursor(kCGNullDirectDisplay)
                 isCursorHidden = false
             }
-            NSCursor.arrow.set()
+            if !isNowBeingControlled {
+                NSCursor.arrow.set()
+            }
             hideCursorParkWindow()
             DisplayGeometry.configureZeroEventSuppression()
             CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            if isNowBeingControlled {
+                previousFrontmostApp = nil
+                return
+            }
             if let point = returnPoint {
                 CGWarpMouseCursorPosition(point)
             }
@@ -609,6 +644,7 @@ public final class InputCapture: @unchecked Sendable {
             _isControllingRemote = false
             _isBeingControlledByRemote = false
             _remoteButtonMask = 0
+            _localHeldKeys.removeAll()
         }
         CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
         let restoreUI = { [weak self] in
@@ -665,7 +701,7 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        let (controlling, beingControlled, connected, dropEnabled, edgesMask, tol, f1Enabled, cmdShiftEnabled) = stateLock.withLock {
+        let (controlling, beingControlled, connected, dropEnabled, edgesMask, tol, f1Enabled, cmdShiftEnabled, snipActive) = stateLock.withLock {
             (
                 _isControllingRemote,
                 _isBeingControlledByRemote,
@@ -674,7 +710,8 @@ public final class InputCapture: @unchecked Sendable {
                 _activeLocalEdgesMask,
                 _edgeTolerance,
                 _isF1ScreenshotEnabled,
-                _isCmdShiftAScreenshotEnabled
+                _isCmdShiftAScreenshotEnabled,
+                _isScreenshotOverlayActive
             )
         }
 
@@ -754,7 +791,8 @@ public final class InputCapture: @unchecked Sendable {
                 edgesMask: edgesMask,
                 tol: tol,
                 f1Enabled: f1Enabled,
-                cmdShiftEnabled: cmdShiftEnabled
+                cmdShiftEnabled: cmdShiftEnabled,
+                snipActive: snipActive
             )
         }
     }
@@ -767,7 +805,8 @@ public final class InputCapture: @unchecked Sendable {
         edgesMask: UInt8,
         tol: CGFloat,
         f1Enabled: Bool,
-        cmdShiftEnabled: Bool
+        cmdShiftEnabled: Bool,
+        snipActive: Bool
     ) -> Unmanaged<CGEvent>? {
         if type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged || type == .leftMouseDown || type == .rightMouseDown {
             let isMoveEvent = (type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged)
@@ -829,7 +868,17 @@ public final class InputCapture: @unchecked Sendable {
                     _pendingCopyShortcut = true
                 }
             }
+            stateLock.withLock {
+                _ = _localHeldKeys.insert(keyCode)
+            }
             return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyUp {
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            stateLock.withLock {
+                _ = _localHeldKeys.remove(keyCode)
+            }
         }
 
         guard connected else { return Unmanaged.passUnretained(event) }
@@ -867,7 +916,7 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
 
         case .leftMouseDragged:
-            if dropEnabled && edgesMask != 0 {
+            if !snipActive && dropEnabled && edgesMask != 0 {
                 let loc = event.location
                 let unionBounds = displayGeometry.unionDisplayBounds
                 var nearAnyActiveEdge = false
@@ -948,6 +997,9 @@ public final class InputCapture: @unchecked Sendable {
                 return false
             }
             if suppressReturnDelta {
+                return Unmanaged.passUnretained(event)
+            }
+            if snipActive {
                 return Unmanaged.passUnretained(event)
             }
             var crossedEdge: ScreenEdge?
@@ -1038,6 +1090,11 @@ public final class InputCapture: @unchecked Sendable {
 
         case .keyUp:
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            // 若该键在跨屏前已在本机按下，则必须把 keyUp 放行给本机以闭合生命周期，避免本机卡键
+            let wasHeldLocally = stateLock.withLock { _localHeldKeys.remove(keyCode) != nil }
+            if wasHeldLocally {
+                return Unmanaged.passUnretained(event)
+            }
             let flags = event.flags
             dispatchHID(.hidKey(
                 keyCode: keyCode,

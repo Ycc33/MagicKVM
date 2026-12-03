@@ -889,4 +889,60 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertEqual(pMid.x, 2559, accuracy: 0.001)
         XCTAssertEqual(pMid.y, 720, accuracy: 0.001)
     }
+
+    func testFileTransferCancelForSinglePeerPreservesOtherPeerJobs() throws {
+        let dir = try makeTempDir()
+        let srcA = dir.appendingPathComponent("alpha.bin")
+        let srcB = dir.appendingPathComponent("beta.bin")
+        try Data(repeating: 0x41, count: 128).write(to: srcA)
+        try Data(repeating: 0x42, count: 128).write(to: srcB)
+
+        let engine = FileTransferEngine(dropDirectoryURL: dir.appendingPathComponent("drop", isDirectory: true))
+        let failedExpectation = expectation(description: "peer-A transfer cancelled")
+        engine.onProgressUpdate = { rec in
+            if case .failed = rec.status, rec.title == "alpha.bin" {
+                failedExpectation.fulfill()
+            }
+        }
+
+        let jobA = try engine.enqueueSend(urls: [srcA], purpose: .dropZone, targetPeerID: "peer-A")
+        let jobB = try engine.enqueueSend(urls: [srcB], purpose: .dropZone, targetPeerID: "peer-B")
+        XCTAssertNotEqual(jobA.id, jobB.id)
+
+        // 仅取消 peer-A，peer-B 仍可正常拉取完整个文件批次
+        engine.cancelTransfers(forPeer: "peer-A", reason: "对端断开")
+        wait(for: [failedExpectation], timeout: 2.0)
+
+        XCTAssertNil(engine.nextOutgoingChunk(forPeer: "peer-A"))
+
+        var collectedForB: [WireMessage] = []
+        while let msg = engine.nextOutgoingChunk(forPeer: "peer-B") {
+            collectedForB.append(msg)
+        }
+        XCTAssertTrue(collectedForB.contains {
+            if case .transferBatchComplete(let batchID) = $0 { return batchID == jobB.id }
+            return false
+        })
+    }
+
+    func testConnectedPeerInfoIsOutgoingFlag() {
+        let connID = UUID()
+        let outgoing = ConnectedPeerInfo(
+            deviceID: "dev-1",
+            deviceName: "Peer1",
+            platform: .windows,
+            protocolVersion: 2,
+            connectionID: connID,
+            isOutgoing: true
+        )
+        let incoming = ConnectedPeerInfo(
+            deviceID: "dev-2",
+            deviceName: "Peer2",
+            platform: .macos,
+            protocolVersion: 2,
+            connectionID: connID
+        )
+        XCTAssertTrue(outgoing.isOutgoing)
+        XCTAssertFalse(incoming.isOutgoing)
+    }
 }

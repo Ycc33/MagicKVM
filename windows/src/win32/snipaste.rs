@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -151,10 +151,15 @@ unsafe impl Sync for SendHwnd {}
 unsafe impl Send for SnipOverlayState {}
 
 static ACTIVE_SNIP: OnceLock<Mutex<Option<(SendHwnd, Box<SnipOverlayState>)>>> = OnceLock::new();
+static SNIP_OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PREV_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 static PINNED_MANAGER: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
 static SNIP_CLASS_REG: OnceLock<()> = OnceLock::new();
 static PIN_CLASS_REG: OnceLock<()> = OnceLock::new();
+
+pub fn is_snip_overlay_active() -> bool {
+    SNIP_OVERLAY_ACTIVE.load(Ordering::Relaxed)
+}
 
 pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
     let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
@@ -261,6 +266,7 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         let prev_fg = GetForegroundWindow();
         PREV_FOREGROUND.store(prev_fg as isize, Ordering::SeqCst);
         *cell.lock().unwrap() = Some((SendHwnd(hwnd), state));
+        SNIP_OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
@@ -632,7 +638,25 @@ unsafe extern "system" fn snip_wnd_proc(
             }
             0
         }
-        WM_DESTROY => 0,
+        WM_DESTROY => {
+            let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
+            let mut guard = cell.lock().unwrap();
+            let is_current = guard.as_ref().map(|(SendHwnd(h), _)| *h == hwnd).unwrap_or(false);
+            if is_current {
+                if let Some((_, mut st)) = guard.take() {
+                    if !st.text_edit_hwnd.is_null() {
+                        let _ = DestroyWindow(st.text_edit_hwnd);
+                        st.text_edit_hwnd = std::ptr::null_mut();
+                    }
+                    if !st.text_edit_font.is_null() {
+                        let _ = DeleteObject(st.text_edit_font);
+                        st.text_edit_font = std::ptr::null_mut();
+                    }
+                }
+                SNIP_OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+            }
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -931,6 +955,7 @@ unsafe fn handle_overlay_action(hwnd: HWND, action: Option<ToolbarAction>) {
 }
 
 unsafe fn close_snip_overlay(hwnd: HWND) {
+    SNIP_OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
     let cell = ACTIVE_SNIP.get_or_init(|| Mutex::new(None));
     let taken = cell.lock().unwrap().take();
     if let Some((SendHwnd(h), mut st)) = taken {

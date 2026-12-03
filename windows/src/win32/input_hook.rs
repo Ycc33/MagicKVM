@@ -412,6 +412,10 @@ impl InputCapture {
                 false
             }
             WM_MOUSEMOVE => {
+                if crate::win32::snipaste::is_snip_overlay_active() {
+                    self.has_last_local.store(false, Ordering::SeqCst);
+                    return false;
+                }
                 let x = info.pt.x;
                 let y = info.pt.y;
                 let prev_x = self.last_local_x.swap(x, Ordering::SeqCst);
