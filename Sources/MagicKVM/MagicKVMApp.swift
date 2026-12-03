@@ -20,6 +20,7 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var mainWindow: NSWindow?
+    private var diagToggleMenuItem: NSMenuItem?
     private var cancellables: Set<AnyCancellable> = []
     private var localKeyMonitor: Any?
 
@@ -123,6 +124,19 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: ""
         )
         appMenu.addItem(.separator())
+        let diagItem = appMenu.addItem(
+            withTitle: "启用诊断日志",
+            action: #selector(toggleDiagnosticLoggingFromMenu),
+            keyEquivalent: ""
+        )
+        diagItem.state = coordinator.isDiagnosticLoggingEnabled ? .on : .off
+        self.diagToggleMenuItem = diagItem
+        appMenu.addItem(
+            withTitle: "导出诊断日志…",
+            action: #selector(exportDiagnosticLogsFromMenu),
+            keyEquivalent: ""
+        )
+        appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "退出 MagicKVM",
             action: #selector(NSApplication.terminate(_:)),
@@ -150,6 +164,12 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusBarIcon(state: state, role: role)
             }
             .store(in: &cancellables)
+        coordinator.$isDiagnosticLoggingEnabled
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in
+                self?.diagToggleMenuItem?.state = enabled ? .on : .off
+            }
+            .store(in: &cancellables)
     }
 
     private func updateStatusBarIcon(state: NetworkSessionState, role: KVMControlRole) {
@@ -164,6 +184,14 @@ final class MagicKVMAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func triggerScreenshotFromMenu() {
         coordinator.beginScreenshotCapture(excludeAppWindows: true)
+    }
+
+    @objc private func toggleDiagnosticLoggingFromMenu() {
+        coordinator.isDiagnosticLoggingEnabled.toggle()
+    }
+
+    @objc private func exportDiagnosticLogsFromMenu() {
+        coordinator.exportDiagnosticLogs()
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {

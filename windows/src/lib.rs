@@ -1,6 +1,7 @@
 pub mod canvas_ui;
 pub mod clipboard_dedup;
 pub mod crypto;
+pub mod diagnostics;
 pub mod keymap;
 pub mod mdns;
 pub mod peer;

@@ -560,8 +560,11 @@ public final class NetworkManager: @unchecked Sendable {
                 guard let self else { return }
                 switch state {
                 case .ready:
-                    self.delegate?.networkManager(self, didUpdateListeningPort: newListener.port?.rawValue)
+                    let actualPort = newListener.port?.rawValue
+                    DiagnosticLogger.shared.info("net.mgr", "TCP 监听就绪: port=\(actualPort.map(String.init) ?? "nil")")
+                    self.delegate?.networkManager(self, didUpdateListeningPort: actualPort)
                 case .failed(let error):
+                    DiagnosticLogger.shared.warn("net.mgr", "TCP 监听异常(port=\(port)): \(error.localizedDescription)")
                     if allowFallbackToAny && port != .any {
                         self.startListener(port: .any, allowFallbackToAny: false)
                     } else {
@@ -706,6 +709,11 @@ public final class NetworkManager: @unchecked Sendable {
             break
 
         case .handshakeCompleted(let remoteHello, let pairingCode, let autoTrusted):
+            let shortID = String(remoteHello.deviceID.prefix(8))
+            DiagnosticLogger.shared.info(
+                "net.mgr",
+                "握手完成: peer=\(remoteHello.deviceName)(\(shortID)) platform=\(remoteHello.platform.rawValue) proto=v\(remoteHello.protocolVersion) autoTrusted=\(autoTrusted)"
+            )
             if autoTrusted {
                 slot.conn.send(.pairingDecision(accepted: true))
                 slot.phase = .awaitingPairing(
@@ -743,6 +751,8 @@ public final class NetworkManager: @unchecked Sendable {
 
         case .failed(let errMsg):
             let failedPeerID = peerID(for: slot.phase)
+            let shortID = failedPeerID.map { String($0.prefix(8)) } ?? "-"
+            DiagnosticLogger.shared.warn("net.mgr", "连接失败: peer=\(shortID) err=\(errMsg)")
             slots.removeValue(forKey: connID)
             slotOrder.removeAll { $0 == connID }
             syncFastMapLocked()
@@ -755,6 +765,8 @@ public final class NetworkManager: @unchecked Sendable {
 
         case .closed:
             let closedPeerID = peerID(for: slot.phase)
+            let shortID = closedPeerID.map { String($0.prefix(8)) } ?? "-"
+            DiagnosticLogger.shared.info("net.mgr", "连接断开: peer=\(shortID)")
             slots.removeValue(forKey: connID)
             slotOrder.removeAll { $0 == connID }
             syncFastMapLocked()
@@ -855,6 +867,11 @@ public final class NetworkManager: @unchecked Sendable {
                 protocolVersion: protocolVersion,
                 connectionID: connID,
                 isOutgoing: slot.conn.isOutgoing
+            )
+            let shortID = String(remoteID.prefix(8))
+            DiagnosticLogger.shared.info(
+                "net.mgr",
+                "已连接设备: peer=\(remoteName)(\(shortID)) platform=\(remotePlatform.rawValue) outgoing=\(slot.conn.isOutgoing)"
             )
             slot.phase = .connected(info: info, publicKey: remoteKey)
             slot.wasEverConnected = true
@@ -1076,6 +1093,7 @@ public final class NetworkManager: @unchecked Sendable {
         }
 
         let delaySec = ReconnectBackoff.delaySeconds(forAttempt: attempt)
+        DiagnosticLogger.shared.info("net.mgr", "调度自动重连: target=\(target.displayName) attempt=\(attempt + 1) delay=\(delaySec)s")
         let pending = PendingReconnect(key: key, target: target, attempt: attempt)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + .seconds(delaySec))

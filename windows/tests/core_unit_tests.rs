@@ -360,3 +360,95 @@ fn test_pixel_canvas_rendering_and_bounds_safety() {
     assert_eq!(canvas.bgra.len(), 160 * 120 * 4);
     assert!(canvas.bgra.chunks_exact(4).all(|px| px[3] == 255));
 }
+
+#[test]
+fn test_diagnostics_switch_rotation_daily_cleanup_and_zip_export() {
+    use magic_kvm_core::diagnostics::{cleanup_expired_logs, crc32_ieee, current_local_date_str, DiagnosticLogger, LogLevel};
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let root = std::env::temp_dir().join(format!("magickvm-win-diag-{}", uuid::Uuid::new_v4()));
+    let log_dir = root.join("logs");
+    let out_dir = root.join("export");
+    fs::create_dir_all(&log_dir).unwrap();
+
+    // 设 retention = 1s 便于单元测试精准验证跨日清理语义
+    let logger = DiagnosticLogger::with_config(log_dir.clone(), 1200, 3, 1, false);
+
+    // 1. 默认关闭不写文件、不计数
+    logger.log(LogLevel::Info, "test", "ignored_while_disabled");
+    logger.record_hid_inject_us(25_000);
+    logger.flush_sync();
+    assert!(logger.list_log_files().is_empty());
+    assert_eq!(logger.snapshot_metrics(false).inject_count, 0);
+
+    // 2. 开启后写入并验证大小轮转
+    logger.set_enabled(true, 60, None, Some("测试开启日志"));
+    let big = "X".repeat(350);
+    for i in 0..10 {
+        logger.log(LogLevel::Info, "bench", &format!("row-{i}-{big}"));
+    }
+    logger.record_hid_inject_us(400);
+    logger.record_hid_inject_us(25_000);
+    logger.flush_sync();
+
+    let files = logger.list_log_files();
+    assert!(!files.is_empty());
+    assert!(files.len() <= 3, "单日分片总数应限制在 max_segments_per_day 以内");
+
+    let snap = logger.snapshot_metrics(true);
+    assert_eq!(snap.inject_count, 2);
+    assert_eq!(snap.max_inject_us, 25_000);
+    assert_eq!(snap.slow_inject_count, 1);
+    assert_eq!(logger.snapshot_metrics(false).inject_count, 0);
+
+    // 3. 验证每日自动清理：旧日期文件超 retention 后被删，当天日志文件与非日志文件完好保留
+    let old_file = log_dir.join("magickvm-2020-01-01.log");
+    let keep_file = log_dir.join("notes.txt");
+    fs::write(&old_file, b"old-log").unwrap();
+    fs::write(&keep_file, b"keep-me").unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    let today = current_local_date_str();
+    cleanup_expired_logs(&log_dir, &today, 1);
+    assert!(!old_file.exists(), "过期历史日志应被自动删除");
+    assert!(keep_file.exists(), "非 MagicKVM 日志文件不应被删除");
+    assert!(!logger.list_log_files().is_empty(), "当天日志不应被清理");
+
+    // 4. 导出纯 Rust ZIP 诊断包并校验魔数与条目
+    let zip_path = logger.export_diagnostic_zip(&out_dir, "unit-test-summary").unwrap();
+    let zip_bytes = fs::read(&zip_path).unwrap();
+    assert_eq!(&zip_bytes[0..4], &[0x50, 0x4B, 0x03, 0x04]);
+    let has_eocd = zip_bytes.windows(4).any(|w| w == [0x50, 0x4B, 0x05, 0x06]);
+    assert!(has_eocd, "ZIP 应包含 End of Central Directory 记录");
+    assert!(
+        zip_bytes.windows(b"environment_snapshot.txt".len()).any(|w| w == b"environment_snapshot.txt"),
+        "ZIP 应包含环境快照文件"
+    );
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926, "IEEE CRC-32 标准测试向量应匹配");
+
+    // 5. 关闭开关后不再写入新日志
+    logger.set_enabled(false, 60, None, Some("测试关闭日志"));
+    let sizes_before: Vec<u64> = logger
+        .list_log_files()
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().len())
+        .collect();
+    logger.log(LogLevel::Info, "bench", "should_not_write_after_close");
+    logger.record_hid_inject_us(999);
+    logger.flush_sync();
+    let sizes_after: Vec<u64> = logger
+        .list_log_files()
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().len())
+        .collect();
+    assert_eq!(sizes_before, sizes_after);
+    assert_eq!(logger.snapshot_metrics(false).inject_count, 0);
+
+    // 验证空闭包采样器启动与停止无 panic
+    let ctx: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(|| "role=idle".into());
+    logger.set_enabled(true, 1, Some(ctx), Some("采样启停测试"));
+    logger.set_enabled(false, 1, None, Some("采样停止"));
+
+    let _ = fs::remove_dir_all(&root);
+}

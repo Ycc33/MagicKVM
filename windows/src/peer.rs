@@ -123,6 +123,9 @@ impl PeerConnection {
     }
 
     pub fn send(&self, msg: WireMessage) {
+        if matches!(msg, WireMessage::HidMouseMove { .. }) {
+            crate::diagnostics::record_mouse_move_sent();
+        }
         let mut st = self.send_state.lock().unwrap();
         if st.closed {
             return;
@@ -141,6 +144,7 @@ impl PeerConnection {
                         button_mask,
                     },
                 ) if *lmask == *button_mask => {
+                    crate::diagnostics::record_mouse_move_coalesced_sent();
                     *ldx += dx;
                     *ldy += dy;
                     self.send_cv.notify_one();
@@ -290,6 +294,7 @@ impl PeerConnection {
                             break;
                         }
                     };
+                    crate::diagnostics::record_frame_batch(frames.len());
                     let mut batch_msgs: Vec<WireMessage> = Vec::with_capacity(frames.len());
                     for frame in frames {
                         if frame.channel == FrameChannel::Handshake {
@@ -378,6 +383,9 @@ impl PeerConnection {
 }
 
 fn push_coalescing_hid(batch: &mut Vec<WireMessage>, msg: WireMessage) {
+    if matches!(msg, WireMessage::HidMouseMove { .. }) {
+        crate::diagnostics::record_mouse_move_recv();
+    }
     if let Some(last) = batch.last_mut() {
         match (last, &msg) {
             (
@@ -392,6 +400,7 @@ fn push_coalescing_hid(batch: &mut Vec<WireMessage>, msg: WireMessage) {
                     button_mask: m,
                 },
             ) if lm == m => {
+                crate::diagnostics::record_mouse_move_coalesced_recv();
                 *ldx += dx;
                 *ldy += dy;
                 return;
@@ -1087,6 +1096,11 @@ impl PeerNetworkManager {
                     st.last_connected_device_id = Some(peer.device_id.clone());
                 }
                 let _ = self.bump_reconnect_generation();
+                let short_id: String = peer.device_id.chars().take(8).collect();
+                crate::diagnostics::info(
+                    "net.peer",
+                    &format!("已连接设备: peer={}({short_id}) platform={}", peer.device_name, platform.display_name()),
+                );
                 self.set_state(NetworkSessionState::Connected {
                     remote_device_id: peer.device_id,
                     remote_name: peer.device_name,
@@ -1123,6 +1137,15 @@ impl PeerNetworkManager {
             {
                 let target = st.last_outgoing_target.clone().unwrap();
                 let attempt = st.reconnect_attempt;
+                crate::diagnostics::warn(
+                    "net.peer",
+                    &format!(
+                        "连接断开，准备自动重连: target={} attempt={} err={}",
+                        target.display_name(),
+                        attempt + 1,
+                        err.as_deref().unwrap_or("none")
+                    ),
+                );
                 st.reconnect_attempt = attempt.saturating_add(1);
                 st.auto_reconnect_active = true;
                 let my_gen = self.bump_reconnect_generation();

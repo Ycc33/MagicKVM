@@ -127,6 +127,10 @@ public final class InputInjector: @unchecked Sendable {
             self.returnEdge = returnEdge
             self.exitEdgesMask = (exitEdgesMask ?? returnEdge.bitMask) | returnEdge.bitMask
             self.isMultiProtocol = isMultiProtocol
+            DiagnosticLogger.shared.info(
+                "hid.inject",
+                "进入从机受控会话: returnEdge=\(returnEdge.rawValue) mask=\(self.exitEdgesMask) multi=\(isMultiProtocol)"
+            )
             let bounds = self.displayGeometry.edgeBounds(for: returnEdge)
             let startPoint = ScreenGeometry.entryPoint(
                 on: returnEdge,
@@ -182,6 +186,7 @@ public final class InputInjector: @unchecked Sendable {
                 }
             }
             guard parkCursor && wasReceiving else { return }
+            DiagnosticLogger.shared.info("hid.inject", "结束从机受控会话")
             let prevPoint = self.cursorPoint
             let hidePoint = ScreenGeometry.safeSlaveHidePoint(
                 from: prevPoint,
@@ -346,6 +351,9 @@ public final class InputInjector: @unchecked Sendable {
 
         cursorPoint = displayGeometry.clampToActiveDisplays(candidate)
 
+        let diagEnabled = DiagnosticLogger.shared.isEnabled
+        let startNs: UInt64 = diagEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+
         // 先同步移动 macOS 硬件光标层，再投递带增量的事件保证光标实体可见且顺滑
         CGWarpMouseCursorPosition(cursorPoint)
 
@@ -381,6 +389,11 @@ public final class InputInjector: @unchecked Sendable {
                 ev.setIntegerValueField(.mouseEventClickState, value: 1)
             }
             post(ev)
+        }
+
+        if diagEnabled {
+            let elapsedUs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1000
+            DiagnosticLogger.shared.recordHIDInject(durationUs: elapsedUs)
         }
 
         if pressedButtons.contains(0), !snipActive {
@@ -500,6 +513,7 @@ public final class InputInjector: @unchecked Sendable {
             }
             ev.flags = CGEventFlags(rawValue: mappedFlags)
             post(ev)
+            DiagnosticLogger.shared.recordMouseButtonRecv()
         }
         if button == 0 && !isDown {
             dragStartPoint = nil
@@ -540,6 +554,7 @@ public final class InputInjector: @unchecked Sendable {
             }
             ev.flags = CGEventFlags(rawValue: mappedFlags)
             post(ev)
+            DiagnosticLogger.shared.recordScrollRecv()
         }
     }
 
@@ -579,6 +594,7 @@ public final class InputInjector: @unchecked Sendable {
             ev.flags = CGEventFlags(rawValue: mapped.flags)
             ev.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
             post(ev)
+            DiagnosticLogger.shared.recordKeyRecv()
         }
         let mappedFlags = CGEventFlags(rawValue: mapped.flags)
         if isDown {

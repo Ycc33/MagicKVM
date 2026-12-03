@@ -67,6 +67,8 @@ struct AppSettings {
     archive_incoming_screenshot: bool,
     #[serde(default = "default_true")]
     auto_reconnect_enabled: bool,
+    #[serde(default)]
+    diagnostic_logging_enabled: bool,
     drop_dir: String,
     #[serde(default)]
     screenshot_save_dir: String,
@@ -93,6 +95,7 @@ pub struct UiSnapshot {
     pub auto_save_screenshot: bool,
     pub archive_incoming_screenshot: bool,
     pub auto_reconnect_enabled: bool,
+    pub diagnostic_logging_enabled: bool,
     pub pinned_count: usize,
     pub drop_dir: PathBuf,
     pub screenshot_save_dir: PathBuf,
@@ -115,6 +118,7 @@ struct CoordinatorInner {
     auto_save_screenshot: bool,
     archive_incoming_screenshot: bool,
     auto_reconnect_enabled: bool,
+    diagnostic_logging_enabled: bool,
     pinned_count: usize,
     pending_remote_pins: Vec<Vec<u8>>,
     drop_dir: PathBuf,
@@ -278,6 +282,8 @@ impl WinCoordinator {
 
         let display = Arc::new(DisplayGeometry::new());
         let local_ips = enumerate_local_ipv4();
+        let initial_diag_enabled = settings.diagnostic_logging_enabled;
+        let _ = crate::diagnostics::init_global(config_dir.join("logs"), initial_diag_enabled);
 
         let coord = Arc::new_cyclic(|weak| {
             let adapter = Arc::new(BridgeAdapter {
@@ -350,6 +356,7 @@ impl WinCoordinator {
                     auto_save_screenshot: settings.auto_save_screenshot,
                     archive_incoming_screenshot: settings.archive_incoming_screenshot,
                     auto_reconnect_enabled: settings.auto_reconnect_enabled,
+                    diagnostic_logging_enabled: settings.diagnostic_logging_enabled,
                     pinned_count: 0,
                     pending_remote_pins: Vec::new(),
                     drop_dir,
@@ -366,6 +373,15 @@ impl WinCoordinator {
             }
         });
 
+        if initial_diag_enabled {
+            let boot_note = coord.startup_diag_note("MagicKVM 启动诊断日志");
+            crate::diagnostics::set_enabled(
+                true,
+                60,
+                Some(coord.make_sampler_context_provider()),
+                Some(&boot_note),
+            );
+        }
         coord.network.start_listener(DEFAULT_PORT);
         Ok(coord)
     }
@@ -407,6 +423,11 @@ impl WinCoordinator {
 
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        crate::diagnostics::info("app", "MagicKVM Windows 服务停止");
+        if let Some(logger) = crate::diagnostics::global() {
+            logger.stop_sampler();
+            logger.flush_sync();
+        }
         snipaste::close_all_pinned_windows();
         self.capture.stop();
         self.injector.end_remote_session();
@@ -433,6 +454,7 @@ impl WinCoordinator {
             auto_save_screenshot: st.auto_save_screenshot,
             archive_incoming_screenshot: st.archive_incoming_screenshot,
             auto_reconnect_enabled: st.auto_reconnect_enabled,
+            diagnostic_logging_enabled: st.diagnostic_logging_enabled,
             pinned_count: st.pinned_count,
             drop_dir: st.drop_dir.clone(),
             screenshot_save_dir: st.screenshot_save_dir.clone(),
@@ -599,6 +621,135 @@ impl WinCoordinator {
         }
         self.network.set_auto_reconnect_enabled(enabled);
         self.notify_ui();
+    }
+
+    pub fn set_diagnostic_logging_enabled(self: &Arc<Self>, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.diagnostic_logging_enabled = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        if enabled {
+            let note = self.startup_diag_note("用户开启诊断日志");
+            crate::diagnostics::set_enabled(
+                true,
+                60,
+                Some(self.make_sampler_context_provider()),
+                Some(&note),
+            );
+        } else {
+            crate::diagnostics::set_enabled(false, 60, None, Some("用户关闭诊断日志"));
+        }
+        self.notify_ui();
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.config_dir.join("logs")
+    }
+
+    pub fn export_diagnostic_logs(&self) -> Result<PathBuf, String> {
+        let summary = self.build_runtime_summary();
+        let res = if let Some(logger) = crate::diagnostics::global() {
+            logger.export_diagnostic_zip(&default_downloads_dir(), &summary)
+        } else {
+            Err("诊断日志模块尚未初始化".into())
+        };
+        match &res {
+            Ok(zip_path) => {
+                let name = zip_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("MagicKVM-diag.zip");
+                self.inner.lock().unwrap().last_notice =
+                    Some(format!("已导出诊断日志包至下载目录：{name}"));
+                self.notify_ui();
+            }
+            Err(err) => {
+                self.inner.lock().unwrap().last_notice = Some(format!("导出诊断日志失败：{err}"));
+                self.notify_ui();
+            }
+        }
+        res
+    }
+
+    fn startup_diag_note(&self, prefix: &str) -> String {
+        let vb = self.display.virtual_bounds();
+        format!(
+            "{prefix}: ver={} virtual=({},{} {}x{})",
+            env!("CARGO_PKG_VERSION"),
+            vb.x.round() as i32,
+            vb.y.round() as i32,
+            vb.width.round() as i32,
+            vb.height.round() as i32
+        )
+    }
+
+    fn make_sampler_context_provider(self: &Arc<Self>) -> Arc<dyn Fn() -> String + Send + Sync> {
+        let weak = Arc::downgrade(self);
+        Arc::new(move || {
+            let Some(coord) = weak.upgrade() else {
+                return "role=released".into();
+            };
+            let st = coord.inner.lock().unwrap();
+            let role = match &st.kvm_role {
+                KvmRole::Idle => "idle",
+                KvmRole::ControllingPeer(_) => "controlling",
+                KvmRole::ControlledByPeer(_) => "controlled",
+            };
+            let session = match &st.session_state {
+                NetworkSessionState::Idle => "idle",
+                NetworkSessionState::Connecting { .. } => "connecting",
+                NetworkSessionState::AwaitingPairing { .. } => "pairing",
+                NetworkSessionState::Connected { .. } => "connected",
+                NetworkSessionState::Error(_) => "error",
+            };
+            format!(
+                "role={role} session={session} disc={} tx={} pins={} port={:?}",
+                st.discovered_peers.len(),
+                st.transfers.len(),
+                st.pinned_count,
+                st.listening_port
+            )
+        })
+    }
+
+    fn build_runtime_summary(&self) -> String {
+        let pb = self.display.primary_bounds();
+        let vb = self.display.virtual_bounds();
+        let st = self.inner.lock().unwrap();
+        let ips: Vec<String> = enumerate_local_ipv4().iter().map(|ip| ip.to_string()).collect();
+        format!(
+            "Version: {}\r\n\
+             DeviceName: {}\r\n\
+             ListeningPort: {:?}\r\n\
+             LocalIPs: {}\r\n\
+             SessionState: {:?}\r\n\
+             KVMRole: {:?}\r\n\
+             EdgeTowardsPeer: {:?}\r\n\
+             PrimaryBounds: {},{} {}x{}\r\n\
+             VirtualBounds: {},{} {}x{}\r\n\
+             DiscoveredPeers: {}\r\n\
+             Transfers: {}\r\n\
+             PinnedWindows: {}",
+            env!("CARGO_PKG_VERSION"),
+            self.local_device_name,
+            st.listening_port,
+            ips.join(", "),
+            st.session_state,
+            st.kvm_role,
+            st.edge_towards_peer,
+            pb.x.round() as i32,
+            pb.y.round() as i32,
+            pb.width.round() as i32,
+            pb.height.round() as i32,
+            vb.x.round() as i32,
+            vb.y.round() as i32,
+            vb.width.round() as i32,
+            vb.height.round() as i32,
+            st.discovered_peers.len(),
+            st.transfers.len(),
+            st.pinned_count,
+        )
     }
 
     pub fn set_screenshot_save_directory(&self, dir: PathBuf) {
@@ -1044,11 +1195,15 @@ impl WinCoordinator {
             }
             WireMessage::ClipboardText(text) => {
                 if self.inner.lock().unwrap().clipboard_sync_enabled {
+                    crate::diagnostics::record_clipboard_sync(text.len());
+                    crate::diagnostics::info("clipboard", &format!("收到远端剪贴板文本: bytes={}", text.len()));
                     self.clipboard.apply_remote_text(&text);
                 }
             }
             WireMessage::ClipboardImagePNG(png_data) => {
                 if self.inner.lock().unwrap().clipboard_sync_enabled {
+                    crate::diagnostics::record_clipboard_sync(png_data.len());
+                    crate::diagnostics::info("clipboard", &format!("收到远端剪贴板图片: bytes={}", png_data.len()));
                     self.clipboard.apply_remote_image_png(&png_data);
                 }
             }
@@ -1115,6 +1270,7 @@ impl WinCoordinator {
         }
         self.capture.set_controlling_remote(true, None);
         self.inner.lock().unwrap().kvm_role = KvmRole::ControllingPeer(peer_name);
+        crate::diagnostics::info("kvm.cross", &format!("主动切入对端: returnEdge={return_edge:?}"));
         self.network.send(WireMessage::EnterRemote {
             return_edge,
             normalized_pos: normalized_offset,
@@ -1142,6 +1298,7 @@ impl WinCoordinator {
         parked: Option<(i32, i32)>,
     ) {
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+        crate::diagnostics::info("kvm.cross", &format!("从机退回出口: exitEdge={exit_edge:?}"));
         if let Some((px, py)) = parked {
             self.capture.hide_slave_cursor_until_local_move(px, py);
         }
@@ -1160,12 +1317,19 @@ impl WinCoordinator {
         if let Some(payload) = self.clipboard.read_changes_if_needed() {
             match payload {
                 ClipboardPayload::Text(text) => {
+                    let len = text.len();
+                    crate::diagnostics::record_clipboard_sync(len);
+                    crate::diagnostics::info("clipboard", &format!("发送剪贴板文本: bytes={len}"));
                     self.network.send(WireMessage::ClipboardText(text));
                 }
                 ClipboardPayload::ImagePNG(png) => {
+                    let len = png.len();
+                    crate::diagnostics::record_clipboard_sync(len);
+                    crate::diagnostics::info("clipboard", &format!("发送剪贴板图片: bytes={len}"));
                     self.network.send(WireMessage::ClipboardImagePNG(png));
                 }
                 ClipboardPayload::Files(paths) => {
+                    crate::diagnostics::info("clipboard", &format!("发送剪贴板文件: count={}", paths.len()));
                     let _ = self.transfer.enqueue_send(&paths, TransferPurpose::ClipboardSync);
                 }
             }
@@ -1173,12 +1337,46 @@ impl WinCoordinator {
     }
 
     fn handle_transfer_progress(&self, rec: TransferProgressRecord) {
+        let mut status_note: Option<(bool, String)> = None;
         {
             let mut st = self.inner.lock().unwrap();
+            let prev_status = st.transfers.iter().find(|r| r.id == rec.id).map(|r| r.status.clone());
+            if prev_status.as_ref() != Some(&rec.status) {
+                match &rec.status {
+                    TransferStatus::Completed => {
+                        status_note = Some((
+                            false,
+                            format!(
+                                "文件传输完成: dir={:?} files={} bytes={}",
+                                rec.direction,
+                                rec.saved_paths.len(),
+                                rec.total_bytes
+                            ),
+                        ));
+                    }
+                    TransferStatus::Failed(reason) => {
+                        status_note = Some((
+                            true,
+                            format!(
+                                "文件传输失败: dir={:?} bytes={} err={reason}",
+                                rec.direction, rec.total_bytes
+                            ),
+                        ));
+                    }
+                    TransferStatus::InProgress => {}
+                }
+            }
             if let Some(existing) = st.transfers.iter_mut().find(|r| r.id == rec.id) {
                 *existing = rec;
             } else {
                 st.transfers.insert(0, rec);
+            }
+        }
+        if let Some((is_err, msg)) = status_note {
+            if is_err {
+                crate::diagnostics::warn("transfer", &msg);
+            } else {
+                crate::diagnostics::info("transfer", &msg);
             }
         }
         self.notify_ui();
@@ -1294,6 +1492,7 @@ fn load_settings(dir: &PathBuf, default_downloads: &PathBuf, default_shots: &Pat
         auto_save_screenshot: false,
         archive_incoming_screenshot: true,
         auto_reconnect_enabled: true,
+        diagnostic_logging_enabled: false,
         drop_dir: default_downloads.to_string_lossy().into_owned(),
         screenshot_save_dir: default_shots.to_string_lossy().into_owned(),
     }
@@ -1310,6 +1509,7 @@ fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
         auto_save_screenshot: st.auto_save_screenshot,
         archive_incoming_screenshot: st.archive_incoming_screenshot,
         auto_reconnect_enabled: st.auto_reconnect_enabled,
+        diagnostic_logging_enabled: st.diagnostic_logging_enabled,
         drop_dir: st.drop_dir.to_string_lossy().into_owned(),
         screenshot_save_dir: st.screenshot_save_dir.to_string_lossy().into_owned(),
     };

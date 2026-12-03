@@ -63,6 +63,8 @@ const ID_TRAY_SHOW: i32 = 901;
 const ID_TRAY_SNIP: i32 = 902;
 const ID_TRAY_CLOSE_PINS: i32 = 903;
 const ID_TRAY_RETURN: i32 = 904;
+const ID_TRAY_TOGGLE_LOG: i32 = 906;
+const ID_TRAY_EXPORT_LOGS: i32 = 907;
 const ID_TRAY_EXIT: i32 = 905;
 
 // 暗色 Studio 主题色板（对齐 macOS v1.2.14）
@@ -130,6 +132,9 @@ enum UiAction {
     ToggleSmartKeys,
     ToggleAutoReconnect,
     ToggleEdgeDrop,
+    ToggleDiagnosticLog,
+    ExportLogs,
+    OpenLogDir,
     SyncClipboard,
     OpenShotDir,
     ResetShotDir,
@@ -945,6 +950,17 @@ unsafe extern "system" fn main_wnd_proc(
                         c.force_return_local_control(None);
                     }
                 }
+                ID_TRAY_TOGGLE_LOG => {
+                    if let Some(c) = get_coord() {
+                        let next = !c.snapshot().diagnostic_logging_enabled;
+                        c.set_diagnostic_logging_enabled(next);
+                    }
+                }
+                ID_TRAY_EXPORT_LOGS => {
+                    if let Some(c) = get_coord() {
+                        export_logs_and_reveal(hwnd, &c);
+                    }
+                }
                 ID_TRAY_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1080,6 +1096,20 @@ unsafe fn execute_action(hwnd: HWND, action: UiAction) {
         UiAction::ToggleEdgeDrop => {
             let next = !coord.snapshot().edge_drop_enabled;
             coord.set_edge_drop_enabled(next);
+        }
+        UiAction::ToggleDiagnosticLog => {
+            let next = !coord.snapshot().diagnostic_logging_enabled;
+            coord.set_diagnostic_logging_enabled(next);
+        }
+        UiAction::ExportLogs => {
+            export_logs_and_reveal(hwnd, &coord);
+        }
+        UiAction::OpenLogDir => {
+            let dir = coord.logs_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let op = to_w("open");
+            let path_w = to_w(&dir.to_string_lossy());
+            ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
         }
         UiAction::SyncClipboard => coord.sync_clipboard_now(),
         UiAction::OpenShotDir => {
@@ -2599,9 +2629,75 @@ fn draw_tab_security(
         });
     }
 
+    // 诊断日志与性能排查卡片
+    let diag_y = y + card1_h + (10.0 * s) as i32;
+    let diag_h = (114.0 * s) as i32;
+    canvas.fill_rrect(x as f32, diag_y as f32, w as f32, diag_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, diag_y as f32, w as f32, diag_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let dy = diag_y + (12.0 * s) as i32;
+    draw_toggle_row(
+        canvas,
+        texts,
+        st,
+        lx,
+        dy,
+        row_w,
+        s,
+        "启用诊断日志记录（默认关闭 · 按天自动清理）",
+        "排查从机卡顿或断连时开启，每 60 秒记录轻量性能摘要，自动清理 24 小时前旧日志（不记按键与剪贴板内容）",
+        snap.diagnostic_logging_enabled,
+        UiAction::ToggleDiagnosticLog,
+    );
+
+    let btn_y = dy + (48.0 * s) as i32;
+    let btn_h = (30.0 * s) as i32;
+    let exp_w = (154.0 * s) as i32;
+    let dir_w = (112.0 * s) as i32;
+    draw_pill_button(
+        canvas,
+        texts,
+        st,
+        make_rect(lx, btn_y, exp_w, btn_h),
+        "导出诊断日志 (.zip)",
+        PillTone::Accent,
+        s,
+        UiAction::ExportLogs,
+    );
+    draw_pill_button(
+        canvas,
+        texts,
+        st,
+        make_rect(lx + exp_w + (10.0 * s) as i32, btn_y, dir_w, btn_h),
+        "打开日志目录",
+        PillTone::Subtle,
+        s,
+        UiAction::OpenLogDir,
+    );
+    texts.push(TextCmd {
+        text: if snap.diagnostic_logging_enabled {
+            "状态：记录中（每天自动清理）".into()
+        } else {
+            "状态：已关闭（零后台开销）".into()
+        },
+        rect: make_rect(
+            lx + exp_w + dir_w + (24.0 * s) as i32,
+            btn_y,
+            row_w - exp_w - dir_w - (24.0 * s) as i32,
+            btn_h,
+        ),
+        color_rgb: if snap.diagnostic_logging_enabled {
+            COLOR_GREEN
+        } else {
+            TEXT_SECONDARY
+        },
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
     // 已信任设备列表卡
-    let card2_y = y + card1_h + (12.0 * s) as i32;
-    let card2_h = (h - card1_h - (12.0 * s) as i32).max((200.0 * s) as i32);
+    let card2_y = diag_y + diag_h + (10.0 * s) as i32;
+    let card2_h = (h - card1_h - diag_h - (20.0 * s) as i32).max((180.0 * s) as i32);
     canvas.fill_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, BG_CARD, 1.0);
     canvas.stroke_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
 
@@ -3094,20 +3190,44 @@ unsafe fn read_clipboard_text_simple(hwnd: HWND) -> Option<String> {
 
 // MARK: - 系统托盘、文件对话框与截图触发
 
+unsafe fn export_logs_and_reveal(hwnd: HWND, coord: &Arc<WinCoordinator>) {
+    if let Ok(zip_path) = coord.export_diagnostic_logs() {
+        let op = to_w("open");
+        let app = to_w("explorer.exe");
+        let args = to_w(&format!("/select,\"{}\"", zip_path.to_string_lossy()));
+        ShellExecuteW(
+            hwnd,
+            op.as_ptr(),
+            app.as_ptr(),
+            args.as_ptr(),
+            std::ptr::null(),
+            SW_SHOW,
+        );
+    }
+}
+
 unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
     }
+    let diag_on = get_coord()
+        .map(|c| c.snapshot().diagnostic_logging_enabled)
+        .unwrap_or(false);
     let s1 = to_w("打开 MagicKVM 主控制台");
     let s_snip = to_w("区域截图标注 (Ctrl+Alt+A)");
     let s_pins = to_w("关闭全部贴图");
     let s2 = to_w("切回本机控制 (Ctrl+Alt+Esc)");
+    let s_log_toggle = to_w(if diag_on { "关闭诊断日志" } else { "开启诊断日志" });
+    let s_log_export = to_w("导出诊断日志 (.zip)...");
     let s3 = to_w("退出 MagicKVM");
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW as usize, s1.as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SNIP as usize, s_snip.as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_CLOSE_PINS as usize, s_pins.as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_RETURN as usize, s2.as_ptr());
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE_LOG as usize, s_log_toggle.as_ptr());
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_LOGS as usize, s_log_export.as_ptr());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT as usize, s3.as_ptr());
 

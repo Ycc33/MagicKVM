@@ -718,6 +718,34 @@ public struct MainView: View {
             ConsoleGlassCard {
                 VStack(alignment: .leading, spacing: 12) {
                     ConsoleSectionHeader(
+                        symbol: "doc.text.magnifyingglass",
+                        tint: .blue,
+                        title: "诊断日志与性能排查",
+                        subtitle: "默认关闭 · 排查从机卡顿或断连时开启，每 60 秒记录轻量性能摘要，自动清理 24 小时前旧日志"
+                    )
+
+                    Toggle("启用诊断日志记录（不记录按键明文与剪贴板内容）", isOn: $coordinator.isDiagnosticLoggingEnabled)
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12.5, weight: .medium))
+
+                    HStack(spacing: 10) {
+                        ConsolePillButton("导出诊断日志 (.zip)", systemImage: "square.and.arrow.up", tone: .accent, compact: true) {
+                            coordinator.exportDiagnosticLogs()
+                        }
+                        ConsolePillButton("打开日志目录", systemImage: "folder", compact: true) {
+                            coordinator.openLogsDirectoryInFinder()
+                        }
+                        Spacer()
+                        Text(coordinator.isDiagnosticLoggingEnabled ? "记录中（每天自动清理）" : "已关闭（零后台开销）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(coordinator.isDiagnosticLoggingEnabled ? .green : .secondary)
+                    }
+                }
+            }
+
+            ConsoleGlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    ConsoleSectionHeader(
                         symbol: "checkmark.seal.fill",
                         tint: .green,
                         title: "已信任设备列表",

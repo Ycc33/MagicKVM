@@ -10,6 +10,7 @@ public struct StatusMenuView: View {
 
     @State private var isHoveringMainAction = false
     @State private var isHoveringConsole = false
+    @State private var isHoveringExportLog = false
     @State private var isHoveringDisconnectAll = false
     @State private var isHoveringQuit = false
 
@@ -482,6 +483,33 @@ public struct StatusMenuView: View {
             }
 
             Spacer()
+
+            Button {
+                onDismissPopover()
+                coordinator.exportDiagnosticLogs()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("导出日志")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5.5)
+                .background(
+                    isHoveringExportLog ? Color.primary.opacity(0.085) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("导出诊断日志与性能摘要 (.zip)")
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.12)) {
+                    isHoveringExportLog = hovering
+                }
+            }
 
             Button {
                 onQuit()

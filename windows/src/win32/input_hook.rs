@@ -301,6 +301,19 @@ impl InputCapture {
         if (info.flags & LLMHF_INJECTED) != 0 && info.dwExtraInfo == INJECTED_EVENT_MAGIC {
             return false;
         }
+        let diag_t0 = if crate::diagnostics::is_enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let blocked = self.handle_mouse_ll_inner(wparam, info);
+        if let Some(start) = diag_t0 {
+            crate::diagnostics::record_hook_duration_us(start.elapsed().as_micros() as u64);
+        }
+        blocked
+    }
+
+    fn handle_mouse_ll_inner(&self, wparam: WPARAM, info: &MSLLHOOKSTRUCT) -> bool {
         let msg_type = wparam as u32;
 
         if !self.is_controlling_remote.load(Ordering::SeqCst)
