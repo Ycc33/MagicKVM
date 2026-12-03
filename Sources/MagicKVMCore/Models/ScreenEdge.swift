@@ -141,6 +141,19 @@ public enum ScreenGeometry {
         )
     }
 
+    /// 计算从机退出控制时的安全光标收纳点：停靠到右边缘最末像素列（使标准箭头主体落出屏幕外），
+    /// 并上下留出 64pt 安全边距避免误触 macOS 四角触发角（Hot Corners）。
+    public static func safeSlaveHidePoint(from point: CGPoint, in unionBounds: CGRect) -> CGPoint {
+        let hideX = max(unionBounds.minX, unionBounds.maxX - 1.0)
+        guard unionBounds.height > 128.0 else {
+            return CGPoint(x: hideX, y: unionBounds.midY)
+        }
+        let minY = unionBounds.minY + 64.0
+        let maxY = unionBounds.maxY - 64.0
+        let clampedY = min(max(point.y, minY), maxY)
+        return CGPoint(x: hideX, y: clampedY)
+    }
+
     private static func clamp01(_ value: Double) -> Double {
         min(max(value, 0.0), 1.0)
     }

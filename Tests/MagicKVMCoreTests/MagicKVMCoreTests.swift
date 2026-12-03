@@ -857,4 +857,36 @@ final class MagicKVMCoreTests: XCTestCase {
             ScreenshotGeometry.isScreenshotHotkey(keyCode: 0, cgFlagsRaw: cmdShiftFlags, f1Enabled: false, cmdShiftEnabled: true)
         )
     }
+
+    func testIncomingSessionTrackerPreventsStaleReActivationAfterFastExit() {
+        var tracker = IncomingSessionTracker()
+
+        // 场景 A：快路径启动后，用户在主线程执行前极速划出退出，迟到的主线程激活必须返回 cancelledBeforeMainActor
+        tracker.recordFastEnter(peerID: "peer-1")
+        tracker.recordExit(peerID: "peer-1")
+        XCTAssertEqual(tracker.consumeForMainActorActivation(peerID: "peer-1"), .cancelledBeforeMainActor)
+
+        // 场景 B：正常进入流程未提前退出 -> 返回 alreadyStartedOnFastPath；直接慢路径 -> startNormally
+        tracker.recordFastEnter(peerID: "peer-1")
+        XCTAssertEqual(tracker.consumeForMainActorActivation(peerID: "peer-1"), .alreadyStartedOnFastPath)
+        XCTAssertEqual(tracker.consumeForMainActorActivation(peerID: "peer-1"), .startNormally)
+    }
+
+    func testSafeSlaveHidePointAvoidsHotCorners() {
+        let screen = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        // 从左上角附近切出：x 收纳到最右像素列 maxX-1，y 钳位到 minY+64 避开 Hot Corner
+        let pTopLeft = ScreenGeometry.safeSlaveHidePoint(from: CGPoint(x: 0, y: 8), in: screen)
+        XCTAssertEqual(pTopLeft.x, 2559, accuracy: 0.001)
+        XCTAssertEqual(pTopLeft.y, 64, accuracy: 0.001)
+
+        // 从右下角附近切出：y 钳位到 maxY-64 避开右下角触发角
+        let pBottomRight = ScreenGeometry.safeSlaveHidePoint(from: CGPoint(x: 2562, y: 1438), in: screen)
+        XCTAssertEqual(pBottomRight.x, 2559, accuracy: 0.001)
+        XCTAssertEqual(pBottomRight.y, 1376, accuracy: 0.001)
+
+        // 中部切出：保留原 y
+        let pMid = ScreenGeometry.safeSlaveHidePoint(from: CGPoint(x: 400, y: 720), in: screen)
+        XCTAssertEqual(pMid.x, 2559, accuracy: 0.001)
+        XCTAssertEqual(pMid.y, 720, accuracy: 0.001)
+    }
 }

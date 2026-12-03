@@ -17,8 +17,8 @@ use crate::win32::display::DisplayGeometry;
 pub const INJECTED_EVENT_MAGIC: usize = 0x4D4B564D;
 
 pub trait InputInjectorObserver: Send + Sync {
-    fn on_cross_return_edge(&self, normalized_offset: f64);
-    fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64);
+    fn on_cross_return_edge(&self, normalized_offset: f64, parked: Option<(i32, i32)>);
+    fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64, parked: Option<(i32, i32)>);
 }
 
 struct InjectorState {
@@ -117,15 +117,30 @@ impl InputInjector {
         send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
     }
 
-    pub fn end_remote_session(&self) {
-        let (cx, cy, btns, vks) = {
+    pub fn end_remote_session(&self) -> Option<(i32, i32)> {
+        let (was_receiving, cx, cy, btns, vks) = {
             let mut st = self.state.lock().unwrap();
+            let was = st.is_receiving;
             st.is_receiving = false;
             let btns: Vec<u8> = st.pressed_buttons.drain().collect();
             let vks: Vec<(u16, bool)> = st.pressed_vks.drain().collect();
-            (st.cursor_x, st.cursor_y, btns, vks)
+            (was, st.cursor_x, st.cursor_y, btns, vks)
         };
         release_inputs(&self.display, cx, cy, &btns, &vks);
+        if !was_receiving {
+            return None;
+        }
+        // 将从机光标安全收纳至虚拟桌面最右像素列且上下留 64px 边距，避免在屏幕上静止残留
+        let bounds = self.display.virtual_bounds();
+        let hide_x = (bounds.max_x() - 1.0).round() as i32;
+        let hide_y = if bounds.height > 128.0 {
+            cy.clamp(bounds.min_y() + 64.0, bounds.max_y() - 64.0).round() as i32
+        } else {
+            bounds.mid_y().round() as i32
+        };
+        let (ax, ay) = self.display.to_virtual_desktop_abs(hide_x as f64, hide_y as f64);
+        send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        Some((hide_x, hide_y))
     }
 
     pub fn handle(&self, msg: &WireMessage) {
@@ -193,11 +208,11 @@ impl InputInjector {
         };
 
         if let Some((exit_edge, is_multi, norm)) = crossed {
-            self.end_remote_session();
+            let parked = self.end_remote_session();
             if is_multi {
-                self.observer.on_cross_exit_edge(exit_edge, norm);
+                self.observer.on_cross_exit_edge(exit_edge, norm, parked);
             } else {
-                self.observer.on_cross_return_edge(norm);
+                self.observer.on_cross_return_edge(norm, parked);
             }
             return;
         }

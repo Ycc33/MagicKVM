@@ -91,6 +91,7 @@ pub struct InputCapture {
     edge_towards_peer: AtomicU8,
     park_x: AtomicI32,
     park_y: AtomicI32,
+    slave_cursor_hidden: AtomicBool,
     last_local_x: AtomicI32,
     last_local_y: AtomicI32,
     has_last_local: AtomicBool,
@@ -117,6 +118,7 @@ impl InputCapture {
             edge_towards_peer: AtomicU8::new(edge_to_u8(ScreenEdge::Right)),
             park_x: AtomicI32::new(0),
             park_y: AtomicI32::new(0),
+            slave_cursor_hidden: AtomicBool::new(false),
             last_local_x: AtomicI32::new(0),
             last_local_y: AtomicI32::new(0),
             has_last_local: AtomicBool::new(false),
@@ -161,6 +163,7 @@ impl InputCapture {
         self.has_last_local.store(false, Ordering::SeqCst);
 
         if active {
+            self.slave_cursor_hidden.store(false, Ordering::SeqCst);
             self.reset_drag_state();
             let primary = self.display.primary_bounds();
             let px = primary.mid_x().round() as i32;
@@ -186,8 +189,38 @@ impl InputCapture {
 
         let tid = self.hook_thread_id.load(Ordering::SeqCst);
         if tid != 0 {
+            let show_park = active || self.slave_cursor_hidden.load(Ordering::SeqCst);
             unsafe {
-                let _ = PostThreadMessageW(tid, WM_APP_UPDATE_PARK, if active { 1 } else { 0 }, 0);
+                let _ = PostThreadMessageW(tid, WM_APP_UPDATE_PARK, if show_park { 1 } else { 0 }, 0);
+            }
+        }
+    }
+
+    /// 从机退出控制时，用无焦点透明停靠窗遮蔽残留光标，直到本机物理鼠标准备就绪或手动拨动鼠标
+    pub fn hide_slave_cursor_until_local_move(&self, px: i32, py: i32) {
+        if self.is_controlling_remote.load(Ordering::SeqCst) {
+            return;
+        }
+        self.park_x.store(px, Ordering::SeqCst);
+        self.park_y.store(py, Ordering::SeqCst);
+        self.slave_cursor_hidden.store(true, Ordering::SeqCst);
+        let tid = self.hook_thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_UPDATE_PARK, 1, 0);
+            }
+        }
+    }
+
+    pub fn clear_slave_cursor_hide(&self) {
+        if self.slave_cursor_hidden.swap(false, Ordering::SeqCst) {
+            if !self.is_controlling_remote.load(Ordering::SeqCst) {
+                let tid = self.hook_thread_id.load(Ordering::SeqCst);
+                if tid != 0 {
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_APP_UPDATE_PARK, 0, 0);
+                    }
+                }
             }
         }
     }
@@ -261,6 +294,22 @@ impl InputCapture {
             return false;
         }
         let msg_type = wparam as u32;
+
+        if !self.is_controlling_remote.load(Ordering::SeqCst)
+            && self.slave_cursor_hidden.load(Ordering::SeqCst)
+            && (info.flags & LLMHF_INJECTED) == 0
+        {
+            let should_clear = if msg_type == WM_MOUSEMOVE {
+                let sx = self.park_x.load(Ordering::SeqCst);
+                let sy = self.park_y.load(Ordering::SeqCst);
+                (info.pt.x - sx).abs() > 2 || (info.pt.y - sy).abs() > 2
+            } else {
+                true
+            };
+            if should_clear {
+                self.clear_slave_cursor_hide();
+            }
+        }
 
         if self.is_controlling_remote.load(Ordering::SeqCst) {
             match msg_type {

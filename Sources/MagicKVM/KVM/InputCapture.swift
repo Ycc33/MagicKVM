@@ -197,6 +197,13 @@ public final class InputCapture: @unchecked Sendable {
     private var _didTriggerDragInspect: Bool = false
     private var _pendingCopyShortcut: Bool = false
     private var _pendingDragPoint: CGPoint = .zero
+    private var _hasSlaveExitShield: Bool = false
+    private var _slaveShieldPoint: CGPoint = .zero
+    private var _slaveShieldWarpOrigin: CGPoint = .zero
+    private var _expectSlaveShieldWarp: Bool = false
+    private var _returnWarpOrigin: CGPoint = .zero
+    private var _returnTargetPoint: CGPoint = .zero
+    private var _expectReturnWarpDelta: Bool = false
     private var _onDirectHIDSend: (@Sendable (WireMessage) -> Void)?
     private var _onDirectCrossToRemote: (@Sendable (ScreenEdge, Double) -> Bool)?
 
@@ -211,6 +218,7 @@ public final class InputCapture: @unchecked Sendable {
     private var terminateObserver: NSObjectProtocol?
     private var becomeActiveObserver: NSObjectProtocol?
     private var cursorParkWindow: CursorCaptureWindow?
+    private var slaveExitShieldPanel: NSPanel?
     private var previousFrontmostApp: NSRunningApplication?
     private var isCursorHidden: Bool = false
     private var isUIParkedForRemote: Bool = false
@@ -424,7 +432,81 @@ public final class InputCapture: @unchecked Sendable {
     public func setBeingControlledByRemote(_ active: Bool) {
         stateLock.withLock {
             _isBeingControlledByRemote = active
+            if active {
+                _hasSlaveExitShield = false
+                _expectSlaveShieldWarp = false
+            }
         }
+        if active {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.slaveExitShieldPanel?.orderOut(nil)
+                }
+            }
+        }
+    }
+
+    /// 在从机退出被动控制时放置非激活透明光标遮罩（直到本机物理移动/点击才恢复本机光标）
+    @MainActor
+    public func showSlaveExitCursorShield(from previousPoint: CGPoint, at hidePoint: CGPoint) {
+        let alreadyControllingOrControlled = stateLock.withLock { () -> Bool in
+            guard !_isControllingRemote && !_isBeingControlledByRemote else {
+                return true
+            }
+            _hasSlaveExitShield = true
+            _slaveShieldPoint = hidePoint
+            _slaveShieldWarpOrigin = previousPoint
+            _expectSlaveShieldWarp = true
+            return false
+        }
+        guard !alreadyControllingOrControlled else { return }
+
+        let size: CGFloat = 24
+        let quartzRect = CGRect(x: hidePoint.x - size * 0.5, y: hidePoint.y - size * 0.5, width: size, height: size)
+        let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
+
+        let panel: NSPanel
+        if let existing = slaveExitShieldPanel {
+            panel = existing
+            panel.setFrame(appKitRect, display: true)
+        } else {
+            let created = NSPanel(
+                contentRect: appKitRect,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            created.isFloatingPanel = false
+            created.animationBehavior = .none
+            created.isReleasedWhenClosed = false
+            created.isOpaque = false
+            created.backgroundColor = NSColor(white: 0.0, alpha: 0.005)
+            created.hasShadow = false
+            created.level = .screenSaver
+            created.hidesOnDeactivate = false
+            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            created.ignoresMouseEvents = false
+            let view = HiddenCursorOverlayView(frame: NSRect(origin: .zero, size: appKitRect.size))
+            created.contentView = view
+            self.slaveExitShieldPanel = created
+            panel = created
+        }
+
+        // 仅置顶而不夺取前台焦点的遮罩：替换光标为全透明直到用户主动拨动本机鼠标
+        panel.orderFrontRegardless()
+        panel.invalidateCursorRects(for: panel.contentView ?? NSView())
+        HiddenCursorOverlayView.invisibleCursor.set()
+        DisplayGeometry.configureZeroEventSuppression()
+        CGWarpMouseCursorPosition(hidePoint)
+    }
+
+    @MainActor
+    public func hideSlaveExitCursorShield() {
+        stateLock.withLock {
+            _hasSlaveExitShield = false
+            _expectSlaveShieldWarp = false
+        }
+        slaveExitShieldPanel?.orderOut(nil)
     }
 
     @MainActor
@@ -448,6 +530,11 @@ public final class InputCapture: @unchecked Sendable {
 
             resetDragState()
             isUIParkedForRemote = true
+            stateLock.withLock {
+                _hasSlaveExitShield = false
+                _expectSlaveShieldWarp = false
+            }
+            slaveExitShieldPanel?.orderOut(nil)
             DisplayGeometry.configureZeroEventSuppression()
 
             // 记下离开前的前台应用，确保退出控制后把焦点还给用户正在使用的软件
@@ -476,6 +563,13 @@ public final class InputCapture: @unchecked Sendable {
                 _alreadyWarpedOnTap = false
                 _expectWarpDelta = false
                 _isParkedAtCenter = false
+                if let point = returnPoint {
+                    _returnWarpOrigin = _parkPoint
+                    _returnTargetPoint = point
+                    _expectReturnWarpDelta = true
+                } else {
+                    _expectReturnWarpDelta = false
+                }
                 return prev
             }
             let wasParked = isUIParkedForRemote
@@ -529,6 +623,7 @@ public final class InputCapture: @unchecked Sendable {
                 }
                 NSCursor.arrow.set()
                 self.hideCursorParkWindow()
+                self.hideSlaveExitCursorShield()
                 if let prevApp = self.previousFrontmostApp, !prevApp.isTerminated {
                     NSApp.yieldActivation(to: prevApp)
                     prevApp.activate(options: [])
@@ -587,7 +682,48 @@ public final class InputCapture: @unchecked Sendable {
             return handleRemoteControlEvent(type: type, event: event)
         } else if beingControlled {
             // 被对端控制期间，除了紧急退出热键，也允许通过从机本机键盘直接触发截图标注
-            if type == .keyDown {
+            if type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged || type == .leftMouseDown || type == .rightMouseDown {
+            let isMoveEvent = (type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged)
+            enum ShieldAction {
+                case none
+                case swallowWarp
+                case dismiss
+            }
+            let shieldAct = stateLock.withLock { () -> ShieldAction in
+                guard _hasSlaveExitShield else { return .none }
+                if isMoveEvent && _expectSlaveShieldWarp {
+                    let dx = event.getDoubleValueField(.mouseEventDeltaX)
+                    let dy = event.getDoubleValueField(.mouseEventDeltaY)
+                    if (dx == 0 && dy == 0) || WarpDeltaFilter.shouldSuppress(
+                        dx: dx,
+                        dy: dy,
+                        eventLocation: event.location,
+                        parkPoint: _slaveShieldPoint,
+                        warpOrigin: _slaveShieldWarpOrigin
+                    ) {
+                        _expectSlaveShieldWarp = false
+                        return .swallowWarp
+                    }
+                }
+                _hasSlaveExitShield = false
+                _expectSlaveShieldWarp = false
+                return .dismiss
+            }
+            switch shieldAct {
+            case .swallowWarp:
+                return Unmanaged.passUnretained(event)
+            case .dismiss:
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.slaveExitShieldPanel?.orderOut(nil)
+                    }
+                }
+            case .none:
+                break
+            }
+        }
+
+        if type == .keyDown {
                 let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
                 let flags = event.flags
                 if keyCode == 53 && flags.contains(.maskControl) && flags.contains(.maskAlternate) {
@@ -633,6 +769,47 @@ public final class InputCapture: @unchecked Sendable {
         f1Enabled: Bool,
         cmdShiftEnabled: Bool
     ) -> Unmanaged<CGEvent>? {
+        if type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged || type == .leftMouseDown || type == .rightMouseDown {
+            let isMoveEvent = (type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged)
+            enum ShieldAction {
+                case none
+                case swallowWarp
+                case dismiss
+            }
+            let shieldAct = stateLock.withLock { () -> ShieldAction in
+                guard _hasSlaveExitShield else { return .none }
+                if isMoveEvent && _expectSlaveShieldWarp {
+                    let dx = event.getDoubleValueField(.mouseEventDeltaX)
+                    let dy = event.getDoubleValueField(.mouseEventDeltaY)
+                    if (dx == 0 && dy == 0) || WarpDeltaFilter.shouldSuppress(
+                        dx: dx,
+                        dy: dy,
+                        eventLocation: event.location,
+                        parkPoint: _slaveShieldPoint,
+                        warpOrigin: _slaveShieldWarpOrigin
+                    ) {
+                        _expectSlaveShieldWarp = false
+                        return .swallowWarp
+                    }
+                }
+                _hasSlaveExitShield = false
+                _expectSlaveShieldWarp = false
+                return .dismiss
+            }
+            switch shieldAct {
+            case .swallowWarp:
+                return Unmanaged.passUnretained(event)
+            case .dismiss:
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.slaveExitShieldPanel?.orderOut(nil)
+                    }
+                }
+            case .none:
+                break
+            }
+        }
+
         if type == .keyDown {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
@@ -755,6 +932,24 @@ public final class InputCapture: @unchecked Sendable {
             let loc = event.location
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
+            let suppressReturnDelta = stateLock.withLock { () -> Bool in
+                guard _expectReturnWarpDelta else { return false }
+                if WarpDeltaFilter.shouldSuppress(
+                    dx: dx,
+                    dy: dy,
+                    eventLocation: loc,
+                    parkPoint: _returnTargetPoint,
+                    warpOrigin: _returnWarpOrigin
+                ) || (dx == 0 && dy == 0) {
+                    _expectReturnWarpDelta = false
+                    return true
+                }
+                _expectReturnWarpDelta = false
+                return false
+            }
+            if suppressReturnDelta {
+                return Unmanaged.passUnretained(event)
+            }
             var crossedEdge: ScreenEdge?
             var crossedNormalized: Double = 0.5
             for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
@@ -805,8 +1000,10 @@ public final class InputCapture: @unchecked Sendable {
                     CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
                     CGWarpMouseCursorPosition(parkPt)
                     let normVal = crossedNormalized
-                    Task { @MainActor [weak self] in
-                        self?.delegate?.inputCaptureDidCrossToRemote(edge: hitEdge, normalizedOffset: normVal)
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.delegate?.inputCaptureDidCrossToRemote(edge: hitEdge, normalizedOffset: normVal)
+                        }
                     }
                     return nil
                 }
