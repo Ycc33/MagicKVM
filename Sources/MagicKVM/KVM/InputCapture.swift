@@ -83,12 +83,6 @@ private final class HiddenCursorOverlayView: NSView {
     }
 }
 
-/// 可激活为 Key Window 的透明停靠窗，确保跨屏期间主控端处于前台以锁住与隐藏本机光标
-private final class CursorCaptureWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-}
-
 /// 全局 CGEventTap 输入捕获与拖拽边缘热区探测器
 /// 核心事件拦截运行在独立 .userInteractive 线程的 CFRunLoop 上，完全脱离主线程并直通发送队列（零定时器/零轮询/零睡眠）
 public final class InputCapture: @unchecked Sendable {
@@ -224,9 +218,8 @@ public final class InputCapture: @unchecked Sendable {
     // 主线程 UI 状态
     private var terminateObserver: NSObjectProtocol?
     private var becomeActiveObserver: NSObjectProtocol?
-    private var cursorParkWindow: CursorCaptureWindow?
+    private var cursorParkWindow: NSPanel?
     private var slaveExitShieldPanel: NSPanel?
-    private var previousFrontmostApp: NSRunningApplication?
     private var isCursorHidden: Bool = false
     private var isUIParkedForRemote: Bool = false
 
@@ -468,7 +461,6 @@ public final class InputCapture: @unchecked Sendable {
                             self.isCursorHidden = false
                         }
                         self.hideCursorParkWindow()
-                        self.previousFrontmostApp = nil
                     }
                 }
             }
@@ -566,14 +558,8 @@ public final class InputCapture: @unchecked Sendable {
             slaveExitShieldPanel?.orderOut(nil)
             DisplayGeometry.configureZeroEventSuppression()
 
-            // 记下离开前的前台应用，确保退出控制后把焦点还给用户正在使用的软件
-            if let front = NSWorkspace.shared.frontmostApplication,
-               front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                previousFrontmostApp = front
-            }
-
+            // 使用非激活顶层透明面板隐藏硬件光标，绝不调用 NSApp.activate 或前置主控制台窗口
             showCursorParkWindow(atQuartzPoint: parkPt)
-            NSRunningApplication.current.activate(options: [])
             if !isCursorHidden {
                 CGDisplayHideCursor(kCGNullDirectDisplay)
                 NSCursor.hide()
@@ -581,7 +567,7 @@ public final class InputCapture: @unchecked Sendable {
             }
             NSCursor.setHiddenUntilMouseMoves(true)
             HiddenCursorOverlayView.invisibleCursor.set()
-            // 在非零透明停靠窗就绪后重新绑定并停靠光标，强制 WindowServer 立即命中透明停靠视图从而隐藏硬件光标
+            // 在非零透明停靠面板就绪后解除光标关联并停靠，强制 WindowServer 立即命中透明视图从而隐藏硬件光标
             CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
             CGWarpMouseCursorPosition(parkPt)
         } else {
@@ -625,17 +611,11 @@ public final class InputCapture: @unchecked Sendable {
             DisplayGeometry.configureZeroEventSuppression()
             CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
             if isNowBeingControlled {
-                previousFrontmostApp = nil
                 return
             }
             if let point = returnPoint {
                 CGWarpMouseCursorPosition(point)
             }
-            if let prevApp = previousFrontmostApp, !prevApp.isTerminated {
-                NSApp.yieldActivation(to: prevApp)
-                prevApp.activate(options: [])
-            }
-            previousFrontmostApp = nil
         }
     }
 
@@ -660,11 +640,6 @@ public final class InputCapture: @unchecked Sendable {
                 NSCursor.arrow.set()
                 self.hideCursorParkWindow()
                 self.hideSlaveExitCursorShield()
-                if let prevApp = self.previousFrontmostApp, !prevApp.isTerminated {
-                    NSApp.yieldActivation(to: prevApp)
-                    prevApp.activate(options: [])
-                }
-                self.previousFrontmostApp = nil
             }
         }
         if Thread.isMainThread {
@@ -1331,33 +1306,36 @@ public final class InputCapture: @unchecked Sendable {
         let quartzRect = CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size)
         let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
 
-        let window: CursorCaptureWindow
+        let panel: NSPanel
         if let existing = cursorParkWindow {
-            window = existing
-            window.setFrame(appKitRect, display: true)
+            panel = existing
+            panel.setFrame(appKitRect, display: true)
         } else {
-            let created = CursorCaptureWindow(
+            let created = NSPanel(
                 contentRect: appKitRect,
-                styleMask: [.borderless],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
+            created.isFloatingPanel = false
+            created.animationBehavior = .none
             created.isReleasedWhenClosed = false
             created.isOpaque = false
             created.backgroundColor = NSColor(white: 0.0, alpha: 0.005)
             created.hasShadow = false
             created.level = .screenSaver
+            created.hidesOnDeactivate = false
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             created.ignoresMouseEvents = false
             let view = HiddenCursorOverlayView(frame: NSRect(origin: .zero, size: appKitRect.size))
             created.contentView = view
             self.cursorParkWindow = created
-            window = created
+            panel = created
         }
 
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
-        window.invalidateCursorRects(for: window.contentView ?? NSView())
+        // 仅置顶透明遮罩而不激活应用，彻底避免唤醒后台 MagicKVM 主控制台窗口
+        panel.orderFrontRegardless()
+        panel.invalidateCursorRects(for: panel.contentView ?? NSView())
     }
 
     @MainActor
