@@ -504,12 +504,24 @@ public struct DeskflowGridView: View {
     private var lanDiscoveryStrip: some View {
         ConsoleGlassCard(cornerRadius: 14, padding: 14) {
             VStack(alignment: .leading, spacing: 12) {
-                ConsoleSectionHeader(
-                    symbol: "dot.radiowaves.left.and.right",
-                    tint: .blue,
-                    title: "局域网发现设备",
-                    subtitle: "点击即可快速配对接入，或直接拖入上方任意空间格位"
-                )
+                HStack(alignment: .center, spacing: 10) {
+                    ConsoleSectionHeader(
+                        symbol: "dot.radiowaves.left.and.right",
+                        tint: .blue,
+                        title: "局域网发现设备",
+                        subtitle: "点击即可快速配对接入，或直接拖入上方任意空间格位"
+                    )
+                    Spacer()
+                    if !coordinator.discoveredPeers.isEmpty {
+                        Text("发现 \(coordinator.discoveredPeers.count) 台")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.05), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                    }
+                }
 
                 if coordinator.discoveredPeers.isEmpty {
                     HStack(spacing: 8) {
@@ -525,17 +537,16 @@ public struct DeskflowGridView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 9) {
-                            ForEach(coordinator.discoveredPeers) { peer in
-                                let pid = peer.deviceID ?? peer.id
-                                let isConn = coordinator.connectedPeers.contains { $0.deviceID == pid }
-                                DiscoveredPeerDeckChip(peer: peer, isConnected: isConn) {
-                                    coordinator.connect(to: peer)
-                                }
-                                .onDrag {
-                                    NSItemProvider(object: "discovered-peer:\(peer.id)" as NSString)
-                                }
+                    let columns = [GridItem(.adaptive(minimum: 230, maximum: 340), spacing: 9)]
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 9) {
+                        ForEach(coordinator.discoveredPeers) { peer in
+                            let pid = peer.deviceID ?? peer.id
+                            let isConn = coordinator.connectedPeers.contains { $0.deviceID == pid }
+                            DiscoveredPeerDeckChip(peer: peer, isConnected: isConn) {
+                                coordinator.connect(to: peer)
+                            }
+                            .onDrag {
+                                NSItemProvider(object: "discovered-peer:\(peer.id)" as NSString)
                             }
                         }
                     }
@@ -871,10 +882,15 @@ private struct DiscoveredPeerDeckChip: View {
                 Text(peer.deviceName)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(peer.platform.displayName)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
+
+            Spacer(minLength: 4)
 
             if isConnected {
                 HStack(spacing: 4) {
@@ -888,12 +904,15 @@ private struct DiscoveredPeerDeckChip: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3.5)
                 .background(Color.green.opacity(0.12), in: Capsule())
+                .fixedSize()
             } else {
                 ConsolePillButton("连入", tone: .accent, compact: true, action: onConnect)
+                    .fixedSize()
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             Color.primary.opacity(isHovering ? 0.08 : 0.045),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
