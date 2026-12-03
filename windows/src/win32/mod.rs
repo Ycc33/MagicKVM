@@ -206,14 +206,14 @@ impl InputCaptureObserver for BridgeAdapter {
 }
 
 impl InputInjectorObserver for BridgeAdapter {
-    fn on_cross_return_edge(&self, normalized_offset: f64) {
+    fn on_cross_return_edge(&self, normalized_offset: f64, parked: Option<(i32, i32)>) {
         if let Some(c) = self.coord.upgrade() {
-            c.handle_injector_return_edge(normalized_offset);
+            c.handle_injector_return_edge(normalized_offset, parked);
         }
     }
-    fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64) {
+    fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64, parked: Option<(i32, i32)>) {
         if let Some(c) = self.coord.upgrade() {
-            c.handle_injector_exit_edge(exit_edge, normalized_offset);
+            c.handle_injector_exit_edge(exit_edge, normalized_offset, parked);
         }
     }
 }
@@ -747,7 +747,9 @@ impl WinCoordinator {
                 self.network.send(WireMessage::LeaveRemote { normalized_pos: 0.5 });
             }
             KvmRole::ControlledByPeer(_) => {
-                self.injector.end_remote_session();
+                if let Some((px, py)) = self.injector.end_remote_session() {
+                    self.capture.hide_slave_cursor_until_local_move(px, py);
+                }
             }
             KvmRole::Idle => {}
         }
@@ -847,6 +849,7 @@ impl WinCoordinator {
                 return_edge,
                 normalized_pos,
             } => {
+                self.capture.clear_slave_cursor_hide();
                 self.capture.set_controlling_remote(false, None);
                 self.post_edge_overlay(false);
                 self.injector.begin_remote_session(return_edge, normalized_pos);
@@ -862,6 +865,7 @@ impl WinCoordinator {
                 exit_edges_mask,
                 normalized_pos,
             } => {
+                self.capture.clear_slave_cursor_hide();
                 self.capture.set_controlling_remote(false, None);
                 self.post_edge_overlay(false);
                 self.injector
@@ -887,7 +891,9 @@ impl WinCoordinator {
                         self.capture.set_controlling_remote(false, Some(pt));
                     }
                     KvmRole::ControlledByPeer(_) => {
-                        self.injector.end_remote_session();
+                        if let Some((px, py)) = self.injector.end_remote_session() {
+                            self.capture.hide_slave_cursor_until_local_move(px, py);
+                        }
                     }
                     KvmRole::Idle => {}
                 }
@@ -910,7 +916,9 @@ impl WinCoordinator {
                         self.capture.set_controlling_remote(false, Some(pt));
                     }
                     KvmRole::ControlledByPeer(_) => {
-                        self.injector.end_remote_session();
+                        if let Some((px, py)) = self.injector.end_remote_session() {
+                            self.capture.hide_slave_cursor_until_local_move(px, py);
+                        }
                     }
                     KvmRole::Idle => {}
                 }
@@ -1036,8 +1044,11 @@ impl WinCoordinator {
         self.notify_ui();
     }
 
-    fn handle_injector_return_edge(&self, normalized_offset: f64) {
+    fn handle_injector_return_edge(&self, normalized_offset: f64, parked: Option<(i32, i32)>) {
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+        if let Some((px, py)) = parked {
+            self.capture.hide_slave_cursor_until_local_move(px, py);
+        }
         self.network.send(WireMessage::LeaveRemote {
             normalized_pos: normalized_offset,
         });
@@ -1045,8 +1056,16 @@ impl WinCoordinator {
         self.notify_ui();
     }
 
-    fn handle_injector_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64) {
+    fn handle_injector_exit_edge(
+        &self,
+        exit_edge: ScreenEdge,
+        normalized_offset: f64,
+        parked: Option<(i32, i32)>,
+    ) {
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+        if let Some((px, py)) = parked {
+            self.capture.hide_slave_cursor_until_local_move(px, py);
+        }
         self.network.send(WireMessage::LeaveRemoteEdge {
             exit_edge,
             normalized_pos: normalized_offset,
@@ -1113,8 +1132,9 @@ impl WinCoordinator {
 
     fn reset_kvm_and_transfers(&self, reason: &str) {
         self.capture.set_connected(false);
+        self.capture.clear_slave_cursor_hide();
         self.capture.set_controlling_remote(false, None);
-        self.injector.end_remote_session();
+        let _ = self.injector.end_remote_session();
         self.post_edge_overlay(false);
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
         self.transfer.cancel_all_active(reason);

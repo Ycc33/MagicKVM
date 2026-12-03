@@ -25,8 +25,8 @@ private final class FastRoutingState: @unchecked Sendable {
     private var activeControllerPeerID: String?
     private var activeControlledPeerID: String?
     private var fastCrossedPeerID: String?
-    private var fastIncomingPeerID: String?
     private var fastRelayPair: (fromPeerID: String, exitEdge: ScreenEdge, toPeerID: String)?
+    private var sessionTracker = IncomingSessionTracker()
 
     func setAccessibility(_ trusted: Bool) {
         lock.withLock { hasAccessibility = trusted }
@@ -50,10 +50,10 @@ private final class FastRoutingState: @unchecked Sendable {
 
     func setActiveControllerPeerID(_ peerID: String?) {
         lock.withLock {
-            activeControllerPeerID = peerID
-            if peerID == nil {
-                fastIncomingPeerID = nil
+            if peerID == nil, let prev = activeControllerPeerID {
+                sessionTracker.recordExit(peerID: prev)
             }
+            activeControllerPeerID = peerID
         }
     }
 
@@ -72,8 +72,8 @@ private final class FastRoutingState: @unchecked Sendable {
             activeControllerPeerID = nil
             activeControlledPeerID = nil
             fastCrossedPeerID = nil
-            fastIncomingPeerID = nil
             fastRelayPair = nil
+            sessionTracker.reset()
         }
     }
 
@@ -110,18 +110,14 @@ private final class FastRoutingState: @unchecked Sendable {
             activeControllerPeerID = peerID
             activeControlledPeerID = nil
             fastCrossedPeerID = nil
-            fastIncomingPeerID = peerID
+            sessionTracker.recordFastEnter(peerID: peerID)
             return peerPlatforms[peerID] ?? .macos
         }
     }
 
-    func consumeFastIncoming(peerID: String) -> Bool {
+    func consumeFastIncoming(peerID: String) -> IncomingSessionTracker.MainActorActivationDecision {
         lock.withLock {
-            if fastIncomingPeerID == peerID {
-                fastIncomingPeerID = nil
-                return true
-            }
-            return false
+            sessionTracker.consumeForMainActorActivation(peerID: peerID)
         }
     }
 
@@ -133,9 +129,7 @@ private final class FastRoutingState: @unchecked Sendable {
         lock.withLock {
             if activeControllerPeerID == peerID {
                 activeControllerPeerID = nil
-            }
-            if fastIncomingPeerID == peerID {
-                fastIncomingPeerID = nil
+                sessionTracker.recordExit(peerID: peerID)
             }
         }
     }
@@ -420,6 +414,13 @@ public final class AppCoordinator: ObservableObject {
         self.inputCapture.onDirectHIDSend = { message in
             fastNetwork.sendActiveHID(message)
         }
+        self.inputInjector.onDidEndSessionParkCursor = { previousPoint, hidePoint in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    fastCapture.showSlaveExitCursorShield(from: previousPoint, at: hidePoint)
+                }
+            }
+        }
         self.inputCapture.onDirectCrossToRemote = { edge, normalizedOffset in
             guard let target = fastRouting.target(for: edge) else { return false }
             if target.protocolVersion >= 2 {
@@ -569,7 +570,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func stopServices() {
         inputCapture.stop()
-        inputInjector.endRemoteSession()
+        inputInjector.endRemoteSession(parkCursor: false)
         edgeDropPanel.hidePanel()
         screenshotManager.closeAllPinnedScreenshots()
         networkManager.stop()
@@ -1006,7 +1007,7 @@ public final class AppCoordinator: ObservableObject {
         inputCapture.isConnected = false
         inputCapture.setControllingRemote(false)
         inputCapture.setBeingControlledByRemote(false)
-        inputInjector.endRemoteSession()
+        inputInjector.endRemoteSession(parkCursor: false)
         edgeDropPanel.hidePanel()
         activeControlledPeerID = nil
         activeControllerPeerID = nil
@@ -1096,34 +1097,38 @@ extension AppCoordinator: NetworkManagerDelegate {
     }
 
     nonisolated public func networkManager(_ manager: NetworkManager, didChangeSessionState state: NetworkSessionState) {
-        Task { @MainActor in
-            self.sessionState = state
-            switch state {
-            case .connected(let remoteID, _, _, _):
-                self.clipboardBridge.markCurrentAsHandled()
-                self.lastStatusNotice = nil
-                if self.outgoingInitiatedPeerCount > 0 {
-                    self.outgoingInitiatedPeerCount -= 1
-                    self.networkManager.send(.peerEdgeConfig(edgeTowardsPeer: self.edgeTowardsPeer), to: remoteID)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.sessionState = state
+                switch state {
+                case .connected(let remoteID, _, _, _):
+                    self.clipboardBridge.markCurrentAsHandled()
+                    self.lastStatusNotice = nil
+                    if self.outgoingInitiatedPeerCount > 0 {
+                        self.outgoingInitiatedPeerCount -= 1
+                        self.networkManager.send(.peerEdgeConfig(edgeTowardsPeer: self.edgeTowardsPeer), to: remoteID)
+                    }
+
+                case .idle:
+                    self.outgoingInitiatedPeerCount = 0
+                    self.resetKVMAndTransfers(reason: "对端已断开连接")
+
+                case .error(let message):
+                    self.outgoingInitiatedPeerCount = 0
+                    self.resetKVMAndTransfers(reason: message)
+
+                case .connecting, .awaitingPairing:
+                    break
                 }
-
-            case .idle:
-                self.outgoingInitiatedPeerCount = 0
-                self.resetKVMAndTransfers(reason: "对端已断开连接")
-
-            case .error(let message):
-                self.outgoingInitiatedPeerCount = 0
-                self.resetKVMAndTransfers(reason: message)
-
-            case .connecting, .awaitingPairing:
-                break
             }
         }
     }
 
     nonisolated public func networkManager(_ manager: NetworkManager, didReceiveMessage message: WireMessage, fromPeer peerID: String) {
-        Task { @MainActor in
-            self.handleIncomingWireMessage(message, fromPeer: peerID)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.handleIncomingWireMessage(message, fromPeer: peerID)
+            }
         }
     }
 
@@ -1175,7 +1180,7 @@ extension AppCoordinator: NetworkManagerDelegate {
                     on: backEdge,
                     normalizedOffset: normalizedPos,
                     bounds: bounds,
-                    inset: 6.0
+                    inset: max(8.0, CGFloat(edgeTolerance) + 4.0)
                 )
                 activeControlledPeerID = nil
                 fastRoutingState.setActiveControlledPeerID(nil)
@@ -1231,7 +1236,7 @@ extension AppCoordinator: NetworkManagerDelegate {
                     on: backEdge,
                     normalizedOffset: normalizedPos,
                     bounds: bounds,
-                    inset: 6.0
+                    inset: max(8.0, CGFloat(edgeTolerance) + 4.0)
                 )
                 activeControlledPeerID = nil
                 fastRoutingState.setActiveControlledPeerID(nil)
@@ -1295,7 +1300,12 @@ extension AppCoordinator: NetworkManagerDelegate {
         let trusted = InputCapture.hasAccessibilityPermission()
         hasAccessibilityPermission = trusted
         fastRoutingState.setAccessibility(trusted)
-        let didFastStart = fastRoutingState.consumeFastIncoming(peerID: peerID)
+        let activationDecision = fastRoutingState.consumeFastIncoming(peerID: peerID)
+        if activationDecision == .cancelledBeforeMainActor {
+            // 该快路径入向在主线程激活前就已退出，直接丢弃，严禁重新启动从机光标
+            return
+        }
+        let didFastStart = (activationDecision == .alreadyStartedOnFastPath)
         guard trusted else {
             fastRoutingState.clearFastIncomingIfMatches(peerID)
             inputCapture.setBeingControlledByRemote(false)
@@ -1433,11 +1443,19 @@ extension AppCoordinator: InputCaptureDelegate {
 // MARK: - InputInjectorDelegate
 
 extension AppCoordinator: InputInjectorDelegate {
-    public func inputInjector(_ injector: InputInjector, didCrossExitEdge edge: ScreenEdge, isMultiProtocol: Bool, normalizedOffset: Double) {
+    public func inputInjector(
+        _ injector: InputInjector,
+        didCrossExitEdge edge: ScreenEdge,
+        isMultiProtocol: Bool,
+        normalizedOffset: Double,
+        previousCursorPoint: CGPoint,
+        parkedHidePoint: CGPoint
+    ) {
         let controllerID = activeControllerPeerID ?? connectedPeers.first?.deviceID
         activeControllerPeerID = nil
         setFastControllerPeerID(nil)
         inputCapture.setBeingControlledByRemote(false)
+        inputCapture.showSlaveExitCursorShield(from: previousCursorPoint, at: parkedHidePoint)
         kvmRole = .idle
         if let controllerID {
             if isMultiProtocol {

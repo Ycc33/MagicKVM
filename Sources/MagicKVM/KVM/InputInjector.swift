@@ -5,7 +5,14 @@ import MagicKVMCore
 
 @MainActor
 public protocol InputInjectorDelegate: AnyObject {
-    func inputInjector(_ injector: InputInjector, didCrossExitEdge edge: ScreenEdge, isMultiProtocol: Bool, normalizedOffset: Double)
+    func inputInjector(
+        _ injector: InputInjector,
+        didCrossExitEdge edge: ScreenEdge,
+        isMultiProtocol: Bool,
+        normalizedOffset: Double,
+        previousCursorPoint: CGPoint,
+        parkedHidePoint: CGPoint
+    )
     func inputInjectorDidObserveRemoteCopyActivity()
     func inputInjectorDidTriggerScreenshot()
 }
@@ -18,6 +25,8 @@ public final class InputInjector: @unchecked Sendable {
     public static let injectedEventMagic: Int64 = 0x4D4B564D // 'MKVM'
 
     @MainActor public weak var delegate: InputInjectorDelegate?
+    /// 会话被对端结束（如主机收到 leaveRemote/断线切回）时在队列完成光标收纳后的回调
+    public var onDidEndSessionParkCursor: (@Sendable (CGPoint, CGPoint) -> Void)?
 
     private let stateLock = NSLock()
     private var _remotePlatform: PeerPlatform = .macos
@@ -129,17 +138,30 @@ public final class InputInjector: @unchecked Sendable {
         }
     }
 
-    public func endRemoteSession() {
+    public func endRemoteSession(parkCursor: Bool = true) {
         moveLock.withLock {
             pendingDX = 0
             pendingDY = 0
             isMoveScheduled = false
         }
-        stateLock.withLock {
+        let wasReceiving = stateLock.withLock { () -> Bool in
+            let prev = _isReceivingRemoteControl
             _isReceivingRemoteControl = false
+            return prev
         }
+        let parkCb = onDidEndSessionParkCursor
         queue.async { [self] in
             self.releaseAllHeldInputsOnQueue()
+            guard parkCursor && wasReceiving else { return }
+            let prevPoint = self.cursorPoint
+            let hidePoint = ScreenGeometry.safeSlaveHidePoint(
+                from: prevPoint,
+                in: self.displayGeometry.unionDisplayBounds
+            )
+            self.cursorPoint = hidePoint
+            DisplayGeometry.configureZeroEventSuppression(extraSource: self.eventSource)
+            CGWarpMouseCursorPosition(hidePoint)
+            parkCb?(prevPoint, hidePoint)
         }
     }
 
@@ -260,10 +282,28 @@ public final class InputInjector: @unchecked Sendable {
                     isMoveScheduled = false
                 }
                 releaseAllHeldInputsOnQueue()
+                let prevPoint = cursorPoint
+                let hidePoint = ScreenGeometry.safeSlaveHidePoint(
+                    from: candidate,
+                    in: displayGeometry.unionDisplayBounds
+                )
+                cursorPoint = hidePoint
+                DisplayGeometry.configureZeroEventSuppression(extraSource: eventSource)
+                CGWarpMouseCursorPosition(hidePoint)
+
                 let normVal = hitNormalized
-                Task { @MainActor [weak self] in
+                DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.delegate?.inputInjector(self, didCrossExitEdge: crossed, isMultiProtocol: multiFlag, normalizedOffset: normVal)
+                    MainActor.assumeIsolated {
+                        self.delegate?.inputInjector(
+                            self,
+                            didCrossExitEdge: crossed,
+                            isMultiProtocol: multiFlag,
+                            normalizedOffset: normVal,
+                            previousCursorPoint: prevPoint,
+                            parkedHidePoint: hidePoint
+                        )
+                    }
                 }
                 return
             }
