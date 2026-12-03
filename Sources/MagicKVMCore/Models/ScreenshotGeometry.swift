@@ -121,3 +121,109 @@ public enum ScreenshotGeometry {
         return false
     }
 }
+
+public struct RGBAColor: Sendable, Equatable {
+    public let red: Double
+    public let green: Double
+    public let blue: Double
+    public let alpha: Double
+
+    public init(red: Double, green: Double, blue: Double, alpha: Double = 1.0) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+
+    public func composite(over background: RGBAColor) -> RGBAColor {
+        let a = min(max(alpha, 0.0), 1.0)
+        let inv = 1.0 - a
+        return RGBAColor(
+            red: red * a + background.red * inv,
+            green: green * a + background.green * inv,
+            blue: blue * a + background.blue * inv,
+            alpha: a + background.alpha * inv
+        )
+    }
+
+    public var relativeLuminance: Double {
+        func linear(_ c: Double) -> Double {
+            c <= 0.03928 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+    }
+
+    public func contrastRatio(against background: RGBAColor) -> Double {
+        let fg = alpha < 0.999 ? composite(over: background) : self
+        let l1 = max(fg.relativeLuminance, background.relativeLuminance)
+        let l2 = min(fg.relativeLuminance, background.relativeLuminance)
+        return (l1 + 0.05) / (l2 + 0.05)
+    }
+}
+
+/// 截图浮动工具栏浅色 / 深色自适应配色表，确保双模式下图标、禁用态与选中态均具备高对比清晰度
+public struct SnipToolbarPalette: Sendable, Equatable {
+    public let isDark: Bool
+    public let barBackground: RGBAColor
+    public let barBorder: RGBAColor
+    public let shadowColor: RGBAColor
+    public let separator: RGBAColor
+    public let iconNormal: RGBAColor
+    public let iconHover: RGBAColor
+    public let iconActive: RGBAColor
+    public let iconDisabled: RGBAColor
+    public let iconPrimaryAction: RGBAColor
+    public let buttonHoverBg: RGBAColor
+    public let buttonActiveBg: RGBAColor
+    public let buttonPrimaryBg: RGBAColor
+    public let buttonPrimaryHoverBg: RGBAColor
+    public let badgeBg: RGBAColor
+    public let badgeText: RGBAColor
+    public let colorSwatchBorder: RGBAColor
+    public let colorSwatchSelectedBorder: RGBAColor
+
+    public static func palette(isDark: Bool) -> SnipToolbarPalette {
+        if isDark {
+            return SnipToolbarPalette(
+                isDark: true,
+                barBackground: RGBAColor(red: 0.15, green: 0.16, blue: 0.185, alpha: 0.96),
+                barBorder: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24),
+                shadowColor: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.55),
+                separator: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.22),
+                iconNormal: RGBAColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1.0),
+                iconHover: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+                iconActive: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+                iconDisabled: RGBAColor(red: 0.62, green: 0.65, blue: 0.70, alpha: 0.78),
+                iconPrimaryAction: RGBAColor(red: 0.36, green: 0.74, blue: 1.0, alpha: 1.0),
+                buttonHoverBg: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.16),
+                buttonActiveBg: RGBAColor(red: 0.06, green: 0.42, blue: 0.88, alpha: 0.95),
+                buttonPrimaryBg: RGBAColor(red: 0.125, green: 0.502, blue: 0.969, alpha: 0.22),
+                buttonPrimaryHoverBg: RGBAColor(red: 0.125, green: 0.502, blue: 0.969, alpha: 0.36),
+                badgeBg: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.14),
+                badgeText: RGBAColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1.0),
+                colorSwatchBorder: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.32),
+                colorSwatchSelectedBorder: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            )
+        }
+        return SnipToolbarPalette(
+            isDark: false,
+            barBackground: RGBAColor(red: 0.975, green: 0.98, blue: 0.99, alpha: 0.97),
+            barBorder: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.15),
+            shadowColor: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.20),
+            separator: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.14),
+            iconNormal: RGBAColor(red: 0.12, green: 0.135, blue: 0.17, alpha: 1.0),
+            iconHover: RGBAColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 1.0),
+            iconActive: RGBAColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+            iconDisabled: RGBAColor(red: 0.42, green: 0.45, blue: 0.51, alpha: 0.78),
+            iconPrimaryAction: RGBAColor(red: 0.03, green: 0.34, blue: 0.80, alpha: 1.0),
+            buttonHoverBg: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.08),
+            buttonActiveBg: RGBAColor(red: 0.04, green: 0.39, blue: 0.88, alpha: 0.96),
+            buttonPrimaryBg: RGBAColor(red: 0.04, green: 0.39, blue: 0.88, alpha: 0.13),
+            buttonPrimaryHoverBg: RGBAColor(red: 0.04, green: 0.39, blue: 0.88, alpha: 0.22),
+            badgeBg: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.07),
+            badgeText: RGBAColor(red: 0.12, green: 0.135, blue: 0.17, alpha: 1.0),
+            colorSwatchBorder: RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.28),
+            colorSwatchSelectedBorder: RGBAColor(red: 0.08, green: 0.46, blue: 0.95, alpha: 1.0)
+        )
+    }
+}
