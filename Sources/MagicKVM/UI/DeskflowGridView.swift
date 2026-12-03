@@ -3,9 +3,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum DeskflowSubTab: String, CaseIterable {
-    case computers = "计算机"
-    case hotkeys = "热键"
-    case advanced = "高级"
+    case computers = "显示器拓扑"
+    case hotkeys = "热键配置"
+    case advanced = "协同高级"
+
+    var symbolName: String {
+        switch self {
+        case .computers: return "display.2"
+        case .hotkeys: return "command"
+        case .advanced: return "slider.horizontal.3"
+        }
+    }
 }
 
 private struct NodeEditDraft: Identifiable {
@@ -19,13 +27,15 @@ private struct NodeEditDraft: Identifiable {
     var manualPort: String
 }
 
-/// 仿 Deskflow 服务器配置风格的多设备 5×3 网格拓扑、热键与高级设置面板
+/// 现代多设备 5×3 空间拓扑舞台、热键配置与高级协同面板
 public struct DeskflowGridView: View {
     @ObservedObject var coordinator: AppCoordinator
 
     @State private var subTab: DeskflowSubTab = .computers
     @State private var targetedCellKey: String?
+    @State private var hoveredCellKey: String?
     @State private var isTrashTargeted: Bool = false
+    @State private var isHoveringNewMonitor: Bool = false
     @State private var editingDraft: NodeEditDraft?
     @State private var quickManualHost: String = ""
     @State private var quickManualPort: String = String(NetworkManager.defaultPort)
@@ -36,13 +46,7 @@ public struct DeskflowGridView: View {
 
     public var body: some View {
         VStack(spacing: 14) {
-            Picker("", selection: $subTab) {
-                ForEach(DeskflowSubTab.allCases, id: \.self) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 240)
+            topSubTabBar
 
             switch subTab {
             case .computers:
@@ -58,92 +62,165 @@ public struct DeskflowGridView: View {
         }
     }
 
-    // MARK: - 1. 计算机（5×3 Deskflow 网格布局器）
+    // MARK: - 整合式子分页与快捷拓扑操控栏
+
+    private var topSubTabBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                ForEach(DeskflowSubTab.allCases, id: \.self) { tab in
+                    let isSelected = (subTab == tab)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            subTab = tab
+                        }
+                    } label: {
+                        HStack(spacing: 5.5) {
+                            Image(systemName: tab.symbolName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(tab.rawValue)
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        }
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            isSelected ? Color.primary.opacity(0.11) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .strokeBorder(isSelected ? Color.primary.opacity(0.14) : Color.clear, lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3.5)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+
+            Spacer()
+
+            if subTab == .computers {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(coordinator.connectedPeers.isEmpty ? Color.secondary.opacity(0.6) : Color.green)
+                            .frame(width: 6.5, height: 6.5)
+                        Text("在线 \(coordinator.connectedPeers.count) 台")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.045), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+
+                    ConsolePillButton("重置网格", systemImage: "arrow.counterclockwise", compact: true) {
+                        coordinator.resetGridLayout()
+                    }
+
+                    ConsolePillButton("自动对齐", systemImage: "sparkles", compact: true) {
+                        coordinator.restoreDefaultGridLayout()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 1. 显示器空间拓扑舞台（5×3 矩阵）
 
     private var computersConfigSection: some View {
-        VStack(spacing: 10) {
-            // 主布局画布框
-            VStack(spacing: 10) {
-                // 顶栏：左侧垃圾桶拖放框 | 中央说明文字 | 右侧新显示器拖放源
-                HStack(alignment: .center) {
+        VStack(spacing: 12) {
+            VStack(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
                     trashDropBox
+
                     Spacer()
+
                     VStack(spacing: 3) {
-                        Text("通过将计算机显示器拖动到所需位置来配置布局。")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.92))
-                        Text("双击任意格位或直接拖入下方局域网设备，支持 Mac ↔ Mac ↔ Windows 多机连穿")
-                            .font(.caption)
+                        Text("拖动显示器排布多机桌面空间方位")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.94))
+                        Text("鼠标划过相邻边缘即可无感穿梭 · 双击空格位或从下方拖入局域网设备")
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.white.opacity(0.55))
                     }
+                    .multilineTextAlignment(.center)
+
                     Spacer()
+
                     newMonitorDragSource
                 }
 
-                // 5 列 × 3 行深色网格画布
-                VStack(spacing: 0) {
+                // 5 列 × 3 行独立圆角槽位矩阵（取代生硬表格黑框）
+                VStack(spacing: 6) {
                     ForEach(0..<LayoutGridConfiguration.rows, id: \.self) { row in
-                        HStack(spacing: 0) {
+                        HStack(spacing: 6) {
                             ForEach(0..<LayoutGridConfiguration.columns, id: \.self) { col in
                                 gridCell(col: col, row: row)
                             }
                         }
                     }
                 }
-                .background(Color(red: 0.082, green: 0.082, blue: 0.090))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .padding(8)
+                .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7)
                 )
-
-                // 底栏：重置 / 恢复默认值
-                HStack {
-                    Button("重置") {
-                        coordinator.resetGridLayout()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("恢复默认值") {
-                        coordinator.restoreDefaultGridLayout()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Spacer()
-
-                    Text("在线已连接：\(coordinator.connectedPeers.count) 台")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.68))
-                }
             }
-            .padding(11)
-            .background(Color(red: 0.145, green: 0.145, blue: 0.157), in: RoundedRectangle(cornerRadius: 12))
+            .padding(14)
+            .background(
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.115, green: 0.128, blue: 0.165),
+                        Color(red: 0.086, green: 0.095, blue: 0.124)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.16), Color.white.opacity(0.05)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.8
+                    )
             )
 
-            // 局域网发现与快捷手动 IP 连接条
             lanDiscoveryStrip
         }
     }
 
     private var trashDropBox: some View {
-        VStack(spacing: 3) {
-            Image(systemName: "trash")
-                .font(.system(size: 20, weight: .regular))
-                .foregroundStyle(isTrashTargeted ? .red : .white.opacity(0.75))
-            Text("拖至此移除")
-                .font(.system(size: 10))
-                .foregroundStyle(.white.opacity(0.55))
+        VStack(spacing: 4) {
+            Image(systemName: isTrashTargeted ? "trash.fill" : "trash")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(isTrashTargeted ? .red : .white.opacity(0.68))
+            Text("拖此移除")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(isTrashTargeted ? .red.opacity(0.95) : .white.opacity(0.55))
         }
-        .frame(width: 64, height: 54)
-        .background(isTrashTargeted ? Color.red.opacity(0.22) : Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 6))
+        .frame(width: 74, height: 54)
+        .background(
+            isTrashTargeted ? Color.red.opacity(0.20) : Color.white.opacity(0.045),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(isTrashTargeted ? Color.red : Color.white.opacity(0.18), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isTrashTargeted ? Color.red.opacity(0.75) : Color.white.opacity(0.12),
+                    lineWidth: isTrashTargeted ? 1.2 : 0.7
+                )
         )
         .onDrop(of: [UTType.text.identifier], isTargeted: $isTrashTargeted) { providers in
             handleDropToTrash(providers: providers)
@@ -165,20 +242,43 @@ public struct DeskflowGridView: View {
             }
         } label: {
             VStack(spacing: 3) {
-                DeskflowMonitorIcon(seed: 3, isOnline: false, isLocal: false, size: 32)
+                ZStack(alignment: .topTrailing) {
+                    StudioDisplayIllustration(
+                        platform: .macos,
+                        seed: 3,
+                        isOnline: true,
+                        isLocal: false,
+                        width: 32
+                    )
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.accentColor, Color.white)
+                        .offset(x: 4, y: -3)
+                }
                 Text("新增屏幕")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.70))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.78))
             }
-            .frame(width: 64, height: 54)
-            .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 6))
+            .frame(width: 74, height: 54)
+            .background(
+                Color.white.opacity(isHoveringNewMonitor ? 0.11 : 0.05),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        Color.white.opacity(isHoveringNewMonitor ? 0.28 : 0.13),
+                        lineWidth: 0.7
+                    )
             )
         }
         .buttonStyle(.plain)
         .help("拖动到下方网格格位中，或点击直接新增一台设备")
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.13)) {
+                isHoveringNewMonitor = hovering
+            }
+        }
         .onDrag {
             NSItemProvider(object: "new-monitor" as NSString)
         }
@@ -189,31 +289,40 @@ public struct DeskflowGridView: View {
         let key = "\(col)-\(row)"
         let node = coordinator.layoutGrid.node(atCol: col, row: row)
         let isTargeted = targetedCellKey == key
+        let isHovered = hoveredCellKey == key
+        let isLocal = node?.id == LayoutGridConfiguration.localNodeID
+        let isOnline = node.map { coordinator.isNodeConnected($0) } ?? false
 
         ZStack {
-            Rectangle()
-                .fill(isTargeted ? Color.accentColor.opacity(0.22) : Color.clear)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(cellBackground(hasNode: node != nil, isLocal: isLocal, isOnline: isOnline, isTargeted: isTargeted, isHovered: isHovered))
                 .overlay(
-                    Rectangle()
-                        .stroke(
-                            isTargeted ? Color.accentColor : Color.white.opacity(0.08),
-                            lineWidth: isTargeted ? 1.5 : 0.75
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            cellBorderColor(hasNode: node != nil, isLocal: isLocal, isOnline: isOnline, isTargeted: isTargeted, isHovered: isHovered),
+                            lineWidth: isTargeted ? 1.5 : (node != nil ? 0.9 : 0.6)
                         )
                 )
 
             if let node {
-                gridNodeTile(node)
+                gridNodeTile(node, isHovered: isHovered)
                     .onDrag {
                         NSItemProvider(object: "grid-node:\(node.id)" as NSString)
                     }
             } else {
-                Text("")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white.opacity(isTargeted ? 0.85 : (isHovered ? 0.35 : 0.08)))
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 92)
-        .contentShape(Rectangle())
+        .frame(height: 98)
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onHover { inside in
+            withAnimation(.easeOut(duration: 0.13)) {
+                hoveredCellKey = inside ? key : (hoveredCellKey == key ? nil : hoveredCellKey)
+            }
+        }
         .onTapGesture(count: 2) {
             if let node {
                 if node.id != LayoutGridConfiguration.localNodeID {
@@ -247,61 +356,118 @@ public struct DeskflowGridView: View {
         }
     }
 
+    private func cellBackground(hasNode: Bool, isLocal: Bool, isOnline: Bool, isTargeted: Bool, isHovered: Bool) -> Color {
+        if isTargeted {
+            return Color.accentColor.opacity(0.24)
+        }
+        if isLocal {
+            return Color.accentColor.opacity(isHovered ? 0.16 : 0.11)
+        }
+        if hasNode && isOnline {
+            return Color.green.opacity(isHovered ? 0.12 : 0.075)
+        }
+        if hasNode {
+            return Color.white.opacity(isHovered ? 0.085 : 0.055)
+        }
+        return Color.white.opacity(isHovered ? 0.045 : 0.022)
+    }
+
+    private func cellBorderColor(hasNode: Bool, isLocal: Bool, isOnline: Bool, isTargeted: Bool, isHovered: Bool) -> Color {
+        if isTargeted {
+            return Color.accentColor
+        }
+        if isLocal {
+            return Color.accentColor.opacity(isHovered ? 0.65 : 0.42)
+        }
+        if hasNode && isOnline {
+            return Color.green.opacity(isHovered ? 0.55 : 0.34)
+        }
+        if hasNode {
+            return Color.white.opacity(isHovered ? 0.28 : 0.14)
+        }
+        return Color.white.opacity(isHovered ? 0.14 : 0.055)
+    }
+
     @ViewBuilder
-    private func gridNodeTile(_ node: GridScreenNode) -> some View {
+    private func gridNodeTile(_ node: GridScreenNode, isHovered: Bool) -> some View {
         let isLocal = node.id == LayoutGridConfiguration.localNodeID
         let connected = coordinator.isNodeConnected(node)
 
-        VStack(spacing: 4) {
+        VStack(spacing: 5) {
             ZStack(alignment: .topTrailing) {
-                DeskflowMonitorIcon(
+                StudioDisplayIllustration(
+                    platform: node.platform,
                     seed: abs(node.id.hashValue),
                     isOnline: connected,
                     isLocal: isLocal,
-                    size: 46
+                    width: 52
                 )
                 Circle()
-                    .fill(connected ? Color.green : Color.gray.opacity(0.6))
-                    .frame(width: 9, height: 9)
-                    .overlay(Circle().stroke(Color.black.opacity(0.6), lineWidth: 1))
-                    .offset(x: 4, y: -2)
+                    .fill(connected ? Color.green : Color(white: 0.45))
+                    .frame(width: 8.5, height: 8.5)
+                    .overlay(Circle().stroke(Color(red: 0.09, green: 0.10, blue: 0.13), lineWidth: 1.5))
+                    .offset(x: 4, y: -3)
             }
 
             Text(node.displayName)
-                .font(.system(size: 11, weight: isLocal ? .semibold : .medium))
-                .foregroundStyle(.white.opacity(0.92))
+                .font(.system(size: 11.5, weight: isLocal ? .semibold : .medium))
+                .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .padding(.horizontal, 6)
 
             if isLocal {
-                Text("本机")
-                    .font(.system(size: 9))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.32), in: Capsule())
+                Text("本机主控")
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.white)
-            } else {
-                HStack(spacing: 4) {
-                    Text(node.platform.displayName)
-                        .font(.system(size: 9))
-                        .foregroundStyle(.white.opacity(0.55))
-                    if connected {
-                        Button("断开") {
-                            coordinator.disconnectPeer(id: node.id)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Color.orange)
-                    } else {
-                        Button("连接") {
-                            coordinator.connectGridNode(node)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.35, green: 0.72, blue: 1.0))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.75), in: Capsule())
+            } else if connected {
+                if isHovered {
+                    Button {
+                        coordinator.disconnectPeer(id: node.id)
+                    } label: {
+                        Text("断开连接")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.52, blue: 0.48))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.22), in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 5, height: 5)
+                        Text("在线 · \(node.platform.displayName)")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.78))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.18), in: Capsule())
                 }
+            } else {
+                Button {
+                    coordinator.connectGridNode(node)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(node.platform.displayName)
+                            .foregroundStyle(.white.opacity(0.55))
+                        Text("·")
+                            .foregroundStyle(.white.opacity(0.35))
+                        Text("点击连接")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(Color(red: 0.42, green: 0.78, blue: 1.0))
+                    }
+                    .font(.system(size: 9.5))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(.vertical, 4)
@@ -333,51 +499,40 @@ public struct DeskflowGridView: View {
         }
     }
 
+    // MARK: - 局域网发现与手动 IP 直连坞
+
     private var lanDiscoveryStrip: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("局域网发现的设备（可点击直接连入，或拖至上方网格任意位置）", systemImage: "dot.radiowaves.left.and.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
+        ConsoleGlassCard(cornerRadius: 14, padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                ConsoleSectionHeader(
+                    symbol: "dot.radiowaves.left.and.right",
+                    tint: .blue,
+                    title: "局域网发现设备",
+                    subtitle: "点击即可快速配对接入，或直接拖入上方任意空间格位"
+                )
 
                 if coordinator.discoveredPeers.isEmpty {
-                    Text("暂未扫描到其他开机中的 MagicKVM 设备，请确认同一局域网并已放行端口；也可用下方 IP 直连。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Text("暂未扫描到其他在线 MagicKVM 设备，请确认同一局域网并放行端口，或使用下方手动 IP 直连。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 9) {
                             ForEach(coordinator.discoveredPeers) { peer in
                                 let pid = peer.deviceID ?? peer.id
                                 let isConn = coordinator.connectedPeers.contains { $0.deviceID == pid }
-                                HStack(spacing: 8) {
-                                    Image(systemName: peer.platform == .windows ? "pc" : "desktopcomputer")
-                                        .foregroundStyle(isConn ? .green : .blue)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(peer.deviceName)
-                                            .font(.caption.weight(.medium))
-                                        Text(peer.platform.displayName)
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if isConn {
-                                        Text("已连接")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(.green)
-                                    } else {
-                                        Button("连接") {
-                                            coordinator.connect(to: peer)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.mini)
-                                    }
+                                DiscoveredPeerDeckChip(peer: peer, isConnected: isConn) {
+                                    coordinator.connect(to: peer)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
                                 .onDrag {
                                     NSItemProvider(object: "discovered-peer:\(peer.id)" as NSString)
                                 }
@@ -387,127 +542,213 @@ public struct DeskflowGridView: View {
                 }
 
                 Divider()
+                    .opacity(0.45)
 
-                HStack(spacing: 8) {
-                    Text("手动 IP 直连")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("对方局域网 IP（如 192.168.1.25）", text: $quickManualHost)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 260)
-                    TextField("端口", text: $quickManualPort)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 72)
-                    Button("连接设备") {
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "network")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text("手动 IP 直连")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("对方局域网 IP（如 192.168.1.25）", text: $quickManualHost)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(width: 240)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
+                            )
+
+                        Text(":")
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+
+                        TextField("端口", text: $quickManualPort)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .frame(width: 72)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
+                            )
+                    }
+
+                    let hostEmpty = quickManualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ConsolePillButton(
+                        "连接设备",
+                        systemImage: "bolt.horizontal.fill",
+                        tone: hostEmpty ? .subtle : .accent,
+                        compact: true,
+                        isDisabled: hostEmpty
+                    ) {
                         coordinator.connectManual(host: quickManualHost, portString: quickManualPort)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(quickManualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
                     Spacer()
                 }
             }
-            .padding(4)
         }
     }
 
-    // MARK: - 2. 热键
+    // MARK: - 2. 热键配置
 
     private var hotkeysSection: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("快捷键与截屏触发配置")
-                    .font(.headline)
+        VStack(spacing: 12) {
+            ConsoleGlassCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    ConsoleSectionHeader(
+                        symbol: "command.square.fill",
+                        tint: .purple,
+                        title: "全局热键与截屏触发",
+                        subtitle: "在主机与受控从机上均保持一致的快捷键行为"
+                    )
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("紧急切回本机控制")
-                            .font(.subheadline.weight(.medium))
-                        Text("在任意被控屏上按下即可立刻中断控制并返回本机桌面")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    Divider().opacity(0.45)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("紧急切回本机控制")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("在任意被控屏上按下即可立刻中断跨屏并返回本机桌面")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        HStack(spacing: 4) {
+                            ConsoleKeycap(text: "⌃ Control")
+                            ConsoleKeycap(text: "⌥ Option")
+                            ConsoleKeycap(text: "Esc")
+                        }
                     }
-                    Spacer()
-                    Text("⌃ Control + ⌥ Option + Esc")
-                        .font(.system(.caption, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                }
 
-                Divider()
+                    Divider().opacity(0.45)
 
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("全局区域截图热键")
-                            .font(.subheadline.weight(.medium))
-                        Text("默认启用 ⌃ Control + ⌥ Option + A，可按习惯追加备用快捷方式")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("默认区域截图标注热键")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("默认启用 ⌃⌥A，亦可下方追加备用触发快捷键")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        ConsoleKeycap(text: "⌃⌥A")
                     }
-                    Spacer()
-                    Text("⌃⌥A")
-                        .font(.system(.caption, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+
+                    ConsoleToggleRow(
+                        "同时启用 ⌘ + ⇧ + A 触发截图",
+                        subtitle: "适合习惯 macOS 原生截图组合键的用户",
+                        isOn: $coordinator.isCmdShiftAScreenshotEnabled
+                    )
+
+                    ConsoleToggleRow(
+                        "同时启用 F1 一键快速截图",
+                        subtitle: "主机与受控从机按下 F1 均可直接在当前鼠标所在设备截图",
+                        isOn: $coordinator.isF1ScreenshotEnabled
+                    )
                 }
-
-                Toggle("同时启用 ⌘ + ⇧ + A 触发截图", isOn: $coordinator.isCmdShiftAScreenshotEnabled)
-                Toggle("同时启用 F1 一键快速截图", isOn: $coordinator.isF1ScreenshotEnabled)
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("截图窗口内部按键说明")
-                        .font(.subheadline.weight(.medium))
-                    Text("• 方向键 ↑↓←→：1px 微调选区位置（Shift 10px，Option 调整尺寸）")
-                    Text("• C：复制指针所在像素 #RRGGBB 色值   • 右键：退出当前工具 / 取消截图")
-                    Text("• T 或 F3：将选区贴在桌面置顶显示   • ⌘Enter：直接共享截图到对端桌面")
-                    Text("• Enter / 双击选区：复制高清截图到剪贴板   • ⌘S：保存 PNG   • ⌘Z / ⌘⇧Z：撤销 / 重做")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ConsoleGlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    ConsoleSectionHeader(
+                        symbol: "keyboard",
+                        tint: .blue,
+                        title: "截图标注画布操作速查"
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        hotkeyGuideRow("方向键 ↑↓←→", "1px 微调选区位置（Shift 步进 10px，Option 调整选区尺寸）")
+                        hotkeyGuideRow("Shift 拖拽 / 滚轮", "Shift 画严格水平/垂直/45° 直线与正方形；输入文字时滚轮实时调节字号")
+                        hotkeyGuideRow("C / 右键", "C 复制像素 #RRGGBB 色值；右键退出当前工具或取消截图")
+                        hotkeyGuideRow("T 或 F3 / ⌘Enter", "T 置顶贴图（贴图上滚轮缩放 25%–300%）；⌘Enter 直享截图到对端桌面")
+                    }
+                }
+            }
         }
     }
 
-    // MARK: - 3. 高级
+    private func hotkeyGuideRow(_ key: String, _ desc: String) -> some View {
+        HStack(spacing: 10) {
+            ConsoleKeycap(text: key)
+                .frame(width: 120, alignment: .leading)
+            Text(desc)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+    }
+
+    // MARK: - 3. 协同高级设置
 
     private var advancedSection: some View {
-        GroupBox {
+        ConsoleGlassCard {
             VStack(alignment: .leading, spacing: 14) {
-                Text("跨屏协同与系统行为设置")
-                    .font(.headline)
+                ConsoleSectionHeader(
+                    symbol: "slider.horizontal.3",
+                    tint: .teal,
+                    title: "跨屏协同与系统行为",
+                    subtitle: "调优多机切换灵敏度、剪贴板互通与按键智能映射"
+                )
 
-                Toggle("自动同步剪贴板（文本 / 高清截图 / 复制的文件）", isOn: $coordinator.isClipboardSyncEnabled)
-                Toggle("Mac ↔ Windows 自动互映 ⌘ Command 与 Ctrl 快捷键", isOn: $coordinator.isSmartModifierMappingEnabled)
-                Toggle("断线后自动重连（网络恢复或设备上线时自动拉回）", isOn: $coordinator.isAutoReconnectEnabled)
+                Divider().opacity(0.45)
 
-                Divider()
+                ConsoleToggleRow(
+                    "自动同步剪贴板（文本 / 高清截图 / 文件）",
+                    subtitle: "复制或切换屏幕时自动同步最新剪贴板内容，内置 SHA-256 防回环",
+                    isOn: $coordinator.isClipboardSyncEnabled
+                )
+                ConsoleToggleRow(
+                    "Mac ↔ Windows 自动互映 ⌘ Command 与 Ctrl 快捷键",
+                    subtitle: "跨平台操控时保持熟悉的复制/粘贴/撤销肌肉记忆",
+                    isOn: $coordinator.isSmartModifierMappingEnabled
+                )
+                ConsoleToggleRow(
+                    "断线后自动重连",
+                    subtitle: "网络波动恢复或对端设备重新唤醒上线时按退避策略自动拉回",
+                    isOn: $coordinator.isAutoReconnectEnabled
+                )
+
+                Divider().opacity(0.45)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("屏幕边缘穿越灵敏容差")
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 12.5, weight: .medium))
                         Spacer()
                         Text("\(String(format: "%.1f", coordinator.edgeTolerance)) pt")
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     Slider(value: $coordinator.edgeTolerance, in: 0.5...8.0, step: 0.5)
-                    Text("数值越大越容易跨越屏幕边缘；若担心误触其他屏幕，可适当调小到 1.0–1.5 pt。")
-                        .font(.caption)
+                    Text("数值越大越容易跨越屏幕边缘；若担心误触邻近屏幕，建议设置为 1.0–1.5 pt。")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
 
-                Divider()
+                Divider().opacity(0.45)
 
                 HStack {
-                    Text("仅双机兼容方位快捷切换：")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("双机快捷方位预设")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text("单对端直连未自定义网格时的默认跨出方位")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
                     Picker("", selection: $coordinator.edgeTowardsPeer) {
                         ForEach(ScreenEdge.allCases, id: \.self) { edge in
                             Text(edge.displayName).tag(edge)
@@ -517,8 +758,6 @@ public struct DeskflowGridView: View {
                     .frame(width: 240)
                 }
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -607,6 +846,70 @@ public struct DeskflowGridView: View {
             draft: initialDraft,
             onDismiss: { editingDraft = nil }
         )
+    }
+}
+
+private struct DiscoveredPeerDeckChip: View {
+    let peer: DiscoveredPeer
+    let isConnected: Bool
+    let onConnect: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill((isConnected ? Color.green : Color.accentColor).opacity(0.14))
+                Image(systemName: peer.platform == .windows ? "pc" : "desktopcomputer")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(isConnected ? .green : Color.accentColor)
+            }
+            .frame(width: 28, height: 28)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(peer.deviceName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                Text(peer.platform.displayName)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            if isConnected {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 5.5, height: 5.5)
+                    Text("已连接")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.green)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.green.opacity(0.12), in: Capsule())
+            } else {
+                ConsolePillButton("连入", tone: .accent, compact: true, action: onConnect)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            Color.primary.opacity(isHovering ? 0.08 : 0.045),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    (isConnected ? Color.green : Color.primary).opacity(isHovering ? 0.25 : 0.10),
+                    lineWidth: 0.6
+                )
+        )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
     }
 }
 
@@ -723,47 +1026,5 @@ private struct NodeEditorSheetView: View {
         }
         .padding(20)
         .frame(width: 440)
-    }
-}
-
-/// 高颜值 Deskflow 风格彩色几何屏图标
-private struct DeskflowMonitorIcon: View {
-    let seed: Int
-    let isOnline: Bool
-    let isLocal: Bool
-    let size: CGFloat
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color(red: 0.16, green: 0.18, blue: 0.22))
-                    .frame(width: size, height: size * 0.68)
-
-                // 低多边形几何彩屏壁纸渐变
-                LinearGradient(
-                    colors: isLocal
-                        ? [Color(red: 0.18, green: 0.72, blue: 0.85), Color(red: 0.28, green: 0.42, blue: 0.92)]
-                        : (seed % 2 == 0
-                            ? [Color(red: 0.36, green: 0.76, blue: 0.65), Color(red: 0.30, green: 0.48, blue: 0.84)]
-                            : [Color(red: 0.48, green: 0.68, blue: 0.90), Color(red: 0.56, green: 0.42, blue: 0.86)]),
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .frame(width: size - 6, height: size * 0.68 - 6)
-                .clipShape(RoundedRectangle(cornerRadius: 2))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 2)
-                        .stroke(isOnline ? Color.white.opacity(0.45) : Color.clear, lineWidth: 1)
-                )
-            }
-
-            Rectangle()
-                .fill(Color(white: 0.78))
-                .frame(width: size * 0.16, height: size * 0.10)
-            RoundedRectangle(cornerRadius: 1)
-                .fill(Color(white: 0.84))
-                .frame(width: size * 0.42, height: max(3, size * 0.06))
-        }
     }
 }
