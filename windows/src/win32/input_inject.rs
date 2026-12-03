@@ -174,7 +174,7 @@ impl InputInjector {
             let cand_x = st.cursor_x + dx;
             let cand_y = st.cursor_y + dy;
             let bounds = self.display.virtual_bounds();
-            if st.pressed_buttons.is_empty() {
+            if st.pressed_buttons.is_empty() && !crate::win32::snipaste::is_snip_overlay_active() {
                 let mut crossed_res: Option<(ScreenEdge, bool, f64)> = None;
                 for edge in [
                     ScreenEdge::Left,

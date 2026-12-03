@@ -271,3 +271,48 @@ fn test_rust_reconnect_backoff_and_auto_reconnect() {
 
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn test_clipboard_deduplicator_text_and_reencoded_png() {
+    use magic_kvm_core::clipboard_dedup::ClipboardDeduplicator;
+
+    let mut dedup = ClipboardDeduplicator::new();
+
+    // 1. 文本双向去重
+    assert!(dedup.should_accept_and_mark_text("Hello Win+V"));
+    assert!(!dedup.mark_sent_text("Hello Win+V"));
+    assert!(!dedup.should_accept_and_mark_text("Hello Win+V"));
+    assert!(dedup.mark_sent_text("Local Edited"));
+    assert!(!dedup.should_accept_and_mark_text("Local Edited"));
+
+    // 2. 相同 RGBA 像素经过不同 zlib 压缩级别重新编码为不同 PNG 字节流，仍必须命中同一摘要
+    let rgba: Vec<u8> = [
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    ]
+    .to_vec();
+    let mut png_fast = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_fast, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+    }
+    let mut png_best = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_best, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Best);
+        enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+    }
+    assert_ne!(png_fast, png_best, "不同压缩等级应产生不同原始 PNG 字节流");
+
+    assert!(dedup.should_accept_and_mark_png(&png_fast));
+    assert!(!dedup.mark_sent_png(&png_best));
+
+    // 强制手动重推仅刷新发送标记，不影响工作流
+    dedup.force_mark_png(&png_best);
+    assert!(!dedup.should_accept_and_mark_png(&png_fast));
+}

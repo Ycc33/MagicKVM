@@ -1,3 +1,4 @@
+pub mod clipboard_dedup;
 pub mod crypto;
 pub mod keymap;
 pub mod mdns;

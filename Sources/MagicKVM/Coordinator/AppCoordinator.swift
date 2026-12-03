@@ -286,7 +286,7 @@ public final class AppCoordinator: ObservableObject {
 
     private var activeObserver: NSObjectProtocol?
     private var workspaceAppObserver: NSObjectProtocol?
-    private var outgoingInitiatedPeerCount = 0
+    private var knownConnectedPeerIDs: Set<String> = []
     private var isApplyingRemoteEdgeSync = false
     private var hasPromptedAccessibilityOnRemoteRequest = false
     private var activeControlledPeerID: String?
@@ -404,6 +404,10 @@ public final class AppCoordinator: ObservableObject {
         self.inputInjector.delegate = self
         self.edgeDropPanel.dropDelegate = self
         self.screenshotManager.delegate = self
+        self.screenshotManager.onOverlayActiveChanged = { [weak self] active in
+            self?.inputCapture.isScreenshotOverlayActive = active
+            self?.inputInjector.isScreenshotOverlayActive = active
+        }
 
         let fastNetwork = self.networkManager
         let fastCapture = self.inputCapture
@@ -569,6 +573,8 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func stopServices() {
+        inputCapture.isScreenshotOverlayActive = false
+        inputInjector.isScreenshotOverlayActive = false
         inputCapture.stop()
         inputInjector.endRemoteSession(parkCursor: false)
         edgeDropPanel.hidePanel()
@@ -610,20 +616,17 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - 连接与 5×3 拓扑控制
 
     public func connect(to peer: DiscoveredPeer) {
-        outgoingInitiatedPeerCount += 1
         lastStatusNotice = nil
         networkManager.connect(to: peer)
     }
 
     public func connectManual(host: String, portString: String) {
         let port = UInt16(portString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? NetworkManager.defaultPort
-        outgoingInitiatedPeerCount += 1
         lastStatusNotice = nil
         networkManager.connect(host: host, port: port)
     }
 
     public func disconnect() {
-        outgoingInitiatedPeerCount = 0
         resetKVMAndTransfers(reason: "连接已手动断开")
         networkManager.disconnectAll()
     }
@@ -1036,62 +1039,75 @@ extension AppCoordinator: NetworkManagerDelegate {
     }
 
     nonisolated public func networkManager(_ manager: NetworkManager, didUpdateConnectedPeers peers: [ConnectedPeerInfo]) {
-        Task { @MainActor in
-            self.connectedPeers = peers
-            self.trustedPeers = self.networkManager.trustedStore.allPeers()
-            let hasConnected = !peers.isEmpty
-            self.inputCapture.isConnected = hasConnected
-            self.screenshotManager.isConnectedToPeer = hasConnected
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                let currentIDs = Set(peers.map(\.deviceID))
+                let newlyConnected = peers.filter { !self.knownConnectedPeerIDs.contains($0.deviceID) }
+                let droppedIDs = self.knownConnectedPeerIDs.subtracting(currentIDs)
+                self.knownConnectedPeerIDs = currentIDs
 
-            if hasConnected {
-                var nextGrid = self.layoutGrid
-                var gridChanged = false
-                for peer in peers {
-                    if let existing = nextGrid.node(withID: peer.deviceID) {
-                        if existing.displayName != peer.deviceName || existing.platform != peer.platform {
-                            nextGrid.upsertPeerNode(deviceID: peer.deviceID, name: peer.deviceName, platform: peer.platform)
+                self.connectedPeers = peers
+                self.trustedPeers = self.networkManager.trustedStore.allPeers()
+                let hasConnected = !peers.isEmpty
+                self.inputCapture.isConnected = hasConnected
+                self.screenshotManager.isConnectedToPeer = hasConnected
+
+                if hasConnected {
+                    for droppedID in droppedIDs {
+                        self.fileTransferEngine.cancelTransfers(forPeer: droppedID, reason: "对端设备已断开连接")
+                    }
+                    var nextGrid = self.layoutGrid
+                    var gridChanged = false
+                    for peer in peers {
+                        if let existing = nextGrid.node(withID: peer.deviceID) {
+                            if existing.displayName != peer.deviceName || existing.platform != peer.platform {
+                                nextGrid.upsertPeerNode(deviceID: peer.deviceID, name: peer.deviceName, platform: peer.platform)
+                                gridChanged = true
+                            }
+                        } else if let manualMatch = nextGrid.nodes.first(where: {
+                            $0.id.hasPrefix("manual-") && $0.displayName.caseInsensitiveCompare(peer.deviceName) == .orderedSame
+                        }) {
+                            nextGrid.nodes.removeAll { $0.id == manualMatch.id }
+                            nextGrid.nodes.append(GridScreenNode(
+                                id: peer.deviceID,
+                                displayName: peer.deviceName,
+                                platform: peer.platform,
+                                col: manualMatch.col,
+                                row: manualMatch.row,
+                                manualHost: manualMatch.manualHost,
+                                manualPort: manualMatch.manualPort
+                            ))
+                            gridChanged = true
+                        } else {
+                            nextGrid.upsertPeerNode(
+                                deviceID: peer.deviceID,
+                                name: peer.deviceName,
+                                platform: peer.platform,
+                                preferredEdge: self.edgeTowardsPeer
+                            )
                             gridChanged = true
                         }
-                    } else if let manualMatch = nextGrid.nodes.first(where: {
-                        $0.id.hasPrefix("manual-") && $0.displayName.caseInsensitiveCompare(peer.deviceName) == .orderedSame
-                    }) {
-                        nextGrid.nodes.removeAll { $0.id == manualMatch.id }
-                        nextGrid.nodes.append(GridScreenNode(
-                            id: peer.deviceID,
-                            displayName: peer.deviceName,
-                            platform: peer.platform,
-                            col: manualMatch.col,
-                            row: manualMatch.row,
-                            manualHost: manualMatch.manualHost,
-                            manualPort: manualMatch.manualPort
-                        ))
-                        gridChanged = true
-                    } else {
-                        nextGrid.upsertPeerNode(
-                            deviceID: peer.deviceID,
-                            name: peer.deviceName,
-                            platform: peer.platform,
-                            preferredEdge: self.edgeTowardsPeer
-                        )
-                        gridChanged = true
                     }
-                }
-                if gridChanged {
-                    self.layoutGrid = nextGrid
+                    if gridChanged {
+                        self.layoutGrid = nextGrid
+                    } else {
+                        self.syncInputCaptureLocalEdges()
+                    }
+                    if peers.count == 1, let singleNew = newlyConnected.first, singleNew.isOutgoing {
+                        self.networkManager.send(.peerEdgeConfig(edgeTowardsPeer: self.edgeTowardsPeer), to: singleNew.deviceID)
+                    }
                 } else {
                     self.syncInputCaptureLocalEdges()
                 }
-            } else {
-                self.syncInputCaptureLocalEdges()
-            }
 
-            if let controllingID = self.activeControlledPeerID,
-               !peers.contains(where: { $0.deviceID == controllingID }) {
-                self.forceReturnLocalControl()
-            }
-            if let controllerID = self.activeControllerPeerID,
-               !peers.contains(where: { $0.deviceID == controllerID }) {
-                self.forceReturnLocalControl()
+                if let controllingID = self.activeControlledPeerID,
+                   !peers.contains(where: { $0.deviceID == controllingID }) {
+                    self.forceReturnLocalControl()
+                }
+                if let controllerID = self.activeControllerPeerID,
+                   !peers.contains(where: { $0.deviceID == controllerID }) {
+                    self.forceReturnLocalControl()
+                }
             }
         }
     }
@@ -1101,21 +1117,19 @@ extension AppCoordinator: NetworkManagerDelegate {
             MainActor.assumeIsolated {
                 self.sessionState = state
                 switch state {
-                case .connected(let remoteID, _, _, _):
+                case .connected:
                     self.clipboardBridge.markCurrentAsHandled()
                     self.lastStatusNotice = nil
-                    if self.outgoingInitiatedPeerCount > 0 {
-                        self.outgoingInitiatedPeerCount -= 1
-                        self.networkManager.send(.peerEdgeConfig(edgeTowardsPeer: self.edgeTowardsPeer), to: remoteID)
-                    }
 
                 case .idle:
-                    self.outgoingInitiatedPeerCount = 0
-                    self.resetKVMAndTransfers(reason: "对端已断开连接")
+                    if self.connectedPeers.isEmpty {
+                        self.resetKVMAndTransfers(reason: "对端已断开连接")
+                    }
 
                 case .error(let message):
-                    self.outgoingInitiatedPeerCount = 0
-                    self.resetKVMAndTransfers(reason: message)
+                    if self.connectedPeers.isEmpty {
+                        self.resetKVMAndTransfers(reason: message)
+                    }
 
                 case .connecting, .awaitingPairing:
                     break
@@ -1280,6 +1294,7 @@ extension AppCoordinator: NetworkManagerDelegate {
         case .transferManifest, .transferChunk, .transferItemFinish, .transferBatchComplete, .transferError:
             fileTransferEngine.handleIncomingMessage(
                 message,
+                senderPeerID: peerID,
                 senderSubfolder: isSubfolderPerPeerEnabled ? senderName : nil
             )
 

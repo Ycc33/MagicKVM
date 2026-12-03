@@ -34,6 +34,12 @@ public final class InputInjector: @unchecked Sendable {
     private var _isF1ScreenshotEnabled: Bool = false
     private var _isCmdShiftAScreenshotEnabled: Bool = false
     private var _isReceivingRemoteControl: Bool = false
+    private var _isScreenshotOverlayActive: Bool = false
+
+    public var isScreenshotOverlayActive: Bool {
+        get { stateLock.withLock { _isScreenshotOverlayActive } }
+        set { stateLock.withLock { _isScreenshotOverlayActive = newValue } }
+    }
 
     public var remotePlatform: PeerPlatform {
         get { stateLock.withLock { _remotePlatform } }
@@ -77,6 +83,7 @@ public final class InputInjector: @unchecked Sendable {
     private var cursorPoint: CGPoint = .zero
     private var pressedButtons: Set<UInt8> = []
     private var pressedKeys: Set<UInt16> = []
+    private var pressedModifiers: Set<UInt16> = []
 
     private let displayGeometry: DisplayGeometry
     private let eventSource: CGEventSource?
@@ -243,18 +250,22 @@ public final class InputInjector: @unchecked Sendable {
         }
         pressedKeys.removeAll()
 
-        if let resetFlags = CGEvent(source: eventSource) {
-            resetFlags.type = .flagsChanged
-            resetFlags.flags = []
-            post(resetFlags)
+        for modKeyCode in pressedModifiers {
+            if let resetFlags = CGEvent(keyboardEventSource: eventSource, virtualKey: modKeyCode, keyDown: false) {
+                resetFlags.type = .flagsChanged
+                resetFlags.flags = []
+                post(resetFlags)
+            }
         }
+        pressedModifiers.removeAll()
     }
 
     private func applyMouseMoveOnQueue(dx: Double, dy: Double) {
         let candidate = CGPoint(x: cursorPoint.x + dx, y: cursorPoint.y + dy)
 
-        // 仅当未按住鼠标拖拽时才允许穿越置位边缘切出（返回控制端或接力下一台设备）
-        if pressedButtons.isEmpty {
+        // 仅当未按住鼠标拖拽且未打开截图遮罩时才允许穿越置位边缘切出（返回控制端或接力下一台设备）
+        let snipActive = stateLock.withLock { _isScreenshotOverlayActive }
+        if pressedButtons.isEmpty && !snipActive {
             var hitEdge: ScreenEdge?
             var hitNormalized: Double = 0.5
             for edge in ScreenEdge.allCases where (exitEdgesMask & edge.bitMask) != 0 {
@@ -462,16 +473,34 @@ public final class InputInjector: @unchecked Sendable {
             remotePlatform: plat,
             smartMapping: smart
         )
+        let cgFlags = CGEventFlags(rawValue: mapped.flags)
+        if let modDown = Self.isMomentaryModifierPressed(keyCode: mapped.keyCode, flags: cgFlags) {
+            if modDown {
+                pressedModifiers.insert(mapped.keyCode)
+            } else {
+                pressedModifiers.remove(mapped.keyCode)
+            }
+        }
         if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: mapped.keyCode, keyDown: true) {
             ev.type = .flagsChanged
-            ev.flags = CGEventFlags(rawValue: mapped.flags)
+            ev.flags = cgFlags
             post(ev)
         }
-        if pendingRemoteCopyKey && !CGEventFlags(rawValue: mapped.flags).contains(.maskCommand) {
+        if pendingRemoteCopyKey && !cgFlags.contains(.maskCommand) {
             pendingRemoteCopyKey = false
             Task { @MainActor [weak self] in
                 self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
             }
+        }
+    }
+
+    private static func isMomentaryModifierPressed(keyCode: UInt16, flags: CGEventFlags) -> Bool? {
+        switch keyCode {
+        case 55, 54: return flags.contains(.maskCommand)
+        case 56, 60: return flags.contains(.maskShift)
+        case 58, 61: return flags.contains(.maskAlternate)
+        case 59, 62: return flags.contains(.maskControl)
+        default: return nil
         }
     }
 

@@ -15,6 +15,8 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, Gl
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
+use crate::clipboard_dedup::ClipboardDeduplicator;
+
 pub const MAX_INLINE_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 
 pub enum ClipboardPayload {
@@ -26,6 +28,7 @@ pub enum ClipboardPayload {
 pub struct ClipboardBridge {
     last_seq: Mutex<u32>,
     owner_hwnd: AtomicIsize,
+    dedup: Mutex<ClipboardDeduplicator>,
 }
 
 impl ClipboardBridge {
@@ -34,6 +37,7 @@ impl ClipboardBridge {
         Self {
             last_seq: Mutex::new(seq),
             owner_hwnd: AtomicIsize::new(0),
+            dedup: Mutex::new(ClipboardDeduplicator::new()),
         }
     }
 
@@ -61,30 +65,55 @@ impl ClipboardBridge {
             *last = seq;
         }
 
-        unsafe {
+        let payload = unsafe {
             if OpenClipboard(self.owner_hwnd()) == 0 {
                 return None;
             }
             let result = read_clipboard_locked();
             let _ = CloseClipboard();
             result
+        };
+
+        match payload {
+            Some(ClipboardPayload::Text(ref t)) => {
+                if !self.dedup.lock().unwrap().mark_sent_text(t) {
+                    return None;
+                }
+            }
+            Some(ClipboardPayload::ImagePNG(ref png)) => {
+                if !self.dedup.lock().unwrap().mark_sent_png(png) {
+                    return None;
+                }
+            }
+            _ => {}
         }
+        payload
     }
 
     /// 强制读取当前剪贴板并同步序列号（供“立即同步剪贴板”按钮使用）
     pub fn read_current_forced(&self) -> Option<ClipboardPayload> {
         self.mark_current_handled();
-        unsafe {
+        let payload = unsafe {
             if OpenClipboard(self.owner_hwnd()) == 0 {
                 return None;
             }
             let result = read_clipboard_locked();
             let _ = CloseClipboard();
             result
+        };
+        match payload {
+            Some(ClipboardPayload::Text(ref t)) => self.dedup.lock().unwrap().force_mark_text(t),
+            Some(ClipboardPayload::ImagePNG(ref png)) => self.dedup.lock().unwrap().force_mark_png(png),
+            _ => {}
         }
+        payload
     }
 
     pub fn apply_remote_text(&self, text: &str) {
+        if !self.dedup.lock().unwrap().should_accept_and_mark_text(text) {
+            self.mark_current_handled();
+            return;
+        }
         let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let byte_len = utf16.len() * 2;
         unsafe {
@@ -112,6 +141,10 @@ impl ClipboardBridge {
 
     pub fn apply_remote_image_png(&self, png_data: &[u8]) {
         if png_data.len() > MAX_INLINE_IMAGE_BYTES {
+            return;
+        }
+        if !self.dedup.lock().unwrap().should_accept_and_mark_png(png_data) {
+            self.mark_current_handled();
             return;
         }
         let dib_bytes = png_to_dib_v3(png_data);
