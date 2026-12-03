@@ -945,4 +945,23 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertTrue(outgoing.isOutgoing)
         XCTAssertFalse(incoming.isOutgoing)
     }
+
+    func testPlacePeerCalibratesSlaveReturnEdgeAndMask() {
+        var grid = LayoutGridConfiguration.defaultConfig(localName: "SlaveMac", localPlatform: .macos)
+        // 连入初期默认按 preferredEdge: .right 放入右侧
+        grid.upsertPeerNode(deviceID: "host-1", name: "HostMac", platform: .macos, preferredEdge: .right)
+        XCTAssertEqual(grid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: .right)?.id, "host-1")
+        XCTAssertEqual(grid.exitEdgesMask(for: LayoutGridConfiguration.localNodeID, activeIDs: ["host-1"]), ScreenEdge.right.bitMask)
+
+        // 收到主机传入的真实 returnEdge = .left 后应将主机校准至本机左侧，并刷新局部出口掩码
+        grid.placePeer("host-1", name: "HostMac", platform: .macos, onEdgeOfLocal: .left)
+        XCTAssertEqual(grid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: .left)?.id, "host-1")
+        XCTAssertNil(grid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: .right))
+        XCTAssertEqual(grid.exitEdgesMask(for: LayoutGridConfiguration.localNodeID, activeIDs: ["host-1"]), ScreenEdge.left.bitMask)
+
+        // 若进一步对齐到上方（且原上方存在其他静态节点则自动交换），同样准确对齐
+        grid.placePeer("host-1", name: "HostMac", platform: .macos, onEdgeOfLocal: .top)
+        XCTAssertEqual(grid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: .top)?.id, "host-1")
+        XCTAssertEqual(grid.exitEdgesMask(for: LayoutGridConfiguration.localNodeID, activeIDs: ["host-1"]), ScreenEdge.top.bitMask)
+    }
 }

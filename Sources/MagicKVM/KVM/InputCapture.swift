@@ -67,7 +67,7 @@ public protocol InputCaptureDelegate: AnyObject {
     func inputCaptureDidTriggerEmergencyReturn()
     func inputCaptureDidTriggerScreenshot()
     func inputCapture(_ capture: InputCapture, didSendRemoteHID message: WireMessage)
-    func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, isNearEdge: Bool)
+    func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, nearPoint: CGPoint, isNearEdge: Bool)
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
     func inputCaptureDidObserveLocalClipboardActivity()
 }
@@ -256,6 +256,7 @@ public final class InputCapture: @unchecked Sendable {
     private var _didTriggerDragInspect: Bool = false
     private var _pendingCopyShortcut: Bool = false
     private var _pendingDragPoint: CGPoint = .zero
+    private var _localDragStartPoint: CGPoint?
     private var _hasSlaveExitShield: Bool = false
     private var _slaveShieldPoint: CGPoint = .zero
     private var _slaveShieldWarpOrigin: CGPoint = .zero
@@ -967,15 +968,24 @@ public final class InputCapture: @unchecked Sendable {
             }
             return Unmanaged.passUnretained(event)
 
+        case .leftMouseDown:
+            if !snipActive && dropEnabled {
+                let loc = event.location
+                stateLock.withLock {
+                    _localDragStartPoint = loc
+                }
+            }
+            return Unmanaged.passUnretained(event)
+
         case .leftMouseDragged:
             if !snipActive && dropEnabled && edgesMask != 0 {
                 let loc = event.location
-                let unionBounds = displayGeometry.unionDisplayBounds
                 var nearAnyActiveEdge = false
                 for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
+                    let bounds = displayGeometry.edgeBounds(for: edge)
                     if ScreenGeometry.isNearEdge(
                         point: loc,
-                        bounds: unionBounds,
+                        bounds: bounds,
                         edge: edge,
                         threshold: Self.edgeHideThreshold
                     ) {
@@ -984,7 +994,8 @@ public final class InputCapture: @unchecked Sendable {
                     }
                 }
                 let shouldSchedule = stateLock.withLock { () -> Bool in
-                    guard nearAnyActiveEdge || _hasActiveDropPanel else {
+                    let movedEnough = _localDragStartPoint.map { hypot(loc.x - $0.x, loc.y - $0.y) >= 16.0 } ?? true
+                    guard _hasActiveDropPanel || (nearAnyActiveEdge && movedEnough) else {
                         return false
                     }
                     _pendingDragPoint = loc
@@ -1006,6 +1017,7 @@ public final class InputCapture: @unchecked Sendable {
         case .leftMouseUp:
             if dropEnabled {
                 let needsReset = stateLock.withLock { () -> Bool in
+                    _localDragStartPoint = nil
                     guard _hasActiveDropPanel || _didTriggerDragInspect else {
                         return false
                     }
@@ -1347,9 +1359,9 @@ public final class InputCapture: @unchecked Sendable {
 
         guard isDraggingLocalFiles else { return }
 
-        let bounds = displayGeometry.unionDisplayBounds
         let edgesMask = activeLocalEdgesMask
         if let active = activeDropEdge {
+            let bounds = displayGeometry.edgeBounds(for: active)
             if (edgesMask & active.bitMask) == 0 || !ScreenGeometry.isNearEdge(
                 point: point,
                 bounds: bounds,
@@ -1357,10 +1369,13 @@ public final class InputCapture: @unchecked Sendable {
                 threshold: Self.edgeHideThreshold
             ) {
                 activeDropEdge = nil
-                delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, isNearEdge: false)
+                delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, nearPoint: point, isNearEdge: false)
+            } else {
+                delegate?.inputCapture(self, didUpdateEdgeDragHover: active, nearPoint: point, isNearEdge: true)
             }
         } else {
             for candidateEdge in ScreenEdge.allCases where (edgesMask & candidateEdge.bitMask) != 0 {
+                let bounds = displayGeometry.edgeBounds(for: candidateEdge)
                 if ScreenGeometry.isNearEdge(
                     point: point,
                     bounds: bounds,
@@ -1368,7 +1383,7 @@ public final class InputCapture: @unchecked Sendable {
                     threshold: Self.edgeShowThreshold
                 ) {
                     activeDropEdge = candidateEdge
-                    delegate?.inputCapture(self, didUpdateEdgeDragHover: candidateEdge, isNearEdge: true)
+                    delegate?.inputCapture(self, didUpdateEdgeDragHover: candidateEdge, nearPoint: point, isNearEdge: true)
                     break
                 }
             }
@@ -1379,13 +1394,14 @@ public final class InputCapture: @unchecked Sendable {
     private func resetDragState() {
         isDraggingLocalFiles = false
         stateLock.withLock {
+            _localDragStartPoint = nil
             _hasActiveDropPanel = false
             _isDragInspectScheduled = false
             _didTriggerDragInspect = false
         }
         if activeDropEdge != nil {
             activeDropEdge = nil
-            delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, isNearEdge: false)
+            delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, nearPoint: .zero, isNearEdge: false)
         }
     }
 }

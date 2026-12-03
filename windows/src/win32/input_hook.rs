@@ -39,7 +39,7 @@ pub trait InputCaptureObserver: Send + Sync {
     fn on_cross_to_remote(&self, normalized_offset: f64);
     fn on_emergency_return(&self);
     fn on_remote_hid(&self, msg: WireMessage);
-    fn on_edge_drag_hover(&self, near_edge: bool);
+    fn on_edge_drag_hover(&self, edge: ScreenEdge, cursor_x: i32, cursor_y: i32, near_edge: bool);
     fn on_end_file_drag(&self);
 }
 
@@ -97,6 +97,9 @@ pub struct InputCapture {
     has_last_local: AtomicBool,
     remote_button_mask: AtomicU8,
     left_dragging_local: AtomicBool,
+    drag_start_x: AtomicI32,
+    drag_start_y: AtomicI32,
+    has_drag_start: AtomicBool,
     drop_panel_showing: AtomicBool,
     hook_thread_id: AtomicU32,
     click_tracker: Mutex<ClickTracker>,
@@ -124,6 +127,9 @@ impl InputCapture {
             has_last_local: AtomicBool::new(false),
             remote_button_mask: AtomicU8::new(0),
             left_dragging_local: AtomicBool::new(false),
+            drag_start_x: AtomicI32::new(0),
+            drag_start_y: AtomicI32::new(0),
+            has_drag_start: AtomicBool::new(false),
             drop_panel_showing: AtomicBool::new(false),
             hook_thread_id: AtomicU32::new(0),
             click_tracker: Mutex::new(ClickTracker::new()),
@@ -237,8 +243,10 @@ impl InputCapture {
 
     fn reset_drag_state(&self) {
         self.left_dragging_local.store(false, Ordering::SeqCst);
+        self.has_drag_start.store(false, Ordering::SeqCst);
         if self.drop_panel_showing.swap(false, Ordering::SeqCst) {
-            self.observer.on_edge_drag_hover(false);
+            let edge = u8_to_edge(self.edge_towards_peer.load(Ordering::SeqCst));
+            self.observer.on_edge_drag_hover(edge, 0, 0, false);
         }
     }
 
@@ -399,10 +407,14 @@ impl InputCapture {
         match msg_type {
             WM_LBUTTONDOWN => {
                 self.left_dragging_local.store(true, Ordering::SeqCst);
+                self.drag_start_x.store(info.pt.x, Ordering::SeqCst);
+                self.drag_start_y.store(info.pt.y, Ordering::SeqCst);
+                self.has_drag_start.store(true, Ordering::SeqCst);
                 false
             }
             WM_LBUTTONUP => {
                 self.has_last_local.store(false, Ordering::SeqCst);
+                self.has_drag_start.store(false, Ordering::SeqCst);
                 if self.left_dragging_local.swap(false, Ordering::SeqCst)
                     || self.drop_panel_showing.load(Ordering::SeqCst)
                 {
@@ -430,14 +442,25 @@ impl InputCapture {
                     // 拖动靠近跨屏边缘时唤出 EdgeDropWindow
                     if self.is_edge_drop_enabled.load(Ordering::SeqCst) {
                         let showing = self.drop_panel_showing.load(Ordering::SeqCst);
+                        let moved_enough = if self.has_drag_start.load(Ordering::SeqCst) {
+                            let sx = self.drag_start_x.load(Ordering::SeqCst) as f64;
+                            let sy = self.drag_start_y.load(Ordering::SeqCst) as f64;
+                            ((x as f64 - sx).hypot(y as f64 - sy)) >= 16.0
+                        } else {
+                            true
+                        };
                         if !showing {
-                            if is_near_edge(x as f64, y as f64, bounds, active_edge, EDGE_SHOW_THRESHOLD) {
+                            if moved_enough
+                                && is_near_edge(x as f64, y as f64, bounds, active_edge, EDGE_SHOW_THRESHOLD)
+                            {
                                 self.drop_panel_showing.store(true, Ordering::SeqCst);
-                                self.observer.on_edge_drag_hover(true);
+                                self.observer.on_edge_drag_hover(active_edge, x, y, true);
                             }
                         } else if !is_near_edge(x as f64, y as f64, bounds, active_edge, EDGE_HIDE_THRESHOLD) {
                             self.drop_panel_showing.store(false, Ordering::SeqCst);
-                            self.observer.on_edge_drag_hover(false);
+                            self.observer.on_edge_drag_hover(active_edge, x, y, false);
+                        } else {
+                            self.observer.on_edge_drag_hover(active_edge, x, y, true);
                         }
                     }
                     return false;

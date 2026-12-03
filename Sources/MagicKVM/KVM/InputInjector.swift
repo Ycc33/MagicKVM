@@ -15,6 +15,8 @@ public protocol InputInjectorDelegate: AnyObject {
     )
     func inputInjectorDidObserveRemoteCopyActivity()
     func inputInjectorDidTriggerScreenshot()
+    func inputInjector(_ injector: InputInjector, didUpdateRemoteDragPoint point: CGPoint, exitEdgesMask: UInt8)
+    func inputInjectorDidEndRemoteDrag(_ injector: InputInjector)
 }
 
 /// 在被控端独立 .userInteractive 队列上高速还原远端键鼠事件：
@@ -76,6 +78,12 @@ public final class InputInjector: @unchecked Sendable {
     private var pendingDY: Double = 0
     private var isMoveScheduled: Bool = false
 
+    // 远端拖拽边缘投送通知合并器
+    private let remoteDragLock = NSLock()
+    private var _pendingRemoteDragPoint: CGPoint = .zero
+    private var _pendingRemoteExitMask: UInt8 = 0
+    private var _isRemoteDragScheduled: Bool = false
+
     // 以下状态仅在 queue 上读写
     private var returnEdge: ScreenEdge = .left
     private var exitEdgesMask: UInt8 = ScreenEdge.left.bitMask
@@ -85,6 +93,8 @@ public final class InputInjector: @unchecked Sendable {
     private var pressedKeys: Set<UInt16> = []
     private var pressedModifiers: Set<UInt16> = []
     private var mouseEventNumber: Int64 = 0
+    private var dragStartPoint: CGPoint?
+    private var didNotifyRemoteDragActive: Bool = false
 
     private let displayGeometry: DisplayGeometry
     private let eventSource: CGEventSource?
@@ -112,6 +122,8 @@ public final class InputInjector: @unchecked Sendable {
         }
 
         queue.async { [self] in
+            self.dragStartPoint = nil
+            self.didNotifyRemoteDragActive = false
             self.returnEdge = returnEdge
             self.exitEdgesMask = (exitEdgesMask ?? returnEdge.bitMask) | returnEdge.bitMask
             self.isMultiProtocol = isMultiProtocol
@@ -159,6 +171,16 @@ public final class InputInjector: @unchecked Sendable {
         let parkCb = onDidEndSessionParkCursor
         queue.async { [self] in
             self.releaseAllHeldInputsOnQueue()
+            self.dragStartPoint = nil
+            if self.didNotifyRemoteDragActive {
+                self.didNotifyRemoteDragActive = false
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    MainActor.assumeIsolated {
+                        self.delegate?.inputInjectorDidEndRemoteDrag(self)
+                    }
+                }
+            }
             guard parkCursor && wasReceiving else { return }
             let prevPoint = self.cursorPoint
             let hidePoint = ScreenGeometry.safeSlaveHidePoint(
@@ -360,9 +382,82 @@ public final class InputInjector: @unchecked Sendable {
             }
             post(ev)
         }
+
+        if pressedButtons.contains(0), !snipActive {
+            let movedEnough = dragStartPoint.map {
+                hypot(cursorPoint.x - $0.x, cursorPoint.y - $0.y) >= 16.0
+            } ?? true
+            if movedEnough {
+                let nearEdge = didNotifyRemoteDragActive || ScreenEdge.allCases.contains { edge in
+                    (exitEdgesMask & edge.bitMask) != 0 && ScreenGeometry.isNearEdge(
+                        point: cursorPoint,
+                        bounds: displayGeometry.edgeBounds(for: edge),
+                        edge: edge,
+                        threshold: InputCapture.edgeHideThreshold
+                    )
+                }
+                if nearEdge {
+                    didNotifyRemoteDragActive = true
+                    let pt = cursorPoint
+                    let mask = exitEdgesMask
+                    let shouldDispatch = remoteDragLock.withLock { () -> Bool in
+                        _pendingRemoteDragPoint = pt
+                        _pendingRemoteExitMask = mask
+                        if _isRemoteDragScheduled {
+                            return false
+                        }
+                        _isRemoteDragScheduled = true
+                        return true
+                    }
+                    if shouldDispatch {
+                        Task { @MainActor [weak self] in
+                            self?.drainPendingRemoteDragUpdate()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func drainPendingRemoteDragUpdate() {
+        let (pt, mask) = remoteDragLock.withLock { () -> (CGPoint, UInt8) in
+            _isRemoteDragScheduled = false
+            return (_pendingRemoteDragPoint, _pendingRemoteExitMask)
+        }
+        guard isReceivingRemoteControl else { return }
+        delegate?.inputInjector(self, didUpdateRemoteDragPoint: pt, exitEdgesMask: mask)
+    }
+
+    /// 边缘投送面板刚在当前光标下方弹出时补发一次原地拖拽帧，使 Finder CoreDrag 立即命中 draggingEntered
+    public func nudgeActiveDragAfterPanelShown() {
+        queue.async { [self] in
+            guard self.stateLock.withLock({ self._isReceivingRemoteControl }),
+                  self.pressedButtons.contains(0) else { return }
+            if let ev = CGEvent(
+                mouseEventSource: self.eventSource,
+                mouseType: .leftMouseDragged,
+                mouseCursorPosition: self.cursorPoint,
+                mouseButton: .left
+            ) {
+                ev.setDoubleValueField(.mouseEventDeltaX, value: 0)
+                ev.setDoubleValueField(.mouseEventDeltaY, value: 0)
+                if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27,
+                   self.mouseEventNumber > 0
+                {
+                    ev.setIntegerValueField(.mouseEventNumber, value: self.mouseEventNumber)
+                    ev.setIntegerValueField(.mouseEventClickState, value: 1)
+                }
+                self.post(ev)
+            }
+        }
     }
 
     private func handleMouseButtonOnQueue(button: UInt8, isDown: Bool, clickCount: Int64, flags: UInt64) {
+        if button == 0 && isDown {
+            dragStartPoint = cursorPoint
+            didNotifyRemoteDragActive = false
+        }
         if isDown {
             pressedButtons.insert(button)
         } else {
@@ -407,6 +502,14 @@ public final class InputInjector: @unchecked Sendable {
             post(ev)
         }
         if button == 0 && !isDown {
+            dragStartPoint = nil
+            if didNotifyRemoteDragActive {
+                didNotifyRemoteDragActive = false
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.delegate?.inputInjectorDidEndRemoteDrag(self)
+                }
+            }
             Task { @MainActor [weak self] in
                 self?.delegate?.inputInjectorDidObserveRemoteCopyActivity()
             }

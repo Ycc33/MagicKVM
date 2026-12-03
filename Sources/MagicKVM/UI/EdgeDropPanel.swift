@@ -10,10 +10,13 @@ public protocol EdgeDropPanelDelegate: AnyObject {
 @MainActor
 public final class EdgeDropPanel: NSPanel {
     public weak var dropDelegate: EdgeDropPanelDelegate?
+    public private(set) var isDragHovering: Bool = false
 
     private let dropView = EdgeDropTargetView()
     private var currentEdge: ScreenEdge = .right
     private var targetDeviceName: String = "对端 Mac"
+    private var pendingHideAfterDrag: Bool = false
+    private var currentQuartzFrame: CGRect = .zero
 
     public init() {
         super.init(
@@ -29,6 +32,16 @@ public final class EdgeDropPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         hidesOnDeactivate = false
 
+        dropView.onHoverChanged = { [weak self] hovering in
+            guard let self else { return }
+            self.isDragHovering = hovering
+            if !hovering && self.pendingHideAfterDrag {
+                self.hidePanel()
+            }
+        }
+        dropView.onDragSessionEnded = { [weak self] in
+            self?.hidePanel()
+        }
         dropView.onDropURLs = { [weak self] urls in
             guard let self else { return }
             self.hidePanel()
@@ -39,13 +52,32 @@ public final class EdgeDropPanel: NSPanel {
 
     public func showPanel(
         on edge: ScreenEdge,
+        nearQuartzPoint cursorPoint: CGPoint? = nil,
         displayGeometry: DisplayGeometry,
         targetDeviceName: String
     ) {
+        self.pendingHideAfterDrag = false
+        if isVisible && currentEdge == edge {
+            if let cursorPoint {
+                if currentQuartzFrame.insetBy(dx: -24, dy: -24).contains(cursorPoint) {
+                    if self.targetDeviceName != targetDeviceName {
+                        self.targetDeviceName = targetDeviceName
+                        dropView.configure(edge: edge, targetDeviceName: targetDeviceName, isHovered: isDragHovering)
+                    }
+                    orderFrontRegardless()
+                    return
+                }
+            } else {
+                orderFrontRegardless()
+                return
+            }
+        }
+
         self.currentEdge = edge
         self.targetDeviceName = targetDeviceName
+        self.isDragHovering = false
 
-        let quartzScreen = displayGeometry.mainDisplayBounds
+        let quartzScreen = displayGeometry.edgeBounds(for: edge)
         let margin: CGFloat = 6
         let quartzFrame: CGRect
 
@@ -53,26 +85,35 @@ public final class EdgeDropPanel: NSPanel {
         case .left:
             let w: CGFloat = 96
             let h: CGFloat = min(360, quartzScreen.height * 0.5)
+            let rawY = (cursorPoint?.y ?? quartzScreen.midY) - h / 2
+            let minY = quartzScreen.minY + margin
+            let maxY = max(minY, quartzScreen.maxY - h - margin)
             quartzFrame = CGRect(
                 x: quartzScreen.minX + margin,
-                y: quartzScreen.midY - h / 2,
+                y: min(max(rawY, minY), maxY),
                 width: w,
                 height: h
             )
         case .right:
             let w: CGFloat = 96
             let h: CGFloat = min(360, quartzScreen.height * 0.5)
+            let rawY = (cursorPoint?.y ?? quartzScreen.midY) - h / 2
+            let minY = quartzScreen.minY + margin
+            let maxY = max(minY, quartzScreen.maxY - h - margin)
             quartzFrame = CGRect(
                 x: quartzScreen.maxX - w - margin,
-                y: quartzScreen.midY - h / 2,
+                y: min(max(rawY, minY), maxY),
                 width: w,
                 height: h
             )
         case .top:
             let w: CGFloat = min(400, quartzScreen.width * 0.45)
             let h: CGFloat = 84
+            let rawX = (cursorPoint?.x ?? quartzScreen.midX) - w / 2
+            let minX = quartzScreen.minX + margin
+            let maxX = max(minX, quartzScreen.maxX - w - margin)
             quartzFrame = CGRect(
-                x: quartzScreen.midX - w / 2,
+                x: min(max(rawX, minX), maxX),
                 y: quartzScreen.minY + margin,
                 width: w,
                 height: h
@@ -80,21 +121,36 @@ public final class EdgeDropPanel: NSPanel {
         case .bottom:
             let w: CGFloat = min(400, quartzScreen.width * 0.45)
             let h: CGFloat = 84
+            let rawX = (cursorPoint?.x ?? quartzScreen.midX) - w / 2
+            let minX = quartzScreen.minX + margin
+            let maxX = max(minX, quartzScreen.maxX - w - margin)
             quartzFrame = CGRect(
-                x: quartzScreen.midX - w / 2,
+                x: min(max(rawX, minX), maxX),
                 y: quartzScreen.maxY - h - margin,
                 width: w,
                 height: h
             )
         }
 
+        self.currentQuartzFrame = quartzFrame
         let appKitFrame = displayGeometry.quartzToAppKitRect(quartzFrame)
         setFrame(appKitFrame, display: true)
         dropView.configure(edge: edge, targetDeviceName: targetDeviceName, isHovered: false)
         orderFrontRegardless()
     }
 
+    /// 松手瞬间若鼠标正悬停于投送条内，延迟到系统原生 CoreDrag 完成投递后再隐藏，避免抢先 orderOut 导致投递被取消
+    public func hidePanelIfNotHovered() {
+        if isDragHovering {
+            pendingHideAfterDrag = true
+            return
+        }
+        hidePanel()
+    }
+
     public func hidePanel() {
+        isDragHovering = false
+        pendingHideAfterDrag = false
         dropView.configure(edge: currentEdge, targetDeviceName: targetDeviceName, isHovered: false)
         orderOut(nil)
     }
@@ -102,6 +158,8 @@ public final class EdgeDropPanel: NSPanel {
 
 private final class EdgeDropTargetView: NSView {
     var onDropURLs: (([URL]) -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    var onDragSessionEnded: (() -> Void)?
 
     private let effectView = NSVisualEffectView()
     private let borderLayer = CAShapeLayer()
@@ -197,8 +255,12 @@ private final class EdgeDropTargetView: NSView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         let urls = extractFileURLs(from: sender.draggingPasteboard)
-        guard !urls.isEmpty else { return [] }
+        guard !urls.isEmpty else {
+            onHoverChanged?(false)
+            return []
+        }
         configure(edge: edge, targetDeviceName: targetName, isHovered: true)
+        onHoverChanged?(true)
         return .copy
     }
 
@@ -209,14 +271,22 @@ private final class EdgeDropTargetView: NSView {
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        onHoverChanged?(false)
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let urls = extractFileURLs(from: sender.draggingPasteboard)
         configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        onHoverChanged?(false)
         guard !urls.isEmpty else { return false }
         onDropURLs?(urls)
         return true
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        onHoverChanged?(false)
+        onDragSessionEnded?()
     }
 
     private func extractFileURLs(from pb: NSPasteboard) -> [URL] {

@@ -182,6 +182,7 @@ public final class AppCoordinator: ObservableObject {
         didSet {
             persistLayoutGrid()
             syncInputCaptureLocalEdges()
+            syncPeerEdgeConfigsToConnectedPeers()
         }
     }
     @Published public var selectedTransferTargetPeerID: String?
@@ -291,7 +292,13 @@ public final class AppCoordinator: ObservableObject {
     private var hasPromptedAccessibilityOnRemoteRequest = false
     private var activeControlledPeerID: String?
     private var activeControllerPeerID: String?
+    private var activeIncomingReturnEdge: ScreenEdge?
+    private var lastIncomingPeerByEdge: [ScreenEdge: String] = [:]
+    private var lastSentEdgeConfigByPeer: [String: ScreenEdge] = [:]
     private var edgeDropTargetPeerID: String?
+    private var remoteDragLastChangeCount: Int = -1
+    private var isRemoteDraggingFiles: Bool = false
+    private var activeRemoteDropEdge: ScreenEdge?
 
     private enum Keys {
         static let edgeTowardsPeer = "MagicKVM.edgeTowardsPeer"
@@ -878,7 +885,9 @@ public final class AppCoordinator: ObservableObject {
         }
         if case .controlledByPeer = kvmRole {
             activeControllerPeerID = nil
+            activeIncomingReturnEdge = nil
             setFastControllerPeerID(nil)
+            resetRemoteDragState()
             inputCapture.setBeingControlledByRemote(false)
             inputInjector.endRemoteSession()
         }
@@ -893,14 +902,43 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func peerForEdge(_ edge: ScreenEdge) -> ConnectedPeerInfo? {
+        if activeIncomingReturnEdge == edge,
+           let controllerID = activeControllerPeerID,
+           let matched = connectedPeers.first(where: { $0.deviceID == controllerID }) {
+            return matched
+        }
         if let node = layoutGrid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: edge),
            let matched = connectedPeers.first(where: { $0.deviceID == node.id }) {
+            return matched
+        }
+        if let mappedID = lastIncomingPeerByEdge[edge],
+           let matched = connectedPeers.first(where: { $0.deviceID == mappedID }) {
             return matched
         }
         if edge == edgeTowardsPeer, connectedPeers.count == 1 {
             return connectedPeers.first
         }
         return nil
+    }
+
+    private func syncPeerEdgeConfigsToConnectedPeers() {
+        guard !isApplyingRemoteEdgeSync, !connectedPeers.isEmpty else { return }
+        let activeIDs = connectedIDSet()
+        lastSentEdgeConfigByPeer = lastSentEdgeConfigByPeer.filter { activeIDs.contains($0.key) }
+
+        for edge in ScreenEdge.allCases {
+            if let peer = peerForEdge(edge) {
+                if lastSentEdgeConfigByPeer[peer.deviceID] != edge {
+                    lastSentEdgeConfigByPeer[peer.deviceID] = edge
+                    networkManager.send(.peerEdgeConfig(edgeTowardsPeer: edge), to: peer.deviceID)
+                }
+            }
+        }
+    }
+
+    private func resetRemoteDragState() {
+        isRemoteDraggingFiles = false
+        activeRemoteDropEdge = nil
     }
 
     private func syncInputCaptureLocalEdges() {
@@ -1014,6 +1052,10 @@ public final class AppCoordinator: ObservableObject {
         edgeDropPanel.hidePanel()
         activeControlledPeerID = nil
         activeControllerPeerID = nil
+        activeIncomingReturnEdge = nil
+        lastIncomingPeerByEdge.removeAll()
+        lastSentEdgeConfigByPeer.removeAll()
+        resetRemoteDragState()
         fastRoutingState.resetAllControlState()
         networkManager.setActiveHIDTargetPeerID(nil)
         screenshotManager.isConnectedToPeer = false
@@ -1093,9 +1135,10 @@ extension AppCoordinator: NetworkManagerDelegate {
                     } else {
                         self.syncInputCaptureLocalEdges()
                     }
-                    if peers.count == 1, let singleNew = newlyConnected.first, singleNew.isOutgoing {
-                        self.networkManager.send(.peerEdgeConfig(edgeTowardsPeer: self.edgeTowardsPeer), to: singleNew.deviceID)
+                    for newPeer in newlyConnected {
+                        self.lastSentEdgeConfigByPeer.removeValue(forKey: newPeer.deviceID)
                     }
+                    self.syncPeerEdgeConfigsToConnectedPeers()
                 } else {
                     self.syncInputCaptureLocalEdges()
                 }
@@ -1158,11 +1201,23 @@ extension AppCoordinator: NetworkManagerDelegate {
 
         switch message {
         case .peerEdgeConfig(let peerEdge):
+            let localEdge = peerEdge.opposite
+            lastIncomingPeerByEdge[localEdge] = peerID
+            isApplyingRemoteEdgeSync = true
+            var updatedGrid = layoutGrid
+            updatedGrid.placePeer(
+                peerID,
+                name: senderName,
+                platform: senderPeer?.platform ?? .macos,
+                onEdgeOfLocal: localEdge
+            )
+            layoutGrid = updatedGrid
             if connectedPeers.count <= 1 {
-                isApplyingRemoteEdgeSync = true
-                edgeTowardsPeer = peerEdge.opposite
-                isApplyingRemoteEdgeSync = false
+                edgeTowardsPeer = localEdge
+            } else {
+                syncInputCaptureLocalEdges()
             }
+            isApplyingRemoteEdgeSync = false
 
         case .enterRemote(let returnEdge, let normalizedPos):
             activateIncomingControlSession(
@@ -1203,7 +1258,10 @@ extension AppCoordinator: NetworkManagerDelegate {
                 kvmRole = .idle
             } else if case .controlledByPeer = kvmRole {
                 activeControllerPeerID = nil
+                activeIncomingReturnEdge = nil
                 setFastControllerPeerID(nil)
+                resetRemoteDragState()
+                edgeDropPanel.hidePanelIfNotHovered()
                 inputCapture.setBeingControlledByRemote(false)
                 inputInjector.endRemoteSession()
                 kvmRole = .idle
@@ -1259,7 +1317,10 @@ extension AppCoordinator: NetworkManagerDelegate {
                 kvmRole = .idle
             } else if case .controlledByPeer = kvmRole {
                 activeControllerPeerID = nil
+                activeIncomingReturnEdge = nil
                 setFastControllerPeerID(nil)
+                resetRemoteDragState()
+                edgeDropPanel.hidePanelIfNotHovered()
                 inputCapture.setBeingControlledByRemote(false)
                 inputInjector.endRemoteSession()
                 kvmRole = .idle
@@ -1336,10 +1397,31 @@ extension AppCoordinator: NetworkManagerDelegate {
         activeControlledPeerID = nil
         fastRoutingState.setActiveControlledPeerID(nil)
         activeControllerPeerID = peerID
+        activeIncomingReturnEdge = returnEdge
+        lastIncomingPeerByEdge[returnEdge] = peerID
         setFastControllerPeerID(peerID)
         networkManager.setActiveHIDTargetPeerID(nil)
         inputCapture.setControllingRemote(false)
         edgeDropPanel.hidePanel()
+        resetRemoteDragState()
+
+        if layoutGrid.neighbor(of: LayoutGridConfiguration.localNodeID, towards: returnEdge)?.id != peerID {
+            isApplyingRemoteEdgeSync = true
+            var updatedGrid = layoutGrid
+            updatedGrid.placePeer(
+                peerID,
+                name: senderName,
+                platform: senderPeer?.platform ?? .macos,
+                onEdgeOfLocal: returnEdge
+            )
+            layoutGrid = updatedGrid
+            if connectedPeers.count <= 1 {
+                edgeTowardsPeer = returnEdge
+            } else {
+                syncInputCaptureLocalEdges()
+            }
+            isApplyingRemoteEdgeSync = false
+        }
         if !didFastStart {
             inputInjector.remotePlatform = senderPeer?.platform ?? .macos
             inputCapture.setBeingControlledByRemote(true)
@@ -1432,11 +1514,12 @@ extension AppCoordinator: InputCaptureDelegate {
         networkManager.sendActiveHID(message)
     }
 
-    public func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, isNearEdge: Bool) {
+    public func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, nearPoint: CGPoint, isNearEdge: Bool) {
         if isNearEdge, let edge, let target = peerForEdge(edge) {
             edgeDropTargetPeerID = target.deviceID
             edgeDropPanel.showPanel(
                 on: edge,
+                nearQuartzPoint: nearPoint,
                 displayGeometry: displayGeometry,
                 targetDeviceName: target.deviceName
             )
@@ -1447,7 +1530,7 @@ extension AppCoordinator: InputCaptureDelegate {
     }
 
     public func inputCaptureDidEndFileDrag(_ capture: InputCapture) {
-        edgeDropPanel.hidePanel()
+        edgeDropPanel.hidePanelIfNotHovered()
     }
 
     public func inputCaptureDidObserveLocalClipboardActivity() {
@@ -1468,7 +1551,10 @@ extension AppCoordinator: InputInjectorDelegate {
     ) {
         let controllerID = activeControllerPeerID ?? connectedPeers.first?.deviceID
         activeControllerPeerID = nil
+        activeIncomingReturnEdge = nil
         setFastControllerPeerID(nil)
+        resetRemoteDragState()
+        edgeDropPanel.hidePanelIfNotHovered()
         inputCapture.setBeingControlledByRemote(false)
         inputCapture.showSlaveExitCursorShield(from: previousCursorPoint, at: parkedHidePoint)
         kvmRole = .idle
@@ -1488,6 +1574,85 @@ extension AppCoordinator: InputInjectorDelegate {
 
     public func inputInjectorDidTriggerScreenshot() {
         beginScreenshotCapture()
+    }
+
+    public func inputInjector(_ injector: InputInjector, didUpdateRemoteDragPoint point: CGPoint, exitEdgesMask: UInt8) {
+        guard isEdgeDropEnabled, !connectedPeers.isEmpty else { return }
+
+        let dragPasteboard = NSPasteboard(name: .drag)
+        let currentCount = dragPasteboard.changeCount
+        if currentCount != remoteDragLastChangeCount {
+            remoteDragLastChangeCount = currentCount
+            let urls = dragPasteboard.readObjects(
+                forClasses: [NSURL.self],
+                options: [.urlReadingFileURLsOnly: true]
+            ) as? [URL]
+            isRemoteDraggingFiles = !(urls?.isEmpty ?? true)
+        }
+        guard isRemoteDraggingFiles else { return }
+
+        let effectiveMask = exitEdgesMask | (activeIncomingReturnEdge?.bitMask ?? 0)
+        if let activeEdge = activeRemoteDropEdge {
+            let bounds = displayGeometry.edgeBounds(for: activeEdge)
+            if (effectiveMask & activeEdge.bitMask) == 0 || !ScreenGeometry.isNearEdge(
+                point: point,
+                bounds: bounds,
+                edge: activeEdge,
+                threshold: InputCapture.edgeHideThreshold
+            ) {
+                activeRemoteDropEdge = nil
+                edgeDropTargetPeerID = nil
+                edgeDropPanel.hidePanel()
+            } else if let target = peerForEdge(activeEdge) {
+                edgeDropTargetPeerID = target.deviceID
+                let wasVisible = edgeDropPanel.isVisible
+                edgeDropPanel.showPanel(
+                    on: activeEdge,
+                    nearQuartzPoint: point,
+                    displayGeometry: displayGeometry,
+                    targetDeviceName: target.deviceName
+                )
+                if !wasVisible {
+                    inputInjector.nudgeActiveDragAfterPanelShown()
+                }
+            }
+            return
+        }
+
+        // 优先匹配返回主控端的边缘，再按顺位扫描其他连通出口边缘
+        var candidates: [ScreenEdge] = []
+        if let retEdge = activeIncomingReturnEdge {
+            candidates.append(retEdge)
+        }
+        for edge in ScreenEdge.allCases where edge != activeIncomingReturnEdge {
+            candidates.append(edge)
+        }
+
+        for candidateEdge in candidates where (effectiveMask & candidateEdge.bitMask) != 0 {
+            let bounds = displayGeometry.edgeBounds(for: candidateEdge)
+            if ScreenGeometry.isNearEdge(
+                point: point,
+                bounds: bounds,
+                edge: candidateEdge,
+                threshold: InputCapture.edgeShowThreshold
+            ), let target = peerForEdge(candidateEdge) {
+                activeRemoteDropEdge = candidateEdge
+                edgeDropTargetPeerID = target.deviceID
+                edgeDropPanel.showPanel(
+                    on: candidateEdge,
+                    nearQuartzPoint: point,
+                    displayGeometry: displayGeometry,
+                    targetDeviceName: target.deviceName
+                )
+                inputInjector.nudgeActiveDragAfterPanelShown()
+                break
+            }
+        }
+    }
+
+    public func inputInjectorDidEndRemoteDrag(_ injector: InputInjector) {
+        resetRemoteDragState()
+        edgeDropPanel.hidePanelIfNotHovered()
     }
 }
 

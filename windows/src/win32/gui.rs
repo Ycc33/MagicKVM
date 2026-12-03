@@ -49,8 +49,9 @@ use crate::transfer::{TransferDirection, TransferStatus};
 use crate::win32::display;
 use crate::win32::drop_overlay::EdgeDropOverlay;
 use crate::win32::{
-    snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW,
-    WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED, WM_APP_TRIGGER_SNIP,
+    snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_EDGE_DROP_FORCE_HIDE,
+    WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW, WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED,
+    WM_APP_TRIGGER_SNIP,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 200;
@@ -486,15 +487,22 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_EDGE_DROP_SHOW => {
             if let Some(cell) = GUI_STATE.get() {
                 if let Some(st) = cell.lock().unwrap().as_ref() {
-                    let snap = st.coord.snapshot();
-                    if let NetworkSessionState::Connected { remote_name, .. } = snap.session_state {
-                        st.overlay.show(snap.edge_towards_peer, &st.coord.display, &remote_name);
+                    if let Some((edge, cursor_pos, remote_name)) = st.coord.edge_drop_context() {
+                        st.overlay.show(edge, cursor_pos, &st.coord.display, &remote_name);
                     }
                 }
             }
             0
         }
         WM_APP_EDGE_DROP_HIDE => {
+            if let Some(cell) = GUI_STATE.get() {
+                if let Some(st) = cell.lock().unwrap().as_ref() {
+                    st.overlay.hide_if_not_hovered();
+                }
+            }
+            0
+        }
+        WM_APP_EDGE_DROP_FORCE_HIDE => {
             if let Some(cell) = GUI_STATE.get() {
                 if let Some(st) = cell.lock().unwrap().as_ref() {
                     st.overlay.hide();

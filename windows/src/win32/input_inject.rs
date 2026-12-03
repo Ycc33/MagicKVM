@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -8,17 +10,22 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::crypto::PeerPlatform;
 use crate::keymap::mac_keycode_to_win_vk;
-use crate::protocol::{check_edge_crossing, entry_point, ScreenEdge, WireMessage};
+use crate::protocol::{check_edge_crossing, entry_point, is_near_edge, ScreenEdge, WireMessage};
 use crate::win32::display::DisplayGeometry;
 
 pub const INJECTED_EVENT_MAGIC: usize = 0x4D4B564D;
+const EDGE_SHOW_THRESHOLD: f64 = 96.0;
+const EDGE_HIDE_THRESHOLD: f64 = 160.0;
 
 pub trait InputInjectorObserver: Send + Sync {
     fn on_cross_return_edge(&self, normalized_offset: f64, parked: Option<(i32, i32)>);
     fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64, parked: Option<(i32, i32)>);
+    fn on_remote_edge_drag_hover(&self, edge: ScreenEdge, cursor_x: i32, cursor_y: i32, near_edge: bool);
+    fn on_remote_end_file_drag(&self);
 }
 
 struct InjectorState {
@@ -34,11 +41,15 @@ struct InjectorState {
     wheel_rem_y: f64,
     pressed_buttons: HashSet<u8>,
     pressed_vks: HashSet<(u16, bool)>,
+    drag_origin: Option<(f64, f64)>,
+    drop_panel_showing: bool,
+    active_drop_edge: Option<ScreenEdge>,
 }
 
 pub struct InputInjector {
     display: Arc<DisplayGeometry>,
     observer: Arc<dyn InputInjectorObserver>,
+    edge_drop_enabled: AtomicBool,
     state: Mutex<InjectorState>,
 }
 
@@ -47,6 +58,7 @@ impl InputInjector {
         Self {
             display,
             observer,
+            edge_drop_enabled: AtomicBool::new(true),
             state: Mutex::new(InjectorState {
                 is_receiving: false,
                 remote_platform: PeerPlatform::Macos,
@@ -60,7 +72,25 @@ impl InputInjector {
                 wheel_rem_y: 0.0,
                 pressed_buttons: HashSet::new(),
                 pressed_vks: HashSet::new(),
+                drag_origin: None,
+                drop_panel_showing: false,
+                active_drop_edge: None,
             }),
+        }
+    }
+
+    pub fn set_edge_drop_enabled(&self, enabled: bool) {
+        self.edge_drop_enabled.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            let was_showing = {
+                let mut st = self.state.lock().unwrap();
+                st.drag_origin = None;
+                st.active_drop_edge = None;
+                std::mem::replace(&mut st.drop_panel_showing, false)
+            };
+            if was_showing {
+                self.observer.on_remote_end_file_drag();
+            }
         }
     }
 
@@ -111,6 +141,9 @@ impl InputInjector {
             st.cursor_y = cy;
             st.wheel_rem_x = 0.0;
             st.wheel_rem_y = 0.0;
+            st.drag_origin = None;
+            st.drop_panel_showing = false;
+            st.active_drop_edge = None;
         }
 
         let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
@@ -118,15 +151,21 @@ impl InputInjector {
     }
 
     pub fn end_remote_session(&self) -> Option<(i32, i32)> {
-        let (was_receiving, cx, cy, btns, vks) = {
+        let (was_receiving, cx, cy, btns, vks, was_drop_showing) = {
             let mut st = self.state.lock().unwrap();
             let was = st.is_receiving;
             st.is_receiving = false;
+            st.drag_origin = None;
+            st.active_drop_edge = None;
+            let drop_was = std::mem::replace(&mut st.drop_panel_showing, false);
             let btns: Vec<u8> = st.pressed_buttons.drain().collect();
             let vks: Vec<(u16, bool)> = st.pressed_vks.drain().collect();
-            (was, st.cursor_x, st.cursor_y, btns, vks)
+            (was, st.cursor_x, st.cursor_y, btns, vks, drop_was)
         };
         release_inputs(&self.display, cx, cy, &btns, &vks);
+        if was_drop_showing {
+            self.observer.on_remote_end_file_drag();
+        }
         if !was_receiving {
             return None;
         }
@@ -166,7 +205,9 @@ impl InputInjector {
     }
 
     fn handle_mouse_move(&self, dx: f64, dy: f64) {
-        let (next_x, next_y, crossed) = {
+        let edge_drop_on = self.edge_drop_enabled.load(Ordering::SeqCst);
+        let snip_active = crate::win32::snipaste::is_snip_overlay_active();
+        let (next_x, next_y, crossed, drag_evt) = {
             let mut st = self.state.lock().unwrap();
             if !st.is_receiving {
                 return;
@@ -174,7 +215,7 @@ impl InputInjector {
             let cand_x = st.cursor_x + dx;
             let cand_y = st.cursor_y + dy;
             let bounds = self.display.virtual_bounds();
-            if st.pressed_buttons.is_empty() && !crate::win32::snipaste::is_snip_overlay_active() {
+            if st.pressed_buttons.is_empty() && !snip_active {
                 let mut crossed_res: Option<(ScreenEdge, bool, f64)> = None;
                 for edge in [
                     ScreenEdge::Left,
@@ -192,18 +233,57 @@ impl InputInjector {
                     }
                 }
                 if let Some(res) = crossed_res {
-                    (cand_x, cand_y, Some(res))
+                    (cand_x, cand_y, Some(res), None)
                 } else {
                     let (cx, cy) = self.display.clamp_to_virtual(cand_x, cand_y);
                     st.cursor_x = cx;
                     st.cursor_y = cy;
-                    (cx, cy, None)
+                    (cx, cy, None, None)
                 }
             } else {
                 let (cx, cy) = self.display.clamp_to_virtual(cand_x, cand_y);
                 st.cursor_x = cx;
                 st.cursor_y = cy;
-                (cx, cy, None)
+
+                let mut evt: Option<(ScreenEdge, i32, i32, bool)> = None;
+                if edge_drop_on && !snip_active && st.pressed_buttons.contains(&0) {
+                    let moved_enough = st
+                        .drag_origin
+                        .map(|(ox, oy)| (cx - ox).hypot(cy - oy) >= 16.0)
+                        .unwrap_or(true);
+                    let mask = st.exit_edges_mask | st.return_edge.bit_mask();
+                    if st.drop_panel_showing {
+                        if let Some(active) = st.active_drop_edge {
+                            if (mask & active.bit_mask()) == 0
+                                || !is_near_edge(cx, cy, bounds, active, EDGE_HIDE_THRESHOLD)
+                            {
+                                st.drop_panel_showing = false;
+                                st.active_drop_edge = None;
+                                evt = Some((active, cx.round() as i32, cy.round() as i32, false));
+                            } else {
+                                evt = Some((active, cx.round() as i32, cy.round() as i32, true));
+                            }
+                        }
+                    } else if moved_enough {
+                        let mut candidates = [st.return_edge, ScreenEdge::Left, ScreenEdge::Right, ScreenEdge::Top, ScreenEdge::Bottom];
+                        let _ = &mut candidates;
+                        let mut matched_edge: Option<ScreenEdge> = None;
+                        for edge in candidates {
+                            if (mask & edge.bit_mask()) != 0
+                                && is_near_edge(cx, cy, bounds, edge, EDGE_SHOW_THRESHOLD)
+                            {
+                                matched_edge = Some(edge);
+                                break;
+                            }
+                        }
+                        if let Some(edge) = matched_edge {
+                            st.drop_panel_showing = true;
+                            st.active_drop_edge = Some(edge);
+                            evt = Some((edge, cx.round() as i32, cy.round() as i32, true));
+                        }
+                    }
+                }
+                (cx, cy, None, evt)
             }
         };
 
@@ -219,20 +299,35 @@ impl InputInjector {
 
         let (ax, ay) = self.display.to_virtual_desktop_abs(next_x, next_y);
         send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+
+        if let Some((edge, ix, iy, near_edge)) = drag_evt {
+            self.observer.on_remote_edge_drag_hover(edge, ix, iy, near_edge);
+        }
     }
 
     fn handle_mouse_button(&self, button: u8, is_down: bool) {
-        let (cx, cy) = {
+        let (cx, cy, notify_end_drag) = {
             let mut st = self.state.lock().unwrap();
             if !st.is_receiving {
                 return;
             }
+            let mut end_drag = false;
             if is_down {
                 st.pressed_buttons.insert(button);
+                if button == 0 {
+                    st.drag_origin = Some((st.cursor_x, st.cursor_y));
+                    st.drop_panel_showing = false;
+                    st.active_drop_edge = None;
+                }
             } else {
                 st.pressed_buttons.remove(&button);
+                if button == 0 {
+                    st.drag_origin = None;
+                    st.active_drop_edge = None;
+                    end_drag = std::mem::replace(&mut st.drop_panel_showing, false);
+                }
             }
-            (st.cursor_x, st.cursor_y)
+            (st.cursor_x, st.cursor_y, end_drag)
         };
 
         let flag = match (button, is_down) {
@@ -244,7 +339,11 @@ impl InputInjector {
             (_, false) => MOUSEEVENTF_MIDDLEUP,
         };
         let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
+        // 务必先发送 MOUSEEVENTF_LEFTUP 让 OLE DoDragDrop 完成投递，再通知关闭投送浮窗
         send_mouse_abs(ax, ay, flag);
+        if notify_end_drag {
+            self.observer.on_remote_end_file_drag();
+        }
     }
 
     fn handle_scroll(&self, dx: f64, dy: f64, is_continuous: bool) {
@@ -348,6 +447,16 @@ fn release_inputs(
     }
     for &(vk, ext) in vks {
         send_vk(vk, ext, false);
+    }
+}
+
+pub fn nudge_cursor_for_ole_drag(display: &DisplayGeometry) {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetCursorPos(&mut pt) != 0 {
+            let (ax, ay) = display.to_virtual_desktop_abs(pt.x as f64, pt.y as f64);
+            send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        }
     }
 }
 
