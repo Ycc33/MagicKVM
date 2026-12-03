@@ -1,8 +1,65 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 import MagicKVMCore
+
+/// 进程级线程安全硬件光标显隐控制器：
+/// 通过 WindowServer `SetsCursorInBackground` 连接属性让后台常驻进程也能合法隐藏/恢复全局硬件光标，
+/// 无需激活前台应用或唤醒主控制台窗口，并严格保证隐藏计数最多 0 <-> 1 平衡。
+enum MacCursorController {
+    private typealias CGSDefaultConnectionFn = @convention(c) () -> Int32
+    private typealias CGSSetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFBoolean) -> CGError
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var isHidden: Bool = false
+
+    private static let cgsFunctions: (getConn: CGSDefaultConnectionFn, setProp: CGSSetConnectionPropertyFn)? = {
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let getSym = dlsym(handle, "_CGSDefaultConnection"),
+              let setSym = dlsym(handle, "CGSSetConnectionProperty") else {
+            return nil
+        }
+        return (
+            unsafeBitCast(getSym, to: CGSDefaultConnectionFn.self),
+            unsafeBitCast(setSym, to: CGSSetConnectionPropertyFn.self)
+        )
+    }()
+
+    private static func applyBackgroundPropertyLocked() {
+        guard let fns = cgsFunctions else { return }
+        let cid = fns.getConn()
+        _ = fns.setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
+    static func prepare() {
+        lock.withLock {
+            applyBackgroundPropertyLocked()
+        }
+    }
+
+    static func hide() {
+        lock.withLock {
+            applyBackgroundPropertyLocked()
+            guard !isHidden else { return }
+            _ = CGDisplayHideCursor(CGMainDisplayID())
+            _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            isHidden = true
+        }
+    }
+
+    static func show() {
+        lock.withLock {
+            applyBackgroundPropertyLocked()
+            if isHidden {
+                _ = CGDisplayShowCursor(CGMainDisplayID())
+                isHidden = false
+            }
+            _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        }
+    }
+}
 
 @MainActor
 public protocol InputCaptureDelegate: AnyObject {
@@ -188,6 +245,7 @@ public final class InputCapture: @unchecked Sendable {
     private var _isScreenshotOverlayActive: Bool = false
     private var _localHeldKeys: Set<UInt16> = []
     private var _parkPoint: CGPoint = .zero
+    private var _lastCursorLocation: CGPoint = .zero
     private var _warpOrigin: CGPoint = .zero
     private var _expectWarpDelta: Bool = false
     private var _isParkedAtCenter: Bool = false
@@ -217,10 +275,7 @@ public final class InputCapture: @unchecked Sendable {
 
     // 主线程 UI 状态
     private var terminateObserver: NSObjectProtocol?
-    private var becomeActiveObserver: NSObjectProtocol?
-    private var cursorParkWindow: NSPanel?
     private var slaveExitShieldPanel: NSPanel?
-    private var isCursorHidden: Bool = false
     private var isUIParkedForRemote: Bool = false
 
     // 拖拽监测状态（仅主线程读写）
@@ -231,6 +286,7 @@ public final class InputCapture: @unchecked Sendable {
     public init(displayGeometry: DisplayGeometry) {
         self.displayGeometry = displayGeometry
         DisplayGeometry.configureZeroEventSuppression()
+        MacCursorController.prepare()
         if Thread.isMainThread {
             self.lastDragChangeCount = NSPasteboard(name: .drag).changeCount
         }
@@ -241,30 +297,14 @@ public final class InputCapture: @unchecked Sendable {
         ) { [weak self] _ in
             self?.emergencyRestoreCursorAssociation()
         }
-        self.becomeActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            MainActor.assumeIsolated {
-                if self.isUIParkedForRemote {
-                    NSCursor.setHiddenUntilMouseMoves(true)
-                    HiddenCursorOverlayView.invisibleCursor.set()
-                }
-            }
-        }
     }
 
     deinit {
         if let observer = terminateObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        if let observer = becomeActiveObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
         stopCaptureThreadOnly()
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        MacCursorController.show()
     }
 
     public static func hasAccessibilityPermission() -> Bool {
@@ -421,6 +461,20 @@ public final class InputCapture: @unchecked Sendable {
         }
     }
 
+    private func performOnCaptureRunLoop(_ block: @escaping @Sendable () -> Void) {
+        let loop = tapLock.withLock { _isTapRunning ? captureRunLoop : nil }
+        guard let loop else {
+            block()
+            return
+        }
+        if CFRunLoopGetCurrent() === loop {
+            block()
+        } else {
+            CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue, block)
+            CFRunLoopWakeUp(loop)
+        }
+    }
+
     @MainActor
     public func stop() {
         stopCaptureThreadOnly()
@@ -452,15 +506,13 @@ public final class InputCapture: @unchecked Sendable {
                 guard let self else { return }
                 MainActor.assumeIsolated {
                     self.slaveExitShieldPanel?.orderOut(nil)
-                    if shouldCleanParkUI || self.isUIParkedForRemote || self.isCursorHidden {
+                    if shouldCleanParkUI || self.isUIParkedForRemote {
                         self.isUIParkedForRemote = false
                         NSCursor.setHiddenUntilMouseMoves(false)
-                        if self.isCursorHidden {
-                            NSCursor.unhide()
-                            CGDisplayShowCursor(kCGNullDirectDisplay)
-                            self.isCursorHidden = false
+                        NSCursor.arrow.set()
+                        self.performOnCaptureRunLoop {
+                            MacCursorController.show()
                         }
-                        self.hideCursorParkWindow()
                     }
                 }
             }
@@ -513,21 +565,34 @@ public final class InputCapture: @unchecked Sendable {
             panel = created
         }
 
-        // 仅置顶而不夺取前台焦点的遮罩：替换光标为全透明直到用户主动拨动本机鼠标
+        // 仅置顶而不夺取前台焦点的遮罩：同时在 WindowServer 层隐藏硬件光标，直到用户主动拨动本机鼠标
         panel.orderFrontRegardless()
         panel.invalidateCursorRects(for: panel.contentView ?? NSView())
         HiddenCursorOverlayView.invisibleCursor.set()
-        DisplayGeometry.configureZeroEventSuppression()
-        CGWarpMouseCursorPosition(hidePoint)
+        performOnCaptureRunLoop { [weak self] in
+            let stillShielded = self?.stateLock.withLock {
+                self?._hasSlaveExitShield == true && self?._isControllingRemote == false && self?._isBeingControlledByRemote == false
+            } ?? false
+            guard stillShielded else { return }
+            MacCursorController.hide()
+            DisplayGeometry.configureZeroEventSuppression()
+            CGWarpMouseCursorPosition(hidePoint)
+        }
     }
 
     @MainActor
     public func hideSlaveExitCursorShield() {
-        stateLock.withLock {
+        let shouldShow = stateLock.withLock { () -> Bool in
             _hasSlaveExitShield = false
             _expectSlaveShieldWarp = false
+            return !_isControllingRemote
         }
         slaveExitShieldPanel?.orderOut(nil)
+        if shouldShow {
+            performOnCaptureRunLoop {
+                MacCursorController.show()
+            }
+        }
     }
 
     @MainActor
@@ -535,15 +600,22 @@ public final class InputCapture: @unchecked Sendable {
         if active {
             let mainBounds = displayGeometry.mainDisplayBounds
             let parkPt = Self.computeParkPoint(in: mainBounds)
-            let alreadyControlling = stateLock.withLock { () -> Bool in
+            let (alreadyControlling, alreadyWarped) = stateLock.withLock { () -> (Bool, Bool) in
                 let prev = _isControllingRemote
+                let warped = _alreadyWarpedOnTap
                 _isControllingRemote = true
-                _remoteButtonMask = 0
-                _parkPoint = parkPt
                 _alreadyWarpedOnTap = false
-                _warpOrigin = parkPt
-                _expectWarpDelta = true
-                return prev
+                _hasSlaveExitShield = false
+                _expectSlaveShieldWarp = false
+                if !prev && !warped {
+                    _remoteButtonMask = 0
+                    _parkPoint = parkPt
+                    _lastCursorLocation = parkPt
+                    _warpOrigin = parkPt
+                    _expectWarpDelta = false
+                    _isParkedAtCenter = true
+                }
+                return (prev, warped)
             }
             if alreadyControlling && isUIParkedForRemote {
                 return
@@ -551,25 +623,20 @@ public final class InputCapture: @unchecked Sendable {
 
             resetDragState()
             isUIParkedForRemote = true
-            stateLock.withLock {
-                _hasSlaveExitShield = false
-                _expectSlaveShieldWarp = false
-            }
             slaveExitShieldPanel?.orderOut(nil)
-            DisplayGeometry.configureZeroEventSuppression()
 
-            // 使用非激活顶层透明面板隐藏硬件光标，绝不调用 NSApp.activate 或前置主控制台窗口
-            showCursorParkWindow(atQuartzPoint: parkPt)
-            if !isCursorHidden {
-                CGDisplayHideCursor(kCGNullDirectDisplay)
-                NSCursor.hide()
-                isCursorHidden = true
+            // 若由 CGEventTap 在高优先级线程原子切入且已完成隐藏与中心停靠，绝不覆盖 _warpOrigin 或重复 Warp
+            if !alreadyControlling && !alreadyWarped {
+                performOnCaptureRunLoop { [weak self] in
+                    guard let self else { return }
+                    let stillControlling = self.stateLock.withLock { self._isControllingRemote }
+                    guard stillControlling else { return }
+                    MacCursorController.hide()
+                    DisplayGeometry.configureZeroEventSuppression()
+                    CGWarpMouseCursorPosition(parkPt)
+                    _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+                }
             }
-            NSCursor.setHiddenUntilMouseMoves(true)
-            HiddenCursorOverlayView.invisibleCursor.set()
-            // 在非零透明停靠面板就绪后解除光标关联并停靠，强制 WindowServer 立即命中透明视图从而隐藏硬件光标
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
-            CGWarpMouseCursorPosition(parkPt)
         } else {
             let (wasControlling, isNowBeingControlled) = stateLock.withLock { () -> (Bool, Bool) in
                 let prev = _isControllingRemote
@@ -579,7 +646,7 @@ public final class InputCapture: @unchecked Sendable {
                 _expectWarpDelta = false
                 _isParkedAtCenter = false
                 if let point = returnPoint, !_isBeingControlledByRemote {
-                    _returnWarpOrigin = _parkPoint
+                    _returnWarpOrigin = _lastCursorLocation
                     _returnTargetPoint = point
                     _expectReturnWarpDelta = true
                 } else {
@@ -590,31 +657,37 @@ public final class InputCapture: @unchecked Sendable {
             let wasParked = isUIParkedForRemote
             isUIParkedForRemote = false
 
-            if !wasControlling && !wasParked && !isCursorHidden {
+            if !wasControlling && !wasParked {
                 if let point = returnPoint, !isNowBeingControlled {
-                    DisplayGeometry.configureZeroEventSuppression()
-                    CGWarpMouseCursorPosition(point)
+                    performOnCaptureRunLoop { [weak self] in
+                        guard let self else { return }
+                        let canRestore = self.stateLock.withLock { !self._isControllingRemote && !self._isBeingControlledByRemote }
+                        guard canRestore else { return }
+                        DisplayGeometry.configureZeroEventSuppression()
+                        CGWarpMouseCursorPosition(point)
+                    }
                 }
                 return
             }
 
             NSCursor.setHiddenUntilMouseMoves(false)
-            if isCursorHidden {
-                NSCursor.unhide()
-                CGDisplayShowCursor(kCGNullDirectDisplay)
-                isCursorHidden = false
-            }
             if !isNowBeingControlled {
                 NSCursor.arrow.set()
             }
-            hideCursorParkWindow()
-            DisplayGeometry.configureZeroEventSuppression()
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-            if isNowBeingControlled {
-                return
-            }
-            if let point = returnPoint {
-                CGWarpMouseCursorPosition(point)
+            performOnCaptureRunLoop { [weak self] in
+                guard let self else { return }
+                let (reEnteredControlling, nowBeingControlled, hasShield) = self.stateLock.withLock {
+                    (self._isControllingRemote, self._isBeingControlledByRemote, self._hasSlaveExitShield)
+                }
+                guard !reEnteredControlling else { return }
+                DisplayGeometry.configureZeroEventSuppression()
+                _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+                if let point = returnPoint, !nowBeingControlled {
+                    CGWarpMouseCursorPosition(point)
+                }
+                if !nowBeingControlled && !hasShield {
+                    MacCursorController.show()
+                }
             }
         }
     }
@@ -624,22 +697,24 @@ public final class InputCapture: @unchecked Sendable {
             _isControllingRemote = false
             _isBeingControlledByRemote = false
             _remoteButtonMask = 0
+            _hasSlaveExitShield = false
+            _expectSlaveShieldWarp = false
+            _expectWarpDelta = false
+            _isParkedAtCenter = false
+            _alreadyWarpedOnTap = false
             _localHeldKeys.removeAll()
         }
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        performOnCaptureRunLoop {
+            DisplayGeometry.configureZeroEventSuppression()
+            MacCursorController.show()
+        }
         let restoreUI = { [weak self] in
             guard let self else { return }
             MainActor.assumeIsolated {
                 self.isUIParkedForRemote = false
                 NSCursor.setHiddenUntilMouseMoves(false)
-                if self.isCursorHidden {
-                    NSCursor.unhide()
-                    CGDisplayShowCursor(kCGNullDirectDisplay)
-                    self.isCursorHidden = false
-                }
                 NSCursor.arrow.set()
-                self.hideCursorParkWindow()
-                self.hideSlaveExitCursorShield()
+                self.slaveExitShieldPanel?.orderOut(nil)
             }
         }
         if Thread.isMainThread {
@@ -725,6 +800,7 @@ public final class InputCapture: @unchecked Sendable {
             case .swallowWarp:
                 return Unmanaged.passUnretained(event)
             case .dismiss:
+                MacCursorController.show()
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         self?.slaveExitShieldPanel?.orderOut(nil)
@@ -814,6 +890,7 @@ public final class InputCapture: @unchecked Sendable {
             case .swallowWarp:
                 return Unmanaged.passUnretained(event)
             case .dismiss:
+                MacCursorController.show()
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         self?.slaveExitShieldPanel?.orderOut(nil)
@@ -1016,16 +1093,21 @@ public final class InputCapture: @unchecked Sendable {
                     _isControllingRemote = true
                     _remoteButtonMask = 0
                     _parkPoint = parkPt
+                    _lastCursorLocation = parkPt
                     _warpOrigin = loc
                     _expectWarpDelta = true
                     _isParkedAtCenter = false
                     _alreadyWarpedOnTap = true
+                    _hasSlaveExitShield = false
+                    _expectSlaveShieldWarp = false
                     return true
                 }
                 if entered {
+                    // 严格先在后台连接隐藏硬件光标，再停靠至主屏中心并解除光标物理联动，杜绝跳变闪现与边缘回流
+                    MacCursorController.hide()
                     DisplayGeometry.configureZeroEventSuppression()
-                    CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
                     CGWarpMouseCursorPosition(parkPt)
+                    _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
                     let normVal = crossedNormalized
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
@@ -1089,18 +1171,23 @@ public final class InputCapture: @unchecked Sendable {
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
             let loc = event.location
+            let mainBounds = displayGeometry.mainDisplayBounds
+            let maxDriftX = max(120.0, min(320.0, mainBounds.width * 0.25))
+            let maxDriftY = max(100.0, min(240.0, mainBounds.height * 0.25))
 
             enum MoveDecision {
                 case swallow
-                case rewarp(CGPoint)
+                case forwardAndRewarp(UInt8, CGPoint)
                 case forward(UInt8)
             }
 
             let decision = stateLock.withLock { () -> MoveDecision in
                 let mask = _remoteButtonMask
                 let parkPt = _parkPoint
-                let atCenter = abs(loc.x - parkPt.x) <= 4.0 && abs(loc.y - parkPt.y) <= 4.0
-                if atCenter {
+                _lastCursorLocation = loc
+
+                let nearPark = abs(loc.x - parkPt.x) <= 96.0 && abs(loc.y - parkPt.y) <= 96.0
+                if nearPark {
                     _isParkedAtCenter = true
                 }
 
@@ -1115,17 +1202,18 @@ public final class InputCapture: @unchecked Sendable {
                         _expectWarpDelta = false
                         return .swallow
                     }
-                    if atCenter {
+                    if nearPark {
                         _expectWarpDelta = false
                     }
                 }
 
-                // 仅在已经归位中心之后再次明显偏离时才重新归位，并直接吞掉该偏离帧
-                if _isParkedAtCenter && (abs(loc.x - parkPt.x) > 12.0 || abs(loc.y - parkPt.y) > 12.0) {
+                // 若光标漂移出主屏安全中心区，将其安全拉回中心，但绝不吞掉当前这帧真实鼠标位移
+                if _isParkedAtCenter && (abs(loc.x - parkPt.x) > maxDriftX || abs(loc.y - parkPt.y) > maxDriftY) {
                     _warpOrigin = loc
                     _expectWarpDelta = true
                     _isParkedAtCenter = false
-                    return .rewarp(parkPt)
+                    _lastCursorLocation = parkPt
+                    return .forwardAndRewarp(mask, parkPt)
                 }
 
                 return .forward(mask)
@@ -1134,10 +1222,13 @@ public final class InputCapture: @unchecked Sendable {
             switch decision {
             case .swallow:
                 return nil
-            case .rewarp(let parkPt):
+            case .forwardAndRewarp(let mask, let parkPt):
+                if dx != 0 || dy != 0 {
+                    dispatchHID(.hidMouseMove(dx: dx, dy: dy, buttonMask: mask))
+                }
                 DisplayGeometry.configureZeroEventSuppression()
-                CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
                 CGWarpMouseCursorPosition(parkPt)
+                _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
                 return nil
             case .forward(let mask):
                 if dx != 0 || dy != 0 {
@@ -1296,50 +1387,5 @@ public final class InputCapture: @unchecked Sendable {
             activeDropEdge = nil
             delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, isNearEdge: false)
         }
-    }
-
-    // MARK: - 透明光标停靠窗口（仅主线程调用）
-
-    @MainActor
-    private func showCursorParkWindow(atQuartzPoint point: CGPoint) {
-        let size: CGFloat = 80
-        let quartzRect = CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size)
-        let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
-
-        let panel: NSPanel
-        if let existing = cursorParkWindow {
-            panel = existing
-            panel.setFrame(appKitRect, display: true)
-        } else {
-            let created = NSPanel(
-                contentRect: appKitRect,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            created.isFloatingPanel = false
-            created.animationBehavior = .none
-            created.isReleasedWhenClosed = false
-            created.isOpaque = false
-            created.backgroundColor = NSColor(white: 0.0, alpha: 0.005)
-            created.hasShadow = false
-            created.level = .screenSaver
-            created.hidesOnDeactivate = false
-            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            created.ignoresMouseEvents = false
-            let view = HiddenCursorOverlayView(frame: NSRect(origin: .zero, size: appKitRect.size))
-            created.contentView = view
-            self.cursorParkWindow = created
-            panel = created
-        }
-
-        // 仅置顶透明遮罩而不激活应用，彻底避免唤醒后台 MagicKVM 主控制台窗口
-        panel.orderFrontRegardless()
-        panel.invalidateCursorRects(for: panel.contentView ?? NSView())
-    }
-
-    @MainActor
-    private func hideCursorParkWindow() {
-        cursorParkWindow?.orderOut(nil)
     }
 }
