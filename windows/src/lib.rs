@@ -1,3 +1,4 @@
+pub mod canvas_ui;
 pub mod clipboard_dedup;
 pub mod crypto;
 pub mod keymap;

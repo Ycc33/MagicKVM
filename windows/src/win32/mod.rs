@@ -64,6 +64,8 @@ struct AppSettings {
     auto_save_screenshot: bool,
     #[serde(default = "default_true")]
     archive_incoming_screenshot: bool,
+    #[serde(default = "default_true")]
+    auto_reconnect_enabled: bool,
     drop_dir: String,
     #[serde(default)]
     screenshot_save_dir: String,
@@ -89,6 +91,7 @@ pub struct UiSnapshot {
     pub auto_pin_remote_screenshot: bool,
     pub auto_save_screenshot: bool,
     pub archive_incoming_screenshot: bool,
+    pub auto_reconnect_enabled: bool,
     pub pinned_count: usize,
     pub drop_dir: PathBuf,
     pub screenshot_save_dir: PathBuf,
@@ -110,6 +113,7 @@ struct CoordinatorInner {
     auto_pin_remote_screenshot: bool,
     auto_save_screenshot: bool,
     archive_incoming_screenshot: bool,
+    auto_reconnect_enabled: bool,
     pinned_count: usize,
     pending_remote_pins: Vec<Vec<u8>>,
     drop_dir: PathBuf,
@@ -265,6 +269,7 @@ impl WinCoordinator {
                 Arc::clone(&trusted_store),
                 observer_peer,
             );
+            network.set_auto_reconnect_enabled(settings.auto_reconnect_enabled);
             let transfer = Arc::new(FileTransferEngine::new(
                 drop_dir.clone(),
                 cache_root,
@@ -319,6 +324,7 @@ impl WinCoordinator {
                     auto_pin_remote_screenshot: settings.auto_pin_remote_screenshot,
                     auto_save_screenshot: settings.auto_save_screenshot,
                     archive_incoming_screenshot: settings.archive_incoming_screenshot,
+                    auto_reconnect_enabled: settings.auto_reconnect_enabled,
                     pinned_count: 0,
                     pending_remote_pins: Vec::new(),
                     drop_dir,
@@ -387,6 +393,7 @@ impl WinCoordinator {
             auto_pin_remote_screenshot: st.auto_pin_remote_screenshot,
             auto_save_screenshot: st.auto_save_screenshot,
             archive_incoming_screenshot: st.archive_incoming_screenshot,
+            auto_reconnect_enabled: st.auto_reconnect_enabled,
             pinned_count: st.pinned_count,
             drop_dir: st.drop_dir.clone(),
             screenshot_save_dir: st.screenshot_save_dir.clone(),
@@ -525,6 +532,16 @@ impl WinCoordinator {
             st.archive_incoming_screenshot = enabled;
             save_settings_locked(&self.config_dir, &st);
         }
+        self.notify_ui();
+    }
+
+    pub fn set_auto_reconnect_enabled(&self, enabled: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.auto_reconnect_enabled = enabled;
+            save_settings_locked(&self.config_dir, &st);
+        }
+        self.network.set_auto_reconnect_enabled(enabled);
         self.notify_ui();
     }
 
@@ -1165,6 +1182,8 @@ impl WinCoordinator {
 }
 
 pub fn run_app() {
+    // 在创建任何窗口或调用 OleInitialize 之前第一行锁定 Per-Monitor V2 DPI 感知
+    display::init_per_monitor_dpi();
     gui::run_gui();
 }
 
@@ -1198,6 +1217,7 @@ fn load_settings(dir: &PathBuf, default_downloads: &PathBuf, default_shots: &Pat
         auto_pin_remote_screenshot: true,
         auto_save_screenshot: false,
         archive_incoming_screenshot: true,
+        auto_reconnect_enabled: true,
         drop_dir: default_downloads.to_string_lossy().into_owned(),
         screenshot_save_dir: default_shots.to_string_lossy().into_owned(),
     }
@@ -1213,6 +1233,7 @@ fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
         auto_pin_remote_screenshot: st.auto_pin_remote_screenshot,
         auto_save_screenshot: st.auto_save_screenshot,
         archive_incoming_screenshot: st.archive_incoming_screenshot,
+        auto_reconnect_enabled: st.auto_reconnect_enabled,
         drop_dir: st.drop_dir.to_string_lossy().into_owned(),
         screenshot_save_dir: st.screenshot_save_dir.to_string_lossy().into_owned(),
     };
