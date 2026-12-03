@@ -10,14 +10,15 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER,
-    DT_VCENTER, DT_WORDBREAK, PAINTSTRUCT, PS_DASH, TRANSPARENT,
+    FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, DT_CENTER, DT_VCENTER, DT_WORDBREAK, PAINTSTRUCT, PS_DASH, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::{FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{
     RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
@@ -78,6 +79,10 @@ struct DropTargetCom {
 struct DropVisualState {
     target_name: String,
     hovered: bool,
+    pending_hide: bool,
+    visible: bool,
+    edge: ScreenEdge,
+    last_rect: RECT,
 }
 
 static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
@@ -156,11 +161,21 @@ unsafe extern "system" fn dt_drag_over(
 }
 
 unsafe extern "system" fn dt_drag_leave(this: *mut DropTargetCom) -> HRESULT {
-    {
+    let should_hide = {
         let mut st = (*this).state.lock().unwrap();
         st.hovered = false;
+        let pending = st.pending_hide;
+        st.pending_hide = false;
+        if pending {
+            st.visible = false;
+        }
+        pending
+    };
+    if should_hide {
+        let _ = ShowWindow((*this).hwnd, SW_HIDE);
+    } else {
+        let _ = InvalidateRect((*this).hwnd, std::ptr::null(), 1);
     }
-    let _ = InvalidateRect((*this).hwnd, std::ptr::null(), 1);
     S_OK
 }
 
@@ -175,6 +190,8 @@ unsafe extern "system" fn dt_drop(
     {
         let mut st = (*this).state.lock().unwrap();
         st.hovered = false;
+        st.pending_hide = false;
+        st.visible = false;
     }
     let _ = ShowWindow((*this).hwnd, SW_HIDE);
 
@@ -250,6 +267,15 @@ impl EdgeDropOverlay {
         let state = Arc::new(Mutex::new(DropVisualState {
             target_name: "对端设备".into(),
             hovered: false,
+            pending_hide: false,
+            visible: false,
+            edge: ScreenEdge::Right,
+            last_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
         }));
 
         unsafe {
@@ -279,17 +305,18 @@ impl EdgeDropOverlay {
                     let mut rc: RECT = std::mem::zeroed();
                     let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
 
-                    let bg_color = if hovered { 0x00D2_6B_1E } else { 0x0032_2A_26 };
+                    // 暗色 Studio 风格背景与悬停高亮蓝 (COLORREF 为 0x00BBGGRR)
+                    let bg_color = if hovered { 0x008C_4E_1E } else { 0x002B_1F_1A };
                     let bg_brush = CreateSolidBrush(bg_color);
                     let _ = FillRect(hdc, &rc, bg_brush);
                     let _ = DeleteObject(bg_brush as _);
 
-                    let border_color = if hovered { 0x00FF_D0_70 } else { 0x00A0_A0_A0 };
+                    let border_color = if hovered { 0x00FF_B8_60 } else { 0x008E_80_74 };
                     let pen = CreatePen(PS_DASH as i32, 2, border_color);
                     let old_pen = SelectObject(hdc, pen as _);
                     let inner_brush = CreateSolidBrush(bg_color);
                     let old_brush = SelectObject(hdc, inner_brush as _);
-                    let _ = RoundRect(hdc, 4, 4, rc.right - 4, rc.bottom - 4, 16, 16);
+                    let _ = RoundRect(hdc, 5, 5, rc.right - 5, rc.bottom - 5, 16, 16);
                     SelectObject(hdc, old_brush);
                     SelectObject(hdc, old_pen);
                     let _ = DeleteObject(pen as _);
@@ -308,7 +335,7 @@ impl EdgeDropOverlay {
                         1,
                         0,
                         0,
-                        0,
+                        CLEARTYPE_QUALITY as u32,
                         0,
                         font_name.as_ptr(),
                     );
@@ -402,45 +429,122 @@ impl EdgeDropOverlay {
         }
     }
 
-    pub fn show(&self, edge: ScreenEdge, display: &DisplayGeometry, target_name: &str) {
+    pub fn show(
+        &self,
+        edge: ScreenEdge,
+        cursor_pos: Option<(i32, i32)>,
+        display: &DisplayGeometry,
+        target_name: &str,
+    ) {
         if self.hwnd.is_null() {
             return;
         }
         {
             let mut st = self.state.lock().unwrap();
-            st.target_name = target_name.to_string();
-            st.hovered = false;
+            st.pending_hide = false;
+            if st.visible && st.edge == edge {
+                if let Some((cx, cy)) = cursor_pos {
+                    let r = st.last_rect;
+                    if cx >= r.left - 24 && cx <= r.right + 24 && cy >= r.top - 24 && cy <= r.bottom + 24 {
+                        if st.target_name != target_name {
+                            st.target_name = target_name.to_string();
+                            drop(st);
+                            unsafe {
+                                let _ = InvalidateRect(self.hwnd, std::ptr::null(), 1);
+                            }
+                        }
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
         }
 
-        let b = display.primary_bounds();
+        let b = display.virtual_bounds();
         let margin = 8i32;
         let (x, y, w, h) = match edge {
             ScreenEdge::Left => {
                 let w = 112;
                 let h = (b.height * 0.45).min(380.0).max(200.0) as i32;
-                (b.min_x() as i32 + margin, b.mid_y() as i32 - h / 2, w, h)
+                let anchor_y = cursor_pos.map(|p| p.1).unwrap_or_else(|| b.mid_y().round() as i32);
+                let min_y = b.min_y() as i32 + margin;
+                let max_y = (b.max_y() as i32 - h - margin).max(min_y);
+                (b.min_x() as i32 + margin, (anchor_y - h / 2).clamp(min_y, max_y), w, h)
             }
             ScreenEdge::Right => {
                 let w = 112;
                 let h = (b.height * 0.45).min(380.0).max(200.0) as i32;
-                (b.max_x() as i32 - w - margin, b.mid_y() as i32 - h / 2, w, h)
+                let anchor_y = cursor_pos.map(|p| p.1).unwrap_or_else(|| b.mid_y().round() as i32);
+                let min_y = b.min_y() as i32 + margin;
+                let max_y = (b.max_y() as i32 - h - margin).max(min_y);
+                (b.max_x() as i32 - w - margin, (anchor_y - h / 2).clamp(min_y, max_y), w, h)
             }
             ScreenEdge::Top => {
                 let w = (b.width * 0.35).min(420.0).max(240.0) as i32;
                 let h = 92;
-                (b.mid_x() as i32 - w / 2, b.min_y() as i32 + margin, w, h)
+                let anchor_x = cursor_pos.map(|p| p.0).unwrap_or_else(|| b.mid_x().round() as i32);
+                let min_x = b.min_x() as i32 + margin;
+                let max_x = (b.max_x() as i32 - w - margin).max(min_x);
+                ((anchor_x - w / 2).clamp(min_x, max_x), b.min_y() as i32 + margin, w, h)
             }
             ScreenEdge::Bottom => {
                 let w = (b.width * 0.35).min(420.0).max(240.0) as i32;
                 let h = 92;
-                (b.mid_x() as i32 - w / 2, b.max_y() as i32 - h - margin, w, h)
+                let anchor_x = cursor_pos.map(|p| p.0).unwrap_or_else(|| b.mid_x().round() as i32);
+                let min_x = b.min_x() as i32 + margin;
+                let max_x = (b.max_x() as i32 - w - margin).max(min_x);
+                ((anchor_x - w / 2).clamp(min_x, max_x), b.max_y() as i32 - h - margin, w, h)
             }
         };
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.target_name = target_name.to_string();
+            st.hovered = false;
+            st.pending_hide = false;
+            st.visible = true;
+            st.edge = edge;
+            st.last_rect = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+        }
 
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             let _ = InvalidateRect(self.hwnd, std::ptr::null(), 1);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            // 若用户左键仍在拖拽中，立即补发一帧当前位置 0 位移移动事件使 OLE DoDragDrop 触发 DragEnter
+            if (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 {
+                crate::win32::input_inject::nudge_cursor_for_ole_drag(display);
+            }
+        }
+    }
+
+    /// 松手瞬间若光标正悬停在投送条内，等待系统 OLE DoDragDrop 完成 Drop 回调后再隐藏
+    pub fn hide_if_not_hovered(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let should_hide_now = {
+            let mut st = self.state.lock().unwrap();
+            if st.hovered {
+                st.pending_hide = true;
+                false
+            } else {
+                st.pending_hide = false;
+                st.hovered = false;
+                st.visible = false;
+                true
+            }
+        };
+        if should_hide_now {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -451,6 +555,8 @@ impl EdgeDropOverlay {
         {
             let mut st = self.state.lock().unwrap();
             st.hovered = false;
+            st.pending_hide = false;
+            st.visible = false;
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);

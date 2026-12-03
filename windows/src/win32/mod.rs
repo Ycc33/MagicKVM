@@ -41,6 +41,7 @@ pub const WM_APP_EDGE_DROP_SHOW: u32 = WM_APP + 11;
 pub const WM_APP_EDGE_DROP_HIDE: u32 = WM_APP + 12;
 pub const WM_APP_SHOW_REMOTE_PIN: u32 = WM_APP + 13;
 pub const WM_APP_TRIGGER_SNIP: u32 = WM_APP + 14;
+pub const WM_APP_EDGE_DROP_FORCE_HIDE: u32 = WM_APP + 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvmRole {
@@ -124,6 +125,7 @@ struct CoordinatorInner {
     is_applying_remote_edge: bool,
     ui_hwnd: usize,
     suppressed_remote_snip_kc: Option<u16>,
+    edge_drop_anchor: Option<(ScreenEdge, i32, i32)>,
 }
 
 pub struct WinCoordinator {
@@ -197,13 +199,19 @@ impl InputCaptureObserver for BridgeAdapter {
             c.network.send(msg);
         }
     }
-    fn on_edge_drag_hover(&self, near_edge: bool) {
+    fn on_edge_drag_hover(&self, edge: ScreenEdge, cursor_x: i32, cursor_y: i32, near_edge: bool) {
         if let Some(c) = self.coord.upgrade() {
+            c.update_edge_drop_anchor(if near_edge {
+                Some((edge, cursor_x, cursor_y))
+            } else {
+                None
+            });
             c.post_edge_overlay(near_edge);
         }
     }
     fn on_end_file_drag(&self) {
         if let Some(c) = self.coord.upgrade() {
+            c.update_edge_drop_anchor(None);
             c.post_edge_overlay(false);
         }
     }
@@ -218,6 +226,22 @@ impl InputInjectorObserver for BridgeAdapter {
     fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64, parked: Option<(i32, i32)>) {
         if let Some(c) = self.coord.upgrade() {
             c.handle_injector_exit_edge(exit_edge, normalized_offset, parked);
+        }
+    }
+    fn on_remote_edge_drag_hover(&self, edge: ScreenEdge, cursor_x: i32, cursor_y: i32, near_edge: bool) {
+        if let Some(c) = self.coord.upgrade() {
+            c.update_edge_drop_anchor(if near_edge {
+                Some((edge, cursor_x, cursor_y))
+            } else {
+                None
+            });
+            c.post_edge_overlay(near_edge);
+        }
+    }
+    fn on_remote_end_file_drag(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.update_edge_drop_anchor(None);
+            c.post_edge_overlay(false);
         }
     }
 }
@@ -285,6 +309,7 @@ impl WinCoordinator {
 
             let injector = Arc::new(InputInjector::new(Arc::clone(&display), obs_injector));
             injector.set_smart_modifier_mapping(settings.smart_modifier_mapping);
+            injector.set_edge_drop_enabled(settings.edge_drop_enabled);
 
             let weak_mdns = weak.clone();
             let mdns = MdnsService::start(
@@ -335,6 +360,7 @@ impl WinCoordinator {
                     is_applying_remote_edge: false,
                     ui_hwnd: 0,
                     suppressed_remote_snip_kc: None,
+                    edge_drop_anchor: None,
                 }),
                 shutting_down: AtomicBool::new(false),
             }
@@ -347,6 +373,19 @@ impl WinCoordinator {
     pub fn set_ui_hwnd(&self, hwnd: HWND) {
         self.inner.lock().unwrap().ui_hwnd = hwnd as usize;
         self.clipboard.set_owner_hwnd(hwnd);
+    }
+
+    pub fn edge_drop_context(&self) -> Option<(ScreenEdge, Option<(i32, i32)>, String)> {
+        let st = self.inner.lock().unwrap();
+        if let NetworkSessionState::Connected { ref remote_name, .. } = st.session_state {
+            let (edge, cursor_pos) = match st.edge_drop_anchor {
+                Some((e, x, y)) => (e, Some((x, y))),
+                None => (st.edge_towards_peer, None),
+            };
+            Some((edge, cursor_pos, remote_name.clone()))
+        } else {
+            None
+        }
     }
 
     pub fn copy_local_text_to_clipboard(&self, text: &str) {
@@ -489,8 +528,10 @@ impl WinCoordinator {
             save_settings_locked(&self.config_dir, &st);
         }
         self.capture.set_edge_drop_enabled(enabled);
+        self.injector.set_edge_drop_enabled(enabled);
         if !enabled {
-            self.post_edge_overlay(false);
+            self.update_edge_drop_anchor(None);
+            self.post_force_hide_edge_overlay();
         }
         self.notify_ui();
     }
@@ -883,11 +924,14 @@ impl WinCoordinator {
             } => {
                 self.capture.clear_slave_cursor_hide();
                 self.capture.set_controlling_remote(false, None);
-                self.post_edge_overlay(false);
+                self.capture.set_edge_towards_peer(return_edge);
+                self.update_edge_drop_anchor(None);
+                self.post_force_hide_edge_overlay();
                 self.injector.begin_remote_session(return_edge, normalized_pos);
                 {
                     let mut st = self.inner.lock().unwrap();
                     let name = st.connected_peer_name.clone();
+                    st.edge_towards_peer = return_edge;
                     st.kvm_role = KvmRole::ControlledByPeer(name);
                 }
                 self.notify_ui();
@@ -899,12 +943,15 @@ impl WinCoordinator {
             } => {
                 self.capture.clear_slave_cursor_hide();
                 self.capture.set_controlling_remote(false, None);
-                self.post_edge_overlay(false);
+                self.capture.set_edge_towards_peer(return_edge);
+                self.update_edge_drop_anchor(None);
+                self.post_force_hide_edge_overlay();
                 self.injector
                     .begin_remote_session_multi(return_edge, exit_edges_mask, normalized_pos);
                 {
                     let mut st = self.inner.lock().unwrap();
                     let name = st.connected_peer_name.clone();
+                    st.edge_towards_peer = return_edge;
                     st.kvm_role = KvmRole::ControlledByPeer(name);
                 }
                 self.notify_ui();
@@ -1167,9 +1214,14 @@ impl WinCoordinator {
         self.capture.clear_slave_cursor_hide();
         self.capture.set_controlling_remote(false, None);
         let _ = self.injector.end_remote_session();
-        self.post_edge_overlay(false);
+        self.update_edge_drop_anchor(None);
+        self.post_force_hide_edge_overlay();
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
         self.transfer.cancel_all_active(reason);
+    }
+
+    fn update_edge_drop_anchor(&self, anchor: Option<(ScreenEdge, i32, i32)>) {
+        self.inner.lock().unwrap().edge_drop_anchor = anchor;
     }
 
     fn post_edge_overlay(&self, show: bool) {
@@ -1182,6 +1234,15 @@ impl WinCoordinator {
             };
             unsafe {
                 let _ = PostMessageW(hwnd, msg, 0, 0);
+            }
+        }
+    }
+
+    fn post_force_hide_edge_overlay(&self) {
+        let hwnd = self.inner.lock().unwrap().ui_hwnd as HWND;
+        if !hwnd.is_null() && !self.shutting_down.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_EDGE_DROP_FORCE_HIDE, 0, 0);
             }
         }
     }

@@ -206,6 +206,31 @@ public struct LayoutGridConfiguration: Codable, Equatable, Sendable {
         }
     }
 
+    /// 按主机指定的方向实时校准对端在本机网格中的相对格位，确保从机边缘投送与返回边缘严格一致
+    public mutating func placePeer(
+        _ deviceID: String,
+        name: String,
+        platform: PeerPlatform,
+        onEdgeOfLocal edge: ScreenEdge
+    ) {
+        upsertPeerNode(deviceID: deviceID, name: name, platform: platform, preferredEdge: edge)
+        let local = node(withID: Self.localNodeID)
+        let lc = local?.col ?? 2
+        let lr = local?.row ?? 1
+        let (dc, dr): (Int, Int)
+        switch edge {
+        case .left: (dc, dr) = (-1, 0)
+        case .right: (dc, dr) = (1, 0)
+        case .top: (dc, dr) = (0, -1)
+        case .bottom: (dc, dr) = (0, 1)
+        }
+        let targetCol = lc + dc
+        let targetRow = lr + dr
+        if (0..<Self.columns).contains(targetCol), (0..<Self.rows).contains(targetRow) {
+            moveNode(id: deviceID, toCol: targetCol, row: targetRow)
+        }
+    }
+
     public mutating func removeNode(id: String) {
         guard id != Self.localNodeID else { return }
         nodes.removeAll { $0.id == id }
