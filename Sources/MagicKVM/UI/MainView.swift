@@ -13,10 +13,10 @@ public enum MainConsoleTab: String, CaseIterable, Identifiable {
 
     var symbolName: String {
         switch self {
-        case .layoutAndPeers: return "rectangle.3.group"
+        case .layoutAndPeers: return "display.2"
         case .screenshot: return "camera.viewfinder"
-        case .filesAndStorage: return "folder.badge.gearshape"
-        case .security: return "lock.shield"
+        case .filesAndStorage: return "paperplane"
+        case .security: return "checkmark.shield"
         }
     }
 }
@@ -26,6 +26,7 @@ public struct MainView: View {
 
     @State private var selectedTab: MainConsoleTab = .layoutAndPeers
     @State private var isDropTargeted: Bool = false
+    @State private var didCopyLocalIP: Bool = false
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -33,8 +34,9 @@ public struct MainView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 10) {
+            VStack(spacing: 12) {
                 headerBanner
+
                 if !coordinator.hasAccessibilityPermission {
                     accessibilityWarningCard
                 }
@@ -55,37 +57,56 @@ public struct MainView: View {
                     noticeBanner(notice)
                 }
 
-                // 顶部 4 大分页切换栏
-                HStack(spacing: 8) {
+                // 一体式轻磨砂主分页轨道
+                HStack(spacing: 4) {
                     ForEach(MainConsoleTab.allCases) { tab in
+                        let isSelected = (selectedTab == tab)
                         Button {
-                            selectedTab = tab
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                selectedTab = tab
+                            }
                         } label: {
-                            Label(tab.rawValue, systemImage: tab.symbolName)
-                                .font(.subheadline.weight(selectedTab == tab ? .semibold : .regular))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(
-                                    selectedTab == tab
-                                        ? Color.accentColor.opacity(0.18)
-                                        : Color.secondary.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .foregroundStyle(selectedTab == tab ? Color.accentColor : Color.primary)
+                            HStack(spacing: 6) {
+                                Image(systemName: tab.symbolName)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(tab.rawValue)
+                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            }
+                            .foregroundStyle(isSelected ? .primary : .secondary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                            .background(
+                                isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? Color.accentColor.opacity(0.32) : Color.clear,
+                                        lineWidth: 0.6
+                                    )
+                            )
                         }
                         .buttonStyle(.plain)
                     }
                     Spacer()
                 }
+                .padding(4)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
             }
             .padding(.horizontal, 18)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
 
             Divider()
+                .opacity(0.45)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     switch selectedTab {
                     case .layoutAndPeers:
                         DeskflowGridView(coordinator: coordinator)
@@ -98,7 +119,7 @@ public struct MainView: View {
                     }
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 12)
+                .padding(.vertical, 14)
             }
         }
         .frame(minWidth: 880, minHeight: 620)
@@ -108,115 +129,149 @@ public struct MainView: View {
 
     private var headerBanner: some View {
         HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(statusColor.opacity(0.15))
-                    .frame(width: 44, height: 44)
-                Image(systemName: statusIconName)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(statusColor)
-            }
+            BrandHeroEmblem(
+                visualState: StatusBarVisualState(sessionState: coordinator.sessionState, role: coordinator.kvmRole),
+                accentColor: statusColor
+            )
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 8) {
                     Text("MagicKVM")
-                        .font(.title2.bold())
-                    Text(statusTitle)
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(statusColor.opacity(0.15))
-                        .foregroundStyle(statusColor)
-                        .clipShape(Capsule())
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.primary)
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(statusTitle)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(statusColor)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(statusColor.opacity(0.14), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(statusColor.opacity(0.28), lineWidth: 0.5)
+                    )
                 }
+
                 Text(statusSubtitle)
-                    .font(.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Button("立即截图 (⌃⌥A)") {
-                coordinator.beginScreenshotCapture(excludeAppWindows: true)
-            }
-            .buttonStyle(.bordered)
-
-            if coordinator.kvmRole != .idle {
-                Button("切回本机控制 (⌃⌥Esc)") {
-                    coordinator.forceReturnLocalControl()
+            HStack(spacing: 8) {
+                ConsolePillButton(
+                    "立即截图",
+                    systemImage: "camera.viewfinder",
+                    keycap: "⌃⌥A",
+                    tone: .accent
+                ) {
+                    coordinator.beginScreenshotCapture(excludeAppWindows: true)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-            }
 
-            if !coordinator.connectedPeers.isEmpty || isSessionConnecting {
-                Button(coordinator.connectedPeers.isEmpty ? "取消连接" : "全部断开") {
-                    coordinator.disconnect()
+                if coordinator.kvmRole != .idle {
+                    ConsolePillButton(
+                        "切回本机",
+                        systemImage: "arrow.uturn.backward.circle.fill",
+                        keycap: "⌃⌥Esc",
+                        tone: .orange
+                    ) {
+                        coordinator.forceReturnLocalControl()
+                    }
                 }
-                .buttonStyle(.bordered)
+
+                if !coordinator.connectedPeers.isEmpty || isSessionConnecting {
+                    ConsolePillButton(
+                        coordinator.connectedPeers.isEmpty ? "取消连接" : "全部断开",
+                        systemImage: "power",
+                        tone: .dangerSubtle
+                    ) {
+                        coordinator.disconnect()
+                    }
+                }
             }
         }
-        .padding(10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color.primary.opacity(0.042), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.085), lineWidth: 0.6)
+        )
     }
 
     private var accessibilityWarningCard: some View {
         HStack(spacing: 12) {
-            Image(systemName: "hand.raised.fill")
-                .font(.title2)
-                .foregroundStyle(.orange)
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.orange.opacity(0.18))
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.orange)
+            }
+            .frame(width: 34, height: 34)
+
             VStack(alignment: .leading, spacing: 2) {
                 Text("需要授予「辅助功能」权限")
-                    .font(.headline)
+                    .font(.system(size: 13, weight: .semibold))
                 Text("跨屏捕获与注入键鼠事件需要开启系统辅助功能权限。授权完成后切回本窗口将自动生效。")
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("重新检测") {
+            ConsolePillButton("重新检测", compact: true) {
                 coordinator.refreshPermissionsAndNetworkInfo()
             }
-            .buttonStyle(.bordered)
-            Button("前往授权") {
+            ConsolePillButton("前往授权", tone: .orange, compact: true) {
                 coordinator.requestAccessibilityPermission()
             }
-            .buttonStyle(.borderedProminent)
         }
         .padding(12)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.orange.opacity(0.4), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.7)
         )
     }
 
     private var screenCaptureWarningCard: some View {
         HStack(spacing: 12) {
-            Image(systemName: "camera.viewfinder")
-                .font(.title2)
-                .foregroundStyle(.blue)
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.blue.opacity(0.18))
+                Image(systemName: "camera.viewfinder")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.blue)
+            }
+            .frame(width: 34, height: 34)
+
             VStack(alignment: .leading, spacing: 2) {
                 Text("截图需要「屏幕录制」权限")
-                    .font(.headline)
+                    .font(.system(size: 13, weight: .semibold))
                 Text("使用高清无损区域截图、标注与局域网贴图共享前，请允许屏幕录制权限。")
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("重新检测") {
+            ConsolePillButton("重新检测", compact: true) {
                 coordinator.refreshPermissionsAndNetworkInfo()
             }
-            .buttonStyle(.bordered)
-            Button("前往授权") {
+            ConsolePillButton("前往授权", tone: .accent, compact: true) {
                 coordinator.requestScreenCapturePermission()
             }
-            .buttonStyle(.borderedProminent)
         }
         .padding(12)
-        .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.blue.opacity(0.35), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.blue.opacity(0.30), lineWidth: 0.7)
         )
     }
 
@@ -229,243 +284,331 @@ public struct MainView: View {
         remoteAccepted: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: "lock.shield.fill")
-                    .font(.title2)
-                    .foregroundStyle(.blue)
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.18))
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .frame(width: 36, height: 36)
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text("安全配对码确认 — \(remoteName) (\(remotePlatform.displayName))")
-                        .font(.headline)
+                        .font(.system(size: 13.5, weight: .semibold))
                     Text("请核对两台设备上显示的 6 位安全配对码是否完全一致（\(remoteID.prefix(8))）")
-                        .font(.caption)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Text(code)
-                    .font(.system(size: 28, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.blue)
+                    .font(.system(size: 26, weight: .bold, design: .monospaced))
+                    .tracking(3)
+                    .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
-                    .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 0.6)
+                    )
             }
 
             HStack {
                 if localAccepted && !remoteAccepted {
                     Label("本机已同意，正在等待对方确认…", systemImage: "hourglass")
-                        .font(.subheadline)
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else {
                     Text(remoteAccepted ? "对方已同意配对，请在本机确认：" : "确认后将建立端到端加密连接并记住该设备。")
-                        .font(.caption)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("拒绝") {
+                ConsolePillButton("拒绝", tone: .dangerSubtle, compact: true) {
                     coordinator.respondToPairing(accepted: false)
                 }
-                .buttonStyle(.bordered)
                 if !localAccepted {
-                    Button("确认配对并记住此设备") {
+                    ConsolePillButton("确认配对并记住此设备", tone: .accent, compact: true) {
                         coordinator.respondToPairing(accepted: true)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
         }
-        .padding(12)
-        .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .padding(13)
+        .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.blue.opacity(0.4), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.7)
         )
     }
 
     private func noticeBanner(_ text: String) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Image(systemName: "info.circle.fill")
-                .foregroundStyle(.blue)
+                .font(.system(size: 12.5))
+                .foregroundStyle(Color.accentColor)
             Text(text)
-                .font(.subheadline)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary.opacity(0.9))
             Spacer()
         }
-        .padding(10)
-        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.5)
+        )
     }
 
     // MARK: - 分页 2：截图标注与保存路径
 
     private var screenshotTabView: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Label("1:1 高清截图标注与局域网共享", systemImage: "camera.viewfinder")
-                            .font(.headline)
-                        Spacer()
-                        Button("立即区域截图 (⌃⌥A)") {
-                            coordinator.beginScreenshotCapture(excludeAppWindows: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        if coordinator.pinnedScreenshotCount > 0 {
-                            Button("关闭全部贴图 (\(coordinator.pinnedScreenshotCount))") {
-                                coordinator.closeAllPinnedScreenshots()
+        VStack(alignment: .leading, spacing: 14) {
+            ConsoleGlassCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    ConsoleSectionHeader(
+                        symbol: "camera.viewfinder",
+                        tint: .accentColor,
+                        title: "1:1 高清截图标注与局域网共享",
+                        subtitle: "冻屏自动捕获应用窗口 · 结束标注不会打断当前前台应用"
+                    ) {
+                        HStack(spacing: 8) {
+                            if coordinator.pinnedScreenshotCount > 0 {
+                                ConsolePillButton("关闭贴图 (\(coordinator.pinnedScreenshotCount))", systemImage: "pin.slash", compact: true) {
+                                    coordinator.closeAllPinnedScreenshots()
+                                }
                             }
-                            .buttonStyle(.bordered)
+                            ConsolePillButton("立即区域截图", systemImage: "camera.viewfinder", keycap: "⌃⌥A", tone: .accent, compact: true) {
+                                coordinator.beginScreenshotCapture(excludeAppWindows: true)
+                            }
                         }
                     }
 
-                    Text("全局按 ⌃ Control + ⌥ Option + A 冻屏框选（截图结束不会唤起本控制台窗口），支持 8 手柄调整、像素放大镜取色、矩形/椭圆/箭头/画笔/荧光笔/马赛克/文字/橡皮擦与撤销重做。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Divider().opacity(0.45)
 
-                    Divider()
-
-                    Toggle("按 F1 一键触发区域截图", isOn: $coordinator.isF1ScreenshotEnabled)
-                    Toggle("收到对端局域网直享截图时自动弹出桌面置顶贴图", isOn: $coordinator.isAutoPinRemoteScreenshotEnabled)
-                    Toggle("收到对端共享截图时自动保存到下方截图目录", isOn: $coordinator.isArchiveIncomingScreenshotEnabled)
+                    ConsoleToggleRow(
+                        "按 F1 一键触发区域截图",
+                        subtitle: "在主机与受控从机上按下 F1 均可直接在当前屏幕开启冻屏截图标注",
+                        isOn: $coordinator.isF1ScreenshotEnabled
+                    )
+                    ConsoleToggleRow(
+                        "收到对端局域网直享截图时自动弹出桌面置顶贴图",
+                        subtitle: "贴图支持滚轮 25%–300% 缩放、右键调节透明度与一键复制保存",
+                        isOn: $coordinator.isAutoPinRemoteScreenshotEnabled
+                    )
+                    ConsoleToggleRow(
+                        "收到对端共享截图时自动归档保存到截图目录",
+                        subtitle: "同时自动写入本机系统剪贴板，可直接 ⌘V 粘贴",
+                        isOn: $coordinator.isArchiveIncomingScreenshotEnabled
+                    )
                 }
-                .padding(8)
             }
 
-            GroupBox {
+            ConsoleGlassCard {
                 VStack(alignment: .leading, spacing: 12) {
-                    Label("截图保存位置与保存方式", systemImage: "folder")
-                        .font(.headline)
+                    ConsoleSectionHeader(
+                        symbol: "folder.fill",
+                        tint: .blue,
+                        title: "截图保存位置与存储方式"
+                    )
 
-                    Toggle("点击保存 / 按 ⌘S 时直接一键自动保存到默认截图目录（不弹出保存框）", isOn: $coordinator.isAutoSaveScreenshotEnabled)
+                    ConsoleToggleRow(
+                        "点击保存 / 按 ⌘S 时直接一键自动保存到默认截图目录",
+                        subtitle: "关闭时每次保存都会弹出系统路径选择框",
+                        isOn: $coordinator.isAutoSaveScreenshotEnabled
+                    )
 
-                    HStack {
-                        Text("当前截图保存目录：")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text(coordinator.screenshotSaveDirectoryURL.path)
-                            .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Button("打开目录") {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "externaldrive")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                            Text(coordinator.screenshotSaveDirectoryURL.path)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.primary.opacity(0.85))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                        )
+
+                        ConsolePillButton("打开目录", compact: true) {
                             coordinator.openScreenshotSaveDirectoryInFinder()
                         }
-                        .buttonStyle(.bordered)
-                        Button("恢复默认") {
+                        ConsolePillButton("恢复默认", compact: true) {
                             coordinator.resetScreenshotDirectoryToDefault()
                         }
-                        .buttonStyle(.bordered)
-                        Button("更改目录…") {
+                        ConsolePillButton("更改目录…", tone: .accent, compact: true) {
                             coordinator.chooseScreenshotSaveDirectory()
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                 }
-                .padding(8)
             }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("截图与贴图常用快捷键")
-                        .font(.headline)
-                    Text("• 选区与调色：`C` 复制当前像素 `#RRGGBB` 色值；方向键微调 1px 选区；右键可退出绘图工具或取消截图")
-                    Text("• 桌面贴图：`T` 或 `F3` 置顶贴图，贴图窗口上滚轮缩放 `25%–300%`，右键调节透明度 `100%/80%/50%`，双击或 `Esc` 关闭")
-                    Text("• 局域网直享：`⌘ + Enter`（Windows 为 `Ctrl + Enter`）直接推送到对端桌面并写入对端剪贴板")
+            ConsoleGlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    ConsoleSectionHeader(
+                        symbol: "sparkles.rectangle.stack",
+                        tint: .indigo,
+                        title: "截图与贴图常用快捷键"
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        screenshotTipRow("选区与调色", "C 复制当前像素 #RRGGBB 色值；方向键微调 1px；右键退出工具或取消截图")
+                        screenshotTipRow("标注增强", "直线/箭头按 Shift 画 45° 直线；文字输入时鼠标滚轮实时调节字号")
+                        screenshotTipRow("桌面贴图", "T 或 F3 置顶贴图，滚轮缩放 25%–300%，右键切透明度 100%/80%/50%")
+                        screenshotTipRow("局域网直享", "⌘ + Enter（Windows 为 Ctrl + Enter）直享到对端桌面与剪贴板")
+                    }
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    private func screenshotTipRow(_ label: String, _ desc: String) -> some View {
+        HStack(spacing: 10) {
+            ConsoleKeycap(text: label)
+                .frame(width: 88, alignment: .leading)
+            Text(desc)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer()
         }
     }
 
     // MARK: - 分页 3：文件传输与存储设置
 
     private var filesAndStorageTabView: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            GroupBox {
+        VStack(alignment: .leading, spacing: 14) {
+            ConsoleGlassCard {
                 VStack(alignment: .leading, spacing: 12) {
-                    Label("文件接收保存目录与拖拽投送设置", systemImage: "externaldrive.badge.checkmark")
-                        .font(.headline)
+                    ConsoleSectionHeader(
+                        symbol: "externaldrive.badge.checkmark",
+                        tint: .teal,
+                        title: "文件接收目录与边缘投送设置"
+                    )
 
-                    HStack {
-                        Text("接收文件保存目录：")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text(coordinator.dropDirectoryURL.path)
-                            .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Button("打开目录") {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                            Text(coordinator.dropDirectoryURL.path)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.primary.opacity(0.85))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                        )
+
+                        ConsolePillButton("打开目录", compact: true) {
                             coordinator.openDropDirectoryInFinder()
                         }
-                        .buttonStyle(.bordered)
-                        Button("恢复默认下载") {
+                        ConsolePillButton("恢复默认", compact: true) {
                             coordinator.resetDropDirectoryToDefault()
                         }
-                        .buttonStyle(.bordered)
-                        Button("更改保存位置…") {
+                        ConsolePillButton("更改位置…", tone: .accent, compact: true) {
                             coordinator.chooseDropDirectory()
                         }
-                        .buttonStyle(.borderedProminent)
                     }
 
-                    Toggle("按发送设备名称自动分目录存放收到的文件", isOn: $coordinator.isSubfolderPerPeerEnabled)
-                    Toggle("开启屏幕边缘拖拽热区浮窗投送（靠近已连接设备的屏幕边缘自动弹出）", isOn: $coordinator.isEdgeDropEnabled)
+                    Divider().opacity(0.45)
+
+                    ConsoleToggleRow(
+                        "按发送设备名称自动分目录存放收到的文件",
+                        subtitle: "多机协同传文件时便于区分来源设备",
+                        isOn: $coordinator.isSubfolderPerPeerEnabled
+                    )
+                    ConsoleToggleRow(
+                        "开启屏幕边缘拖拽热区浮窗投送",
+                        subtitle: "拖着文件或文件夹靠近已连接设备的屏幕边缘自动浮出投送窗口",
+                        isOn: $coordinator.isEdgeDropEnabled
+                    )
                 }
-                .padding(8)
             }
 
-            GroupBox {
+            ConsoleGlassCard {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Label("局域网极速文件传输", systemImage: "arrow.up.arrow.down.circle.fill")
-                            .font(.headline)
-                        Spacer()
-                        if coordinator.connectedPeers.count > 1 {
-                            Picker("目标设备", selection: Binding(
-                                get: { coordinator.selectedTransferTargetPeerID ?? coordinator.connectedPeers.first?.deviceID ?? "" },
-                                set: { coordinator.selectedTransferTargetPeerID = $0 }
-                            )) {
-                                ForEach(coordinator.connectedPeers) { peer in
-                                    Text(peer.deviceName).tag(peer.deviceID)
+                    ConsoleSectionHeader(
+                        symbol: "paperplane.fill",
+                        tint: .accentColor,
+                        title: "局域网极速文件传输",
+                        subtitle: "SHA-256 逐文件完整性校验 · 支持文件夹递归与断点安全清理"
+                    ) {
+                        HStack(spacing: 8) {
+                            if coordinator.connectedPeers.count > 1 {
+                                Picker("目标设备", selection: Binding(
+                                    get: { coordinator.selectedTransferTargetPeerID ?? coordinator.connectedPeers.first?.deviceID ?? "" },
+                                    set: { coordinator.selectedTransferTargetPeerID = $0 }
+                                )) {
+                                    ForEach(coordinator.connectedPeers) { peer in
+                                        Text(peer.deviceName).tag(peer.deviceID)
+                                    }
                                 }
+                                .frame(width: 170)
                             }
-                            .frame(width: 180)
-                        }
-                        Button("同步剪贴板") {
-                            coordinator.syncClipboardNow()
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(coordinator.connectedPeers.isEmpty)
+                            ConsolePillButton(
+                                "同步剪贴板",
+                                systemImage: "doc.on.clipboard",
+                                compact: true,
+                                isDisabled: coordinator.connectedPeers.isEmpty
+                            ) {
+                                coordinator.syncClipboardNow()
+                            }
 
-                        Button("选择文件/文件夹发送…") {
-                            coordinator.pickAndSendFiles()
+                            ConsolePillButton(
+                                "选择文件发送…",
+                                systemImage: "plus",
+                                tone: .accent,
+                                compact: true,
+                                isDisabled: coordinator.connectedPeers.isEmpty
+                            ) {
+                                coordinator.pickAndSendFiles()
+                            }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(coordinator.connectedPeers.isEmpty)
                     }
 
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(
-                                isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.35),
-                                style: StrokeStyle(lineWidth: 2, dash: [6, 4])
+                                isDropTargeted ? Color.accentColor : Color.primary.opacity(0.18),
+                                style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
                             )
                             .background(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(isDropTargeted ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.05))
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(isDropTargeted ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.025))
                             )
-                        VStack(spacing: 5) {
-                            Image(systemName: "tray.and.arrow.up.fill")
-                                .font(.title2)
-                                .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
-                            Text("可将文件或文件夹直接拖入此处，或直接拖向桌面任意已连设备的屏幕边缘")
-                                .font(.caption)
+                        VStack(spacing: 6) {
+                            ZStack {
+                                Circle()
+                                    .fill((isDropTargeted ? Color.accentColor : Color.secondary).opacity(0.14))
+                                    .frame(width: 34, height: 34)
+                                Image(systemName: "tray.and.arrow.up.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
+                            }
+                            Text("将文件或文件夹拖入此处，或直接拖向桌面任意已连设备的屏幕边缘")
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
                         .padding(14)
                     }
-                    .frame(height: 82)
+                    .frame(height: 92)
                     .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
                         handleSwiftUIDrop(providers: providers)
                     }
@@ -473,29 +616,27 @@ public struct MainView: View {
                     if !coordinator.transferRecords.isEmpty {
                         HStack {
                             Text("传输记录")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("清空已完成") {
+                            ConsolePillButton("清空已完成", compact: true) {
                                 coordinator.clearCompletedTransfers()
                             }
-                            .buttonStyle(.plain)
-                            .font(.caption)
-                            .foregroundStyle(.blue)
                         }
 
-                        VStack(spacing: 8) {
+                        VStack(spacing: 7) {
                             ForEach(coordinator.transferRecords.prefix(12)) { record in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 8) {
                                         Image(systemName: record.direction == .sending ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                                            .font(.system(size: 13.5))
                                             .foregroundStyle(record.direction == .sending ? .blue : .green)
                                         Text(record.title)
-                                            .font(.subheadline)
+                                            .font(.system(size: 12.5, weight: .medium))
                                             .lineLimit(1)
                                         Spacer()
                                         Text("\(byteCountString(record.completedBytes)) / \(byteCountString(record.totalBytes))")
-                                            .font(.caption.monospacedDigit())
+                                            .font(.system(size: 11.5, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                     }
                                     switch record.status {
@@ -503,21 +644,24 @@ public struct MainView: View {
                                         ProgressView(value: record.fractionCompleted)
                                     case .completed:
                                         Text("传输完成（已写入剪贴板并完成 SHA-256 校验）")
-                                            .font(.caption2)
+                                            .font(.system(size: 11))
                                             .foregroundStyle(.green)
                                     case .failed(let reason):
                                         Text("失败：\(reason)")
-                                            .font(.caption2)
+                                            .font(.system(size: 11))
                                             .foregroundStyle(.red)
                                     }
                                 }
-                                .padding(8)
-                                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                .padding(10)
+                                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.075), lineWidth: 0.5)
+                                )
                             }
                         }
                     }
                 }
-                .padding(8)
             }
         }
     }
@@ -525,71 +669,131 @@ public struct MainView: View {
     // MARK: - 分页 4：本机信息与已信任设备
 
     private var securityAndTrustTabView: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("本机网络信息与服务端口", systemImage: "desktopcomputer")
-                        .font(.headline)
-                    HStack {
-                        Text("设备名称")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(coordinator.localDeviceName)
-                            .fontWeight(.medium)
+        VStack(alignment: .leading, spacing: 14) {
+            ConsoleGlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    ConsoleSectionHeader(
+                        symbol: "desktopcomputer",
+                        tint: .blue,
+                        title: "本机网络节点信息",
+                        subtitle: "供同一局域网设备发现或手动直连输入"
+                    ) {
+                        if let firstIP = coordinator.localIPAddresses.first {
+                            ConsolePillButton(
+                                didCopyLocalIP ? "已复制 IP" : "复制地址",
+                                systemImage: didCopyLocalIP ? "checkmark" : "doc.on.doc",
+                                compact: true
+                            ) {
+                                let portSuffix = coordinator.listeningPort.map { ":\($0)" } ?? ""
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("\(firstIP)\(portSuffix)", forType: .string)
+                                didCopyLocalIP = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    didCopyLocalIP = false
+                                }
+                            }
+                        }
                     }
-                    HStack {
-                        Text("监听端口")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(coordinator.listeningPort.map(String.init) ?? "未启动")
-                            .font(.system(.body, design: .monospaced))
-                    }
-                    HStack(alignment: .top) {
-                        Text("局域网 IP")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(coordinator.localIPAddresses.isEmpty ? "无活跃局域网连接" : coordinator.localIPAddresses.joined(separator: " · "))
-                            .font(.system(.caption, design: .monospaced))
-                            .multilineTextAlignment(.trailing)
+
+                    HStack(spacing: 10) {
+                        infoMetricTile(
+                            title: "本机名称",
+                            value: coordinator.localDeviceName,
+                            monospaced: false
+                        )
+                        infoMetricTile(
+                            title: "TCP 监听端口",
+                            value: coordinator.listeningPort.map(String.init) ?? "未启动",
+                            monospaced: true
+                        )
+                        infoMetricTile(
+                            title: "局域网 IPv4 地址",
+                            value: coordinator.localIPAddresses.isEmpty ? "无活跃局域网" : coordinator.localIPAddresses.joined(separator: " · "),
+                            monospaced: true
+                        )
                     }
                 }
-                .padding(8)
             }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("已信任的免确认自动连接设备（Curve25519 + Ed25519 公钥锁定）", systemImage: "checkmark.seal.fill")
-                        .font(.headline)
+            ConsoleGlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    ConsoleSectionHeader(
+                        symbol: "checkmark.seal.fill",
+                        tint: .green,
+                        title: "已信任设备列表",
+                        subtitle: "Curve25519 + Ed25519 双向公钥指纹锁定 · 下次发现免确认自动直连"
+                    )
 
                     if coordinator.trustedPeers.isEmpty {
-                        Text("暂无已信任设备。首次配对通过 6 位安全确认码后会自动保存公钥指纹。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .foregroundStyle(.secondary)
+                            Text("暂无已信任设备。首次配对通过 6 位安全确认码后会自动保存公钥指纹。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     } else {
-                        ForEach(coordinator.trustedPeers) { peer in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(peer.deviceName)
-                                        .font(.subheadline.weight(.medium))
-                                    Text("ID: \(peer.deviceID.prefix(12))…")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                        VStack(spacing: 7) {
+                            ForEach(coordinator.trustedPeers) { peer in
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.green.opacity(0.14))
+                                        Image(systemName: "key.fill")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(.green)
+                                    }
+                                    .frame(width: 28, height: 28)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(peer.deviceName)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                        Text("指纹 ID: \(peer.deviceID.prefix(12))…")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    ConsolePillButton("取消信任", tone: .dangerSubtle, compact: true) {
+                                        coordinator.removeTrustedPeer(peer)
+                                    }
                                 }
-                                Spacer()
-                                Button("取消信任") {
-                                    coordinator.removeTrustedPeer(peer)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                                )
                             }
-                            .padding(8)
-                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
                 }
-                .padding(8)
             }
         }
+    }
+
+    private func infoMetricTile(title: String, value: String, monospaced: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(monospaced ? .system(size: 13, weight: .semibold, design: .monospaced) : .system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
     }
 
     // MARK: - 状态指示
@@ -602,35 +806,18 @@ public struct MainView: View {
     private var statusColor: Color {
         switch coordinator.kvmRole {
         case .controllingPeer:
-            return .purple
+            return .blue
         case .controlledByPeer:
-            return .orange
+            return .purple
         case .idle:
             if !coordinator.connectedPeers.isEmpty {
                 return .green
             }
             switch coordinator.sessionState {
             case .connected: return .green
-            case .connecting, .awaitingPairing: return .blue
+            case .connecting, .awaitingPairing: return .orange
             case .error: return .red
             case .idle: return .secondary
-            }
-        }
-    }
-
-    private var statusIconName: String {
-        switch coordinator.kvmRole {
-        case .controllingPeer: return "cursorarrow.motionlines"
-        case .controlledByPeer: return "display.and.arrow.down"
-        case .idle:
-            if !coordinator.connectedPeers.isEmpty {
-                return "link.circle.fill"
-            }
-            switch coordinator.sessionState {
-            case .connected: return "link.circle.fill"
-            case .connecting, .awaitingPairing: return "lock.rotation"
-            case .error: return "exclamationmark.triangle.fill"
-            case .idle: return "keyboard.badge.ellipsis"
             }
         }
     }
