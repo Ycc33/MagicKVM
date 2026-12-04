@@ -32,18 +32,19 @@ use windows_sys::Win32::UI::Shell::{
     HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
-    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
-    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_THICKFRAME,
+    AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+    MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use crate::canvas_ui::{BrandEmblemMode, PixelCanvas};
@@ -424,6 +425,13 @@ pub fn run_gui() {
             return;
         }
 
+        // 允许普通权限的二次启动实例向已提权主窗口发送单实例前置激活消息
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd,
+            WM_APP_ACTIVATE_INSTANCE,
+            MSGFLT_ALLOW,
+            std::ptr::null_mut(),
+        );
         enable_dark_window_frame(hwnd);
         DragAcceptFiles(hwnd, 1);
         let _ = RegisterHotKey(hwnd, ID_HK_SNIP_CAA, MOD_CONTROL | MOD_ALT, 0x41);

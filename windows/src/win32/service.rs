@@ -296,8 +296,13 @@ unsafe extern "system" fn service_main_entry(
             }
             if consecutive_restarts < 5 {
                 let delay_ms = 1000u32.saturating_mul(consecutive_restarts + 1);
-                if WaitForSingleObject(stop_event, delay_ms) == WAIT_OBJECT_0 {
+                let backoff_handles = [stop_event, session_event];
+                let backoff_wait = WaitForMultipleObjects(2, backoff_handles.as_ptr(), 0, delay_ms);
+                if backoff_wait == WAIT_OBJECT_0 {
                     break;
+                }
+                if backoff_wait == WAIT_OBJECT_0 + 1 {
+                    consecutive_restarts = 0;
                 }
                 let sid = WTSGetActiveConsoleSessionId();
                 if is_valid_interactive_session(sid)
