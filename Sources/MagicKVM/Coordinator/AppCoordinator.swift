@@ -1797,7 +1797,9 @@ extension AppCoordinator: InputInjectorDelegate {
                 forClasses: [NSURL.self],
                 options: [.urlReadingFileURLsOnly: true]
             ) as? [URL]
-            isRemoteDraggingFiles = !(urls?.isEmpty ?? true)
+            let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+            let hasPromise = dragPasteboard.availableType(from: promiseTypes) != nil
+            isRemoteDraggingFiles = !(urls?.isEmpty ?? true) || hasPromise
         }
         guard isRemoteDraggingFiles else { return }
 

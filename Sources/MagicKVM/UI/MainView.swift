@@ -897,31 +897,115 @@ public struct MainView: View {
     }
 
     private func handleSwiftUIDrop(providers: [NSItemProvider]) -> Bool {
+        let baseCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let stagingDir = baseCache
+            .appendingPathComponent("MagicKVM/OutgoingStaging", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+
         let lock = NSLock()
         var urls: [URL] = []
+        var usedStaging = false
         let group = DispatchGroup()
+        var handledAny = false
 
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                defer { group.leave() }
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                handledAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let rawURL: URL?
+                    if let data = item as? Data, let u = URL(dataRepresentation: data, relativeTo: nil), u.isFileURL {
+                        rawURL = u
+                    } else if let u = item as? URL, u.isFileURL {
+                        rawURL = u
+                    } else {
+                        rawURL = nil
+                    }
+
+                    guard let fileURL = rawURL else {
+                        group.leave()
+                        return
+                    }
+
+                    if FileTransferEngine.needsImmediateStaging(url: fileURL) {
+                        let staged = FileTransferEngine.stageTransientURLIfNeeded(fileURL, into: stagingDir)
+                        if staged != fileURL {
+                            lock.lock()
+                            usedStaging = true
+                            urls.append(staged)
+                            lock.unlock()
+                            group.leave()
+                            return
+                        }
+                        if provider.hasItemConformingToTypeIdentifier(UTType.data.identifier) {
+                            provider.loadFileRepresentation(forTypeIdentifier: UTType.data.identifier) { tempURL, _ in
+                                defer { group.leave() }
+                                if let tempURL {
+                                    let copied = Self.copyRepresentation(tempURL, preferredName: fileURL.lastPathComponent, into: stagingDir)
+                                    lock.lock()
+                                    if let copied {
+                                        usedStaging = true
+                                        urls.append(copied)
+                                    } else {
+                                        urls.append(fileURL)
+                                    }
+                                    lock.unlock()
+                                } else {
+                                    lock.lock()
+                                    urls.append(fileURL)
+                                    lock.unlock()
+                                }
+                            }
+                            return
+                        }
+                    }
+
                     lock.lock()
-                    urls.append(url)
+                    urls.append(fileURL)
                     lock.unlock()
-                } else if let url = item as? URL, url.isFileURL {
-                    lock.lock()
-                    urls.append(url)
-                    lock.unlock()
+                    group.leave()
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                handledAny = true
+                group.enter()
+                let suggested = provider.suggestedName
+                provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { tempURL, _ in
+                    defer { group.leave() }
+                    guard let tempURL else { return }
+                    let name = suggested?.isEmpty == false ? suggested! : tempURL.lastPathComponent
+                    if let copied = Self.copyRepresentation(tempURL, preferredName: name, into: stagingDir) {
+                        lock.lock()
+                        usedStaging = true
+                        urls.append(copied)
+                        lock.unlock()
+                    }
                 }
             }
         }
 
         group.notify(queue: .main) {
+            let cleanup = usedStaging ? stagingDir : nil
             if !urls.isEmpty {
-                coordinator.sendDroppedFiles(urls)
+                coordinator.sendDroppedFiles(urls, cleanupDirectory: cleanup)
+            } else if usedStaging {
+                try? FileManager.default.removeItem(at: stagingDir)
             }
         }
-        return !providers.isEmpty
+        return handledAny
+    }
+
+    private static func copyRepresentation(_ src: URL, preferredName: String, into stagingDir: URL) -> URL? {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            let safeName = (preferredName as NSString).lastPathComponent
+            let baseName = safeName.isEmpty ? "dropped-file" : safeName
+            let target = FileTransferEngine.uniqueDestinationURL(in: stagingDir, preferredName: baseName)
+            try fm.copyItem(at: src, to: target)
+            return target
+        } catch {
+            return nil
+        }
     }
 }

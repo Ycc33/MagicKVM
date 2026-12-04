@@ -1356,7 +1356,9 @@ public final class InputCapture: @unchecked Sendable {
                 forClasses: [NSURL.self],
                 options: [.urlReadingFileURLsOnly: true]
             ) as? [URL]
-            isDraggingLocalFiles = !(urls?.isEmpty ?? true)
+            let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+            let hasPromise = dragPasteboard.availableType(from: promiseTypes) != nil
+            isDraggingLocalFiles = !(urls?.isEmpty ?? true) || hasPromise
         }
 
         guard isDraggingLocalFiles else { return }
