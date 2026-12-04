@@ -1115,8 +1115,8 @@ unsafe fn execute_action(hwnd: HWND, action: UiAction) {
             let path_w = to_w(&dir.to_string_lossy());
             ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
         }
-        UiAction::InstallInputService => coord.install_or_update_input_service(),
-        UiAction::UninstallInputService => coord.uninstall_input_service(),
+        UiAction::InstallInputService => coord.install_or_update_input_service(hwnd),
+        UiAction::UninstallInputService => coord.uninstall_input_service(hwnd),
         UiAction::RefreshInputService => coord.refresh_input_service_status(true),
         UiAction::SyncClipboard => coord.sync_clipboard_now(),
         UiAction::OpenShotDir => {
@@ -2683,10 +2683,19 @@ fn draw_tab_security(
         flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     });
 
+    let (sub_text, sub_color) = match &snap.input_service_notice {
+        Some((true, msg)) => (msg.as_str(), COLOR_RED),
+        Some((false, msg)) if snap.input_service_busy => (msg.as_str(), COLOR_ORANGE),
+        Some((false, msg)) => (msg.as_str(), COLOR_GREEN),
+        None => (
+            "将服务安装至 Program Files 并以 LocalSystem 权限注入输入，解决 UAC 安全桌面及提权弹窗下鼠标失效问题。",
+            TEXT_SECONDARY,
+        ),
+    };
     texts.push(TextCmd {
-        text: "将服务安装至 Program Files 并以 LocalSystem 权限注入输入，解决 UAC 安全桌面及提权弹窗下鼠标失效问题。".into(),
+        text: sub_text.into(),
         rect: make_rect(lx, sy + (22.0 * s) as i32, row_w, (18.0 * s) as i32),
-        color_rgb: TEXT_SECONDARY,
+        color_rgb: sub_color,
         font_kind: FontKind::Caption,
         flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     });
