@@ -85,10 +85,12 @@ public final class FileTransferEngine: @unchecked Sendable {
         let targetPeerID: String?
         let manifest: TransferManifest
         let sourceFiles: [Int: URL] // itemIndex -> local file URL
+        let cleanupDirectory: URL?
         var hasSentManifest: Bool = false
         var hasCompletedBatch: Bool = false
         var currentItemIndex: Int = 0
         var currentHandle: FileHandle?
+        var currentSecurityScopedURL: URL?
         var currentHasher: SHA256?
         var currentOffset: UInt64 = 0
         var sentBytes: UInt64 = 0
@@ -144,6 +146,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         queue.async {
             for job in self.outgoingQueue {
                 try? job.currentHandle?.close()
+                self.cleanupOutgoingJobLocked(job)
                 self.emitProgress(
                     id: job.manifest.batchID,
                     direction: .sending,
@@ -185,6 +188,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             for job in self.outgoingQueue {
                 if job.targetPeerID == peerID {
                     try? job.currentHandle?.close()
+                    self.cleanupOutgoingJobLocked(job)
                     self.emitProgress(
                         id: job.manifest.batchID,
                         direction: .sending,
@@ -211,14 +215,30 @@ public final class FileTransferEngine: @unchecked Sendable {
     }
 
     /// 发起多文件/目录发送（targetPeerID 为 nil 时默认发送到当前主连接或任意拉取端）
-    public func enqueueSend(urls: [URL], purpose: TransferPurpose, targetPeerID: String? = nil) throws -> TransferProgressRecord {
+    public func enqueueSend(
+        urls: [URL],
+        purpose: TransferPurpose,
+        targetPeerID: String? = nil,
+        cleanupDirectory: URL? = nil
+    ) throws -> TransferProgressRecord {
         let localURLs = urls.filter { $0.isFileURL }
         guard !localURLs.isEmpty else {
+            if let cleanupDirectory {
+                try? FileManager.default.removeItem(at: cleanupDirectory)
+            }
             throw FileTransferError.emptySelection
         }
 
         let batchID = UUID().uuidString
-        let scan = try Self.buildManifest(batchID: batchID, purpose: purpose, urls: localURLs)
+        let scan: (manifest: TransferManifest, sourceFiles: [Int: URL])
+        do {
+            scan = try Self.buildManifest(batchID: batchID, purpose: purpose, urls: localURLs)
+        } catch {
+            if let cleanupDirectory {
+                try? FileManager.default.removeItem(at: cleanupDirectory)
+            }
+            throw error
+        }
         let initialRecord = TransferProgressRecord(
             id: batchID,
             direction: .sending,
@@ -231,7 +251,12 @@ public final class FileTransferEngine: @unchecked Sendable {
         )
 
         queue.async {
-            let job = OutgoingJob(targetPeerID: targetPeerID, manifest: scan.manifest, sourceFiles: scan.sourceFiles)
+            let job = OutgoingJob(
+                targetPeerID: targetPeerID,
+                manifest: scan.manifest,
+                sourceFiles: scan.sourceFiles,
+                cleanupDirectory: cleanupDirectory
+            )
             let hasOtherForSameTarget = self.outgoingQueue.contains { $0.targetPeerID == targetPeerID }
             self.outgoingQueue.append(job)
             self.onProgressUpdate?(initialRecord)
@@ -318,7 +343,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                     )
                     return .transferBatchComplete(batchID: job.manifest.batchID)
                 }
-                outgoingQueue.remove(at: jobIndex)
+                let done = outgoingQueue.remove(at: jobIndex)
+                cleanupOutgoingJobLocked(done)
                 continue
             }
 
@@ -329,6 +355,11 @@ public final class FileTransferEngine: @unchecked Sendable {
 
             do {
                 if job.currentHandle == nil {
+                    let accessed = fileURL.startAccessingSecurityScopedResource()
+                    if accessed {
+                        job.currentSecurityScopedURL = fileURL
+                        outgoingQueue[jobIndex] = job
+                    }
                     job.currentHandle = try FileHandle(forReadingFrom: fileURL)
                     job.currentHasher = SHA256()
                     job.currentOffset = 0
@@ -362,10 +393,12 @@ public final class FileTransferEngine: @unchecked Sendable {
                 } else {
                     // 当前文件 EOF（包含 0 字节空文件场景）：直接有序返回 transferItemFinish
                     try job.currentHandle?.close()
+                    job.currentSecurityScopedURL?.stopAccessingSecurityScopedResource()
                     let digest = job.currentHasher?.finalize() ?? SHA256.hash(data: Data())
                     let shaHex = digest.map { String(format: "%02x", $0) }.joined()
 
                     job.currentHandle = nil
+                    job.currentSecurityScopedURL = nil
                     job.currentHasher = nil
                     job.currentOffset = 0
                     job.currentItemIndex += 1
@@ -378,16 +411,30 @@ public final class FileTransferEngine: @unchecked Sendable {
                     )
                 }
             } catch {
-                return failOutgoingJobLocked(at: jobIndex, reason: "读取文件 \(fileURL.lastPathComponent) 失败: \(error.localizedDescription)")
+                let nsErr = error as NSError
+                var reason = "读取文件 \(fileURL.lastPathComponent) 失败: \(error.localizedDescription)"
+                if nsErr.domain == NSCocoaErrorDomain
+                    && (nsErr.code == NSFileReadNoPermissionError || nsErr.code == NSFileWriteNoPermissionError) {
+                    reason += "（若从微信等沙盒 App 拖出，请先保存到桌面/访达，或在 Mac「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 MagicKVM）"
+                }
+                return failOutgoingJobLocked(at: jobIndex, reason: reason)
             }
         }
         return nil
+    }
+
+    private func cleanupOutgoingJobLocked(_ job: OutgoingJob) {
+        job.currentSecurityScopedURL?.stopAccessingSecurityScopedResource()
+        if let dir = job.cleanupDirectory {
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 
     private func failOutgoingJobLocked(at index: Int, reason: String) -> WireMessage? {
         guard index >= 0, index < outgoingQueue.count else { return nil }
         let job = outgoingQueue.remove(at: index)
         try? job.currentHandle?.close()
+        cleanupOutgoingJobLocked(job)
         emitProgress(
             id: job.manifest.batchID,
             direction: .sending,
