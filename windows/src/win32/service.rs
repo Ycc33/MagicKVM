@@ -8,8 +8,8 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_IO_PENDING,
     ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SERVICE_ALREADY_RUNNING,
-    ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
+    INVALID_HANDLE_VALUE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -60,8 +60,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
 };
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::input_ipc::{
     pipe_name_for_session, ready_event_name_for_session, stop_event_name_for_session,
@@ -573,6 +575,8 @@ fn eq_ascii_ignore_case(wide: &[u16], ascii: &[u8]) -> bool {
 }
 
 struct OwnedHandle(HANDLE);
+
+unsafe impl Send for OwnedHandle {}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -1404,8 +1408,31 @@ fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-pub fn launch_elevated_service_action(install: bool) -> Result<String, String> {
-    let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+fn clean_win32_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        p
+    }
+}
+
+pub struct ElevatedActionHandle {
+    process: OwnedHandle,
+    result_path: PathBuf,
+}
+
+unsafe impl Send for ElevatedActionHandle {}
+
+/// 必须在已 OleInitialize 的 UI 线程调用，确保 ShellExecuteExW("runas") 正确弹出前台 UAC 对话框
+pub fn start_elevated_service_action(
+    owner_hwnd: HWND,
+    install: bool,
+) -> Result<ElevatedActionHandle, String> {
+    let cur_exe = std::env::current_exe()
+        .map(clean_win32_path)
+        .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    let work_dir = cur_exe.parent().map(Path::to_path_buf);
     let result_path = std::env::temp_dir().join(format!(
         "magickvm-svc-{}.txt",
         uuid::Uuid::new_v4()
@@ -1420,15 +1447,20 @@ pub fn launch_elevated_service_action(install: bool) -> Result<String, String> {
     let verb_w = to_w("runas");
     let file_w = to_w(&cur_exe.to_string_lossy());
     let params_w = to_w(&params);
+    let dir_w = work_dir.as_ref().map(|d| to_w(&d.to_string_lossy()));
 
-    let wait_res = unsafe {
+    unsafe {
         let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
         sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        sei.hwnd = owner_hwnd;
         sei.lpVerb = verb_w.as_ptr();
         sei.lpFile = file_w.as_ptr();
         sei.lpParameters = params_w.as_ptr();
-        sei.nShow = SW_HIDE;
+        sei.lpDirectory = dir_w
+            .as_ref()
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+        sei.nShow = SW_SHOWNORMAL as i32;
 
         if ShellExecuteExW(&mut sei) == 0 {
             let err = GetLastError();
@@ -1444,8 +1476,19 @@ pub fn launch_elevated_service_action(install: bool) -> Result<String, String> {
             let _ = fs::remove_file(&result_path);
             return Err("无法跟踪提权服务配置进程".into());
         }
-        WaitForSingleObject(proc_handle.0, ELEVATED_ACTION_TIMEOUT_MS)
-    };
+        Ok(ElevatedActionHandle {
+            process: proc_handle,
+            result_path,
+        })
+    }
+}
+
+pub fn wait_elevated_service_action(handle: ElevatedActionHandle) -> Result<String, String> {
+    let ElevatedActionHandle {
+        process,
+        result_path,
+    } = handle;
+    let wait_res = unsafe { WaitForSingleObject(process.0, ELEVATED_ACTION_TIMEOUT_MS) };
 
     let text = fs::read_to_string(&result_path).ok();
     let _ = fs::remove_file(&result_path);

@@ -100,6 +100,7 @@ pub struct UiSnapshot {
     pub diagnostic_logging_enabled: bool,
     pub input_service_state: ServiceInstallState,
     pub input_service_busy: bool,
+    pub input_service_notice: Option<(bool, String)>,
     pub pinned_count: usize,
     pub drop_dir: PathBuf,
     pub screenshot_save_dir: PathBuf,
@@ -125,6 +126,7 @@ struct CoordinatorInner {
     diagnostic_logging_enabled: bool,
     input_service_state: ServiceInstallState,
     input_service_busy: bool,
+    input_service_notice: Option<(bool, String)>,
     pinned_count: usize,
     pending_remote_pins: Vec<Vec<u8>>,
     drop_dir: PathBuf,
@@ -382,6 +384,7 @@ impl WinCoordinator {
                     diagnostic_logging_enabled: settings.diagnostic_logging_enabled,
                     input_service_state: initial_service_state,
                     input_service_busy: false,
+                    input_service_notice: None,
                     pinned_count: 0,
                     pending_remote_pins: Vec::new(),
                     drop_dir,
@@ -483,6 +486,7 @@ impl WinCoordinator {
             diagnostic_logging_enabled: st.diagnostic_logging_enabled,
             input_service_state: st.input_service_state,
             input_service_busy: st.input_service_busy,
+            input_service_notice: st.input_service_notice.clone(),
             pinned_count: st.pinned_count,
             drop_dir: st.drop_dir.clone(),
             screenshot_save_dir: st.screenshot_save_dir.clone(),
@@ -675,69 +679,71 @@ impl WinCoordinator {
         self.config_dir.join("logs")
     }
 
-    pub fn install_or_update_input_service(self: &Arc<Self>) {
-        {
-            let mut st = self.inner.lock().unwrap();
-            if st.input_service_busy {
-                return;
-            }
-            st.input_service_busy = true;
-            st.last_notice = Some("正在请求管理员权限安装/更新系统级输入服务…".into());
-        }
-        self.notify_ui();
-
-        let coord = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("magickvm-svc-install".into())
-            .spawn(move || {
-                let res = service::launch_elevated_service_action(true);
-                coord.refresh_input_service_status(true);
-                {
-                    let mut st = coord.inner.lock().unwrap();
-                    st.input_service_busy = false;
-                    match res {
-                        Ok(msg) => {
-                            crate::diagnostics::info("service", &msg);
-                            st.last_notice = Some(msg);
-                        }
-                        Err(err) => {
-                            crate::diagnostics::warn("service", &err);
-                            st.last_notice = Some(err);
-                        }
-                    }
-                }
-                coord.notify_ui();
-            });
+    pub fn install_or_update_input_service(self: &Arc<Self>, owner_hwnd: HWND) {
+        self.trigger_elevated_service_action(owner_hwnd, true);
     }
 
-    pub fn uninstall_input_service(self: &Arc<Self>) {
+    pub fn uninstall_input_service(self: &Arc<Self>, owner_hwnd: HWND) {
+        self.agent_client.disconnect();
+        self.trigger_elevated_service_action(owner_hwnd, false);
+    }
+
+    fn trigger_elevated_service_action(self: &Arc<Self>, owner_hwnd: HWND, install: bool) {
+        let start_msg = if install {
+            "正在请求管理员权限安装/更新系统级输入服务…"
+        } else {
+            "正在请求管理员权限停止并卸载系统级输入服务…"
+        };
         {
             let mut st = self.inner.lock().unwrap();
             if st.input_service_busy {
                 return;
             }
             st.input_service_busy = true;
-            st.last_notice = Some("正在请求管理员权限停止并卸载系统级输入服务…".into());
+            st.input_service_notice = Some((false, start_msg.into()));
+            st.last_notice = Some(start_msg.into());
         }
-        self.agent_client.disconnect();
+        self.notify_ui();
+
+        let handle = match service::start_elevated_service_action(owner_hwnd, install) {
+            Ok(h) => h,
+            Err(err) => {
+                crate::diagnostics::warn("service", &err);
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.input_service_busy = false;
+                    st.input_service_notice = Some((true, err.clone()));
+                    st.last_notice = Some(err);
+                }
+                self.notify_ui();
+                return;
+            }
+        };
+
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.input_service_notice = Some((false, "已获取管理员授权，正在配置并启动系统服务…".into()));
+        }
         self.notify_ui();
 
         let coord = Arc::clone(self);
         let _ = std::thread::Builder::new()
-            .name("magickvm-svc-uninstall".into())
+            .name(if install { "magickvm-svc-install" } else { "magickvm-svc-uninstall" }.into())
             .spawn(move || {
-                let res = service::launch_elevated_service_action(false);
-                coord.refresh_input_service_status(false);
+                let res = service::wait_elevated_service_action(handle);
+                coord.refresh_input_service_status(install);
                 {
                     let mut st = coord.inner.lock().unwrap();
                     st.input_service_busy = false;
                     match res {
                         Ok(msg) => {
                             crate::diagnostics::info("service", &msg);
+                            st.input_service_notice = Some((false, msg.clone()));
                             st.last_notice = Some(msg);
                         }
                         Err(err) => {
                             crate::diagnostics::warn("service", &err);
+                            st.input_service_notice = Some((true, err.clone()));
                             st.last_notice = Some(err);
                         }
                     }
@@ -747,6 +753,7 @@ impl WinCoordinator {
     }
 
     pub fn refresh_input_service_status(&self, connect_if_running: bool) {
+        let mut connect_err: Option<String> = None;
         if service::is_service_running() {
             if connect_if_running && !self.agent_client.is_connected() {
                 if let Err(err) = self.agent_client.connect() {
@@ -754,13 +761,22 @@ impl WinCoordinator {
                         "service",
                         &format!("连接系统输入代理管道失败: {err}"),
                     );
+                    connect_err = Some(err);
                 }
             }
         } else {
             self.agent_client.disconnect();
         }
         let next_state = service::query_service_state(&self.agent_client);
-        self.inner.lock().unwrap().input_service_state = next_state;
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.input_service_state = next_state;
+            if let Some(err) = connect_err {
+                st.input_service_notice = Some((true, err));
+            } else if matches!(next_state, ServiceInstallState::RunningAndConnected) && !st.input_service_busy {
+                st.input_service_notice = None;
+            }
+        }
         self.notify_ui();
     }
 
