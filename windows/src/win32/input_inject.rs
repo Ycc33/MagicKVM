@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{GetLastError, POINT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -13,9 +13,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::crypto::PeerPlatform;
+use crate::input_ipc::InputIpcFrame;
 use crate::keymap::mac_keycode_to_win_vk;
 use crate::protocol::{check_edge_crossing, entry_point, is_near_edge, ScreenEdge, WireMessage};
 use crate::win32::display::DisplayGeometry;
+use crate::win32::service::{self, InputAgentClient};
 
 pub const INJECTED_EVENT_MAGIC: usize = 0x4D4B564D;
 const EDGE_SHOW_THRESHOLD: f64 = 96.0;
@@ -49,16 +51,24 @@ struct InjectorState {
 pub struct InputInjector {
     display: Arc<DisplayGeometry>,
     observer: Arc<dyn InputInjectorObserver>,
+    agent_client: Arc<InputAgentClient>,
     edge_drop_enabled: AtomicBool,
+    uipi_warn_logged: AtomicBool,
     state: Mutex<InjectorState>,
 }
 
 impl InputInjector {
-    pub fn new(display: Arc<DisplayGeometry>, observer: Arc<dyn InputInjectorObserver>) -> Self {
+    pub fn new(
+        display: Arc<DisplayGeometry>,
+        observer: Arc<dyn InputInjectorObserver>,
+        agent_client: Arc<InputAgentClient>,
+    ) -> Self {
         Self {
             display,
             observer,
+            agent_client,
             edge_drop_enabled: AtomicBool::new(true),
+            uipi_warn_logged: AtomicBool::new(false),
             state: Mutex::new(InjectorState {
                 is_receiving: false,
                 remote_platform: PeerPlatform::Macos,
@@ -131,10 +141,16 @@ impl InputInjector {
         let (sx, sy) = entry_point(return_edge, normalized_offset, bounds, 6.0);
         let (cx, cy) = self.display.clamp_to_virtual(sx, sy);
 
+        self.uipi_warn_logged.store(false, Ordering::Relaxed);
+        if !self.agent_client.is_connected() && service::is_service_running() {
+            let _ = self.agent_client.connect();
+        }
+
         crate::diagnostics::info(
             "hid.inject",
             &format!(
-                "进入从机受控会话: returnEdge={return_edge:?} mask={exit_edges_mask} multi={is_multi_protocol}"
+                "进入从机受控会话: returnEdge={return_edge:?} mask={exit_edges_mask} multi={is_multi_protocol} sysService={}",
+                self.agent_client.is_connected()
             ),
         );
 
@@ -154,7 +170,7 @@ impl InputInjector {
         }
 
         let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
-        send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
     }
 
     pub fn end_remote_session(&self) -> Option<(i32, i32)> {
@@ -169,7 +185,7 @@ impl InputInjector {
             let vks: Vec<(u16, bool)> = st.pressed_vks.drain().collect();
             (was, st.cursor_x, st.cursor_y, btns, vks, drop_was)
         };
-        release_inputs(&self.display, cx, cy, &btns, &vks);
+        self.release_inputs(cx, cy, &btns, &vks);
         if was_drop_showing {
             self.observer.on_remote_end_file_drag();
         }
@@ -186,7 +202,7 @@ impl InputInjector {
             bounds.mid_y().round() as i32
         };
         let (ax, ay) = self.display.to_virtual_desktop_abs(hide_x as f64, hide_y as f64);
-        send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
         Some((hide_x, hide_y))
     }
 
@@ -308,7 +324,7 @@ impl InputInjector {
         let diag_on = crate::diagnostics::is_enabled();
         let t0 = if diag_on { Some(std::time::Instant::now()) } else { None };
         let (ax, ay) = self.display.to_virtual_desktop_abs(next_x, next_y);
-        send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
         if let Some(start) = t0 {
             crate::diagnostics::record_hid_inject_us(start.elapsed().as_micros() as u64);
         }
@@ -353,7 +369,7 @@ impl InputInjector {
         };
         let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
         // 务必先发送 MOUSEEVENTF_LEFTUP 让 OLE DoDragDrop 完成投递，再通知关闭投送浮窗
-        send_mouse_abs(ax, ay, flag);
+        self.send_mouse_abs(ax, ay, flag);
         crate::diagnostics::record_mouse_button_recv();
         if notify_end_drag {
             self.observer.on_remote_end_file_drag();
@@ -380,11 +396,11 @@ impl InputInjector {
         };
 
         if wheel_y != 0 {
-            send_mouse_wheel(MOUSEEVENTF_WHEEL, wheel_y as u32);
+            self.send_mouse_wheel(MOUSEEVENTF_WHEEL, wheel_y as u32);
             crate::diagnostics::record_scroll_recv();
         }
         if wheel_x != 0 {
-            send_mouse_wheel(MOUSEEVENTF_HWHEEL, wheel_x as u32);
+            self.send_mouse_wheel(MOUSEEVENTF_HWHEEL, wheel_x as u32);
             crate::diagnostics::record_scroll_recv();
         }
     }
@@ -407,7 +423,7 @@ impl InputInjector {
             }
             (vk, ext)
         };
-        send_vk(mapped.0, mapped.1, is_down);
+        self.send_vk(mapped.0, mapped.1, is_down);
         crate::diagnostics::record_key_recv();
     }
 
@@ -430,7 +446,104 @@ impl InputInjector {
             }
             (vk, ext, is_down)
         };
-        send_vk(mapped_and_down.0, mapped_and_down.1, mapped_and_down.2);
+        self.send_vk(mapped_and_down.0, mapped_and_down.1, mapped_and_down.2);
+    }
+
+    fn release_inputs(&self, cx: f64, cy: f64, btns: &[u8], vks: &[(u16, bool)]) {
+        let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
+        for &b in btns {
+            let flag = match b {
+                0 => MOUSEEVENTF_LEFTUP,
+                1 => MOUSEEVENTF_RIGHTUP,
+                _ => MOUSEEVENTF_MIDDLEUP,
+            };
+            self.send_mouse_abs(ax, ay, flag);
+        }
+        for &(vk, ext) in vks {
+            self.send_vk(vk, ext, false);
+        }
+    }
+
+    fn send_mouse_abs(&self, ax: i32, ay: i32, action_flag: u32) {
+        if self
+            .agent_client
+            .send_frame(InputIpcFrame::MouseAbs {
+                ax,
+                ay,
+                action_flag,
+            })
+        {
+            return;
+        }
+        let sent = send_mouse_abs_local(ax, ay, action_flag);
+        self.record_uipi_if_blocked(sent);
+    }
+
+    fn send_mouse_wheel(&self, wheel_flag: u32, amount: u32) {
+        if self
+            .agent_client
+            .send_frame(InputIpcFrame::MouseWheel { wheel_flag, amount })
+        {
+            return;
+        }
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: amount,
+                    dwFlags: wheel_flag,
+                    time: 0,
+                    dwExtraInfo: INJECTED_EVENT_MAGIC,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+        self.record_uipi_if_blocked(sent);
+    }
+
+    fn send_vk(&self, vk: u16, extended: bool, is_down: bool) {
+        if self
+            .agent_client
+            .send_frame(InputIpcFrame::Key {
+                vk,
+                extended,
+                is_down,
+            })
+        {
+            return;
+        }
+        let mut flags = if is_down { 0 } else { KEYEVENTF_KEYUP };
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECTED_EVENT_MAGIC,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+        self.record_uipi_if_blocked(sent);
+    }
+
+    fn record_uipi_if_blocked(&self, sent_count: u32) {
+        if sent_count == 0 && !self.uipi_warn_logged.swap(true, Ordering::Relaxed) {
+            let err = unsafe { GetLastError() };
+            crate::diagnostics::warn(
+                "hid.inject",
+                &format!(
+                    "SendInput 返回 0（可能被 Windows UIPI 或 UAC 安全桌面拦截，err={err}; 建议安装系统级输入服务）"
+                ),
+            );
+        }
     }
 }
 
@@ -446,38 +559,17 @@ fn is_mac_modifier_active(mac_kc: u16, mac_flags: u64) -> bool {
     }
 }
 
-fn release_inputs(
-    display: &DisplayGeometry,
-    cx: f64,
-    cy: f64,
-    btns: &[u8],
-    vks: &[(u16, bool)],
-) {
-    let (ax, ay) = display.to_virtual_desktop_abs(cx, cy);
-    for &b in btns {
-        let flag = match b {
-            0 => MOUSEEVENTF_LEFTUP,
-            1 => MOUSEEVENTF_RIGHTUP,
-            _ => MOUSEEVENTF_MIDDLEUP,
-        };
-        send_mouse_abs(ax, ay, flag);
-    }
-    for &(vk, ext) in vks {
-        send_vk(vk, ext, false);
-    }
-}
-
 pub fn nudge_cursor_for_ole_drag(display: &DisplayGeometry) {
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         if GetCursorPos(&mut pt) != 0 {
             let (ax, ay) = display.to_virtual_desktop_abs(pt.x as f64, pt.y as f64);
-            send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+            let _ = send_mouse_abs_local(ax, ay, MOUSEEVENTF_MOVE);
         }
     }
 }
 
-fn send_mouse_abs(ax: i32, ay: i32, action_flag: u32) {
+fn send_mouse_abs_local(ax: i32, ay: i32, action_flag: u32) -> u32 {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -491,48 +583,5 @@ fn send_mouse_abs(ax: i32, ay: i32, action_flag: u32) {
             },
         },
     };
-    unsafe {
-        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
-fn send_mouse_wheel(wheel_flag: u32, amount: u32) {
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: amount,
-                dwFlags: wheel_flag,
-                time: 0,
-                dwExtraInfo: INJECTED_EVENT_MAGIC,
-            },
-        },
-    };
-    unsafe {
-        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
-fn send_vk(vk: u16, extended: bool, is_down: bool) {
-    let mut flags = if is_down { 0 } else { KEYEVENTF_KEYUP };
-    if extended {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: INJECTED_EVENT_MAGIC,
-            },
-        },
-    };
-    unsafe {
-        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) }
 }

@@ -452,3 +452,94 @@ fn test_diagnostics_switch_rotation_daily_cleanup_and_zip_export() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn input_ipc_frame_roundtrip_and_validation() {
+    use magic_kvm_core::input_ipc::{
+        pipe_name_for_session, ready_event_name_for_session, stop_event_name_for_session,
+        InputIpcFrame, IPC_FRAME_SIZE, IPC_MAGIC, PONG_FLAG_SECURE_DESKTOP, PONG_FLAG_SYSTEM,
+    };
+
+    let frames = [
+        InputIpcFrame::MouseAbs {
+            ax: -1200,
+            ay: 65535,
+            action_flag: 0x0001 | 0x0002,
+        },
+        InputIpcFrame::MouseWheel {
+            wheel_flag: 0x0800,
+            amount: (-120i32) as u32,
+        },
+        InputIpcFrame::Key {
+            vk: 0x2E,
+            extended: true,
+            is_down: true,
+        },
+        InputIpcFrame::Key {
+            vk: 0x41,
+            extended: false,
+            is_down: false,
+        },
+        InputIpcFrame::Ping { seq: 42 },
+        InputIpcFrame::Pong {
+            status_flags: PONG_FLAG_SYSTEM | PONG_FLAG_SECURE_DESKTOP,
+            session_id: 2,
+            seq: 42,
+        },
+    ];
+
+    for frame in frames {
+        let encoded = frame.encode();
+        assert_eq!(encoded.len(), IPC_FRAME_SIZE);
+        let decoded = InputIpcFrame::decode(&encoded).expect("valid frame must decode");
+        assert_eq!(decoded, frame);
+    }
+
+    // 校验错误长度
+    assert!(InputIpcFrame::decode(&[0u8; 23]).is_err());
+    assert!(InputIpcFrame::decode(&[0u8; 25]).is_err());
+
+    // 校验非法 magic
+    let mut bad_magic = InputIpcFrame::Ping { seq: 1 }.encode();
+    bad_magic[0] ^= 0xFF;
+    assert_eq!(
+        u32::from_le_bytes([bad_magic[0], bad_magic[1], bad_magic[2], bad_magic[3]]) != IPC_MAGIC,
+        true
+    );
+    assert!(InputIpcFrame::decode(&bad_magic).is_err());
+
+    // 校验非法版本
+    let mut bad_ver = InputIpcFrame::Ping { seq: 1 }.encode();
+    bad_ver[4] = 99;
+    assert!(InputIpcFrame::decode(&bad_ver).is_err());
+
+    // 校验非法 opcode
+    let mut bad_op = InputIpcFrame::Ping { seq: 1 }.encode();
+    bad_op[5] = 250;
+    assert!(InputIpcFrame::decode(&bad_op).is_err());
+
+    // 校验非法布尔值
+    let mut bad_bool = InputIpcFrame::Key {
+        vk: 0x41,
+        extended: false,
+        is_down: true,
+    }
+    .encode();
+    bad_bool[8] = 2;
+    assert!(InputIpcFrame::decode(&bad_bool).is_err());
+
+    // 校验命名空间与会话格式
+    assert_eq!(
+        pipe_name_for_session(1),
+        r"\\.\pipe\MagicKVM_InputAgent_S1"
+    );
+    assert_eq!(
+        stop_event_name_for_session(3),
+        r"Global\MagicKVM_InputAgent_Stop_S3"
+    );
+    assert_eq!(
+        ready_event_name_for_session(3),
+        r"Global\MagicKVM_InputAgent_Ready_S3"
+    );
+}
+

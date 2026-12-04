@@ -48,6 +48,7 @@ use crate::protocol::ScreenEdge;
 use crate::transfer::{TransferDirection, TransferStatus};
 use crate::win32::display;
 use crate::win32::drop_overlay::EdgeDropOverlay;
+use crate::win32::service::ServiceInstallState;
 use crate::win32::{
     snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_EDGE_DROP_FORCE_HIDE,
     WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW, WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED,
@@ -135,6 +136,9 @@ enum UiAction {
     ToggleDiagnosticLog,
     ExportLogs,
     OpenLogDir,
+    InstallInputService,
+    UninstallInputService,
+    RefreshInputService,
     SyncClipboard,
     OpenShotDir,
     ResetShotDir,
@@ -1111,6 +1115,9 @@ unsafe fn execute_action(hwnd: HWND, action: UiAction) {
             let path_w = to_w(&dir.to_string_lossy());
             ShellExecuteW(hwnd, op.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
         }
+        UiAction::InstallInputService => coord.install_or_update_input_service(),
+        UiAction::UninstallInputService => coord.uninstall_input_service(),
+        UiAction::RefreshInputService => coord.refresh_input_service_status(true),
         UiAction::SyncClipboard => coord.sync_clipboard_now(),
         UiAction::OpenShotDir => {
             let dir = coord.snapshot().screenshot_save_dir;
@@ -2573,14 +2580,14 @@ fn draw_tab_security(
     let lx = x + (16.0 * s) as i32;
     let row_w = w - (32.0 * s) as i32;
 
-    let card1_h = (132.0 * s) as i32;
+    let card1_h = (114.0 * s) as i32;
     canvas.fill_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, BG_CARD, 1.0);
     canvas.stroke_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
 
-    let ty = y + (14.0 * s) as i32;
+    let ty = y + (12.0 * s) as i32;
     texts.push(TextCmd {
         text: "本机网络节点信息".into(),
-        rect: make_rect(lx, ty, (260.0 * s) as i32, (24.0 * s) as i32),
+        rect: make_rect(lx, ty, (260.0 * s) as i32, (22.0 * s) as i32),
         color_rgb: TEXT_PRIMARY,
         font_kind: FontKind::Section,
         flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -2588,14 +2595,14 @@ fn draw_tab_security(
     let cp_w = (96.0 * s) as i32;
     draw_pill_button(
         canvas, texts, st,
-        make_rect(x + w - (16.0 * s) as i32 - cp_w, ty - 2, cp_w, (28.0 * s) as i32),
+        make_rect(x + w - (16.0 * s) as i32 - cp_w, ty - 2, cp_w, (26.0 * s) as i32),
         if st.copied_ip_feedback { "已复制地址" } else { "复制地址" },
         PillTone::Subtle, s, UiAction::CopyLocalIp,
     );
 
     // 三列 Bento 指标卡
-    let met_y = ty + (36.0 * s) as i32;
-    let met_h = (64.0 * s) as i32;
+    let met_y = ty + (30.0 * s) as i32;
+    let met_h = (58.0 * s) as i32;
     let gap = (10.0 * s) as i32;
     let mw = (row_w - gap * 2) / 3;
     let port_str = snap.listening_port.map(|p| p.to_string()).unwrap_or_else(|| "未启动".into());
@@ -2615,27 +2622,140 @@ fn draw_tab_security(
         canvas.stroke_rrect(mx as f32, met_y as f32, mw as f32, met_h as f32, 10.0 * s, 0.8, 0xFFFFFF, 0.08);
         texts.push(TextCmd {
             text: (*k).into(),
-            rect: make_rect(mx + (12.0 * s) as i32, met_y + (10.0 * s) as i32, mw - 24, (16.0 * s) as i32),
+            rect: make_rect(mx + (12.0 * s) as i32, met_y + (8.0 * s) as i32, mw - 24, (16.0 * s) as i32),
             color_rgb: TEXT_SECONDARY,
             font_kind: FontKind::Small,
             flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         });
         texts.push(TextCmd {
             text: (*v).into(),
-            rect: make_rect(mx + (12.0 * s) as i32, met_y + (30.0 * s) as i32, mw - 24, (22.0 * s) as i32),
+            rect: make_rect(mx + (12.0 * s) as i32, met_y + (26.0 * s) as i32, mw - 24, (22.0 * s) as i32),
             color_rgb: TEXT_PRIMARY,
             font_kind: *fk,
             flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         });
     }
 
+    // 系统级输入服务卡片（解决 UAC 弹窗、管理员窗口及锁屏鼠标控制）
+    let card_gap = (8.0 * s) as i32;
+    let svc_y = y + card1_h + card_gap;
+    let svc_h = (98.0 * s) as i32;
+    canvas.fill_rrect(x as f32, svc_y as f32, w as f32, svc_h as f32, 14.0 * s, BG_CARD, 1.0);
+    canvas.stroke_rrect(x as f32, svc_y as f32, w as f32, svc_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
+
+    let sy = svc_y + (12.0 * s) as i32;
+    texts.push(TextCmd {
+        text: "系统级输入服务（UAC / 管理员窗口 / 锁屏控制）".into(),
+        rect: make_rect(lx, sy, row_w - (250.0 * s) as i32, (20.0 * s) as i32),
+        color_rgb: TEXT_PRIMARY,
+        font_kind: FontKind::BodyBold,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
+    let (svc_dot_color, svc_status_text) = if snap.input_service_busy {
+        (COLOR_ORANGE, "状态：正在等待管理员授权并配置…")
+    } else {
+        match snap.input_service_state {
+            ServiceInstallState::RunningAndConnected => (COLOR_GREEN, "状态：已启用（SYSTEM 代理已连接）"),
+            ServiceInstallState::RunningNotConnected => (COLOR_ORANGE, "状态：服务运行中，管道待重连"),
+            ServiceInstallState::InstalledStopped => (COLOR_ORANGE, "状态：已安装但未启动"),
+            ServiceInstallState::NotInstalled => (TEXT_MUTED, "状态：未安装（普通权限模式）"),
+        }
+    };
+    let status_w = (232.0 * s) as i32;
+    canvas.fill_circle(
+        (x + w - (16.0 * s) as i32 - status_w) as f32,
+        sy as f32 + 10.0 * s,
+        4.0 * s,
+        svc_dot_color,
+        0.95,
+    );
+    texts.push(TextCmd {
+        text: svc_status_text.into(),
+        rect: make_rect(
+            x + w - (16.0 * s) as i32 - status_w + (10.0 * s) as i32,
+            sy,
+            status_w - (10.0 * s) as i32,
+            (20.0 * s) as i32,
+        ),
+        color_rgb: svc_dot_color,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
+    texts.push(TextCmd {
+        text: "将服务安装至 Program Files 并以 LocalSystem 权限注入输入，解决 UAC 安全桌面及提权弹窗下鼠标失效问题。".into(),
+        rect: make_rect(lx, sy + (22.0 * s) as i32, row_w, (18.0 * s) as i32),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Caption,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
+
+    let svc_btn_y = sy + (46.0 * s) as i32;
+    let svc_btn_h = (28.0 * s) as i32;
+    if snap.input_service_busy {
+        texts.push(TextCmd {
+            text: "请在弹出的 UAC 对话框中确认授权，操作完成后将自动连接…".into(),
+            rect: make_rect(lx, svc_btn_y, row_w, svc_btn_h),
+            color_rgb: COLOR_ORANGE,
+            font_kind: FontKind::Caption,
+            flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        });
+    } else {
+        let mut bx = lx;
+        let ref_w = (90.0 * s) as i32;
+        match snap.input_service_state {
+            ServiceInstallState::NotInstalled => {
+                let inst_w = (156.0 * s) as i32;
+                draw_pill_button(
+                    canvas, texts, st,
+                    make_rect(bx, svc_btn_y, inst_w, svc_btn_h),
+                    "安装系统输入服务", PillTone::Accent, s, UiAction::InstallInputService,
+                );
+                bx += inst_w + (10.0 * s) as i32;
+            }
+            ServiceInstallState::InstalledStopped | ServiceInstallState::RunningNotConnected => {
+                let start_w = (140.0 * s) as i32;
+                draw_pill_button(
+                    canvas, texts, st,
+                    make_rect(bx, svc_btn_y, start_w, svc_btn_h),
+                    "启动 / 修复服务", PillTone::Accent, s, UiAction::InstallInputService,
+                );
+                bx += start_w + (10.0 * s) as i32;
+            }
+            ServiceInstallState::RunningAndConnected => {
+                let upd_w = (146.0 * s) as i32;
+                draw_pill_button(
+                    canvas, texts, st,
+                    make_rect(bx, svc_btn_y, upd_w, svc_btn_h),
+                    "更新 / 重装服务", PillTone::Subtle, s, UiAction::InstallInputService,
+                );
+                bx += upd_w + (10.0 * s) as i32;
+            }
+        }
+        draw_pill_button(
+            canvas, texts, st,
+            make_rect(bx, svc_btn_y, ref_w, svc_btn_h),
+            "刷新状态", PillTone::Subtle, s, UiAction::RefreshInputService,
+        );
+        bx += ref_w + (10.0 * s) as i32;
+        if snap.input_service_state != ServiceInstallState::NotInstalled {
+            let uninst_w = (96.0 * s) as i32;
+            draw_pill_button(
+                canvas, texts, st,
+                make_rect(bx, svc_btn_y, uninst_w, svc_btn_h),
+                "卸载服务", PillTone::DangerSubtle, s, UiAction::UninstallInputService,
+            );
+        }
+    }
+
     // 诊断日志与性能排查卡片
-    let diag_y = y + card1_h + (10.0 * s) as i32;
-    let diag_h = (114.0 * s) as i32;
+    let diag_y = svc_y + svc_h + card_gap;
+    let diag_h = (100.0 * s) as i32;
     canvas.fill_rrect(x as f32, diag_y as f32, w as f32, diag_h as f32, 14.0 * s, BG_CARD, 1.0);
     canvas.stroke_rrect(x as f32, diag_y as f32, w as f32, diag_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
 
-    let dy = diag_y + (12.0 * s) as i32;
+    let dy = diag_y + (10.0 * s) as i32;
     draw_toggle_row(
         canvas,
         texts,
@@ -2650,8 +2770,8 @@ fn draw_tab_security(
         UiAction::ToggleDiagnosticLog,
     );
 
-    let btn_y = dy + (48.0 * s) as i32;
-    let btn_h = (30.0 * s) as i32;
+    let btn_y = dy + (46.0 * s) as i32;
+    let btn_h = (28.0 * s) as i32;
     let exp_w = (154.0 * s) as i32;
     let dir_w = (112.0 * s) as i32;
     draw_pill_button(
@@ -2696,8 +2816,8 @@ fn draw_tab_security(
     });
 
     // 已信任设备列表卡
-    let card2_y = diag_y + diag_h + (10.0 * s) as i32;
-    let card2_h = (h - card1_h - diag_h - (20.0 * s) as i32).max((180.0 * s) as i32);
+    let card2_y = diag_y + diag_h + card_gap;
+    let card2_h = (h - card1_h - svc_h - diag_h - card_gap * 3).max((130.0 * s) as i32);
     canvas.fill_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, BG_CARD, 1.0);
     canvas.stroke_rrect(x as f32, card2_y as f32, w as f32, card2_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
 
