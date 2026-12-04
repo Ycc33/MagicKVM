@@ -4,12 +4,22 @@ pub const IPC_VERSION: u8 = 1;
 
 pub const PONG_FLAG_SYSTEM: u32 = 1 << 0;
 pub const PONG_FLAG_SECURE_DESKTOP: u32 = 1 << 1;
+pub const PONG_FLAG_SUPPORTS_STATS: u32 = 1 << 2;
+
+pub const STATS_FLAG_WINSTA0_OK: u32 = 1 << 0;
+pub const STATS_FLAG_DESK_OPEN_OK: u32 = 1 << 1;
+pub const STATS_FLAG_DESK_SET_OK: u32 = 1 << 2;
+pub const STATS_FLAG_IS_WINLOGON: u32 = 1 << 3;
+pub const STATS_FLAG_IS_DEFAULT: u32 = 1 << 4;
+pub const STATS_FLAG_UIACCESS_OK: u32 = 1 << 5;
 
 const OP_MOUSE_ABS: u8 = 1;
 const OP_MOUSE_WHEEL: u8 = 2;
 const OP_KEY: u8 = 3;
 const OP_PING: u8 = 4;
 const OP_PONG: u8 = 5;
+const OP_QUERY_STATS: u8 = 6;
+const OP_STATS: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputIpcFrame {
@@ -34,6 +44,15 @@ pub enum InputIpcFrame {
         status_flags: u32,
         session_id: u32,
         seq: u32,
+    },
+    QueryStats {
+        seq: u32,
+    },
+    Stats {
+        send_ok: u32,
+        send_fail: u32,
+        last_err_pack: u32,
+        flags_and_recv: u32,
     },
 }
 
@@ -81,6 +100,22 @@ impl InputIpcFrame {
                 out[8..12].copy_from_slice(&status_flags.to_le_bytes());
                 out[12..16].copy_from_slice(&session_id.to_le_bytes());
                 out[16..20].copy_from_slice(&seq.to_le_bytes());
+            }
+            InputIpcFrame::QueryStats { seq } => {
+                out[5] = OP_QUERY_STATS;
+                out[8..12].copy_from_slice(&seq.to_le_bytes());
+            }
+            InputIpcFrame::Stats {
+                send_ok,
+                send_fail,
+                last_err_pack,
+                flags_and_recv,
+            } => {
+                out[5] = OP_STATS;
+                out[8..12].copy_from_slice(&send_ok.to_le_bytes());
+                out[12..16].copy_from_slice(&send_fail.to_le_bytes());
+                out[16..20].copy_from_slice(&last_err_pack.to_le_bytes());
+                out[20..24].copy_from_slice(&flags_and_recv.to_le_bytes());
             }
         }
         out
@@ -132,6 +167,15 @@ impl InputIpcFrame {
                 status_flags: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
                 session_id: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
                 seq: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            }),
+            OP_QUERY_STATS => Ok(InputIpcFrame::QueryStats {
+                seq: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            }),
+            OP_STATS => Ok(InputIpcFrame::Stats {
+                send_ok: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+                send_fail: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+                last_err_pack: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+                flags_and_recv: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
             }),
             _ => Err("unknown IPC opcode"),
         }
