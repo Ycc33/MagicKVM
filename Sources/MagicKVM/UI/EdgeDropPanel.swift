@@ -3,7 +3,7 @@ import MagicKVMCore
 
 @MainActor
 public protocol EdgeDropPanelDelegate: AnyObject {
-    func edgeDropPanel(_ panel: EdgeDropPanel, didReceiveDroppedURLs urls: [URL])
+    func edgeDropPanel(_ panel: EdgeDropPanel, didReceiveDroppedURLs urls: [URL], cleanupDirectory: URL?)
 }
 
 /// 屏幕边缘半透明毛玻璃感应投送条（拖着文件靠近跨屏边缘时滑出，松手即传输）
@@ -42,10 +42,10 @@ public final class EdgeDropPanel: NSPanel {
         dropView.onDragSessionEnded = { [weak self] in
             self?.hidePanel()
         }
-        dropView.onDropURLs = { [weak self] urls in
+        dropView.onDropURLs = { [weak self] urls, cleanupDir in
             guard let self else { return }
             self.hidePanel()
-            self.dropDelegate?.edgeDropPanel(self, didReceiveDroppedURLs: urls)
+            self.dropDelegate?.edgeDropPanel(self, didReceiveDroppedURLs: urls, cleanupDirectory: cleanupDir)
         }
         contentView = dropView
     }
@@ -157,7 +157,7 @@ public final class EdgeDropPanel: NSPanel {
 }
 
 private final class EdgeDropTargetView: NSView {
-    var onDropURLs: (([URL]) -> Void)?
+    var onDropURLs: (([URL], URL?) -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
     var onDragSessionEnded: (() -> Void)?
 
@@ -279,7 +279,8 @@ private final class EdgeDropTargetView: NSView {
         configure(edge: edge, targetDeviceName: targetName, isHovered: false)
         onHoverChanged?(false)
         guard !urls.isEmpty else { return false }
-        onDropURLs?(urls)
+        let staged = stageDroppedURLsIfNeeded(urls)
+        onDropURLs?(staged.urls, staged.cleanupDir)
         return true
     }
 
@@ -291,5 +292,93 @@ private final class EdgeDropTargetView: NSView {
 
     private func extractFileURLs(from pb: NSPasteboard) -> [URL] {
         (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    /// 在 performDragOperation 同步回调窗口内把沙盒临时拖拽文件（如微信 `.../drag/`）复制/克隆到应用缓存目录，
+    /// 避免系统在拖拽会话结束后立即回收临时沙盒授权或清理临时文件导致后续读取报无权限错误。
+    private func stageDroppedURLsIfNeeded(_ urls: [URL]) -> (urls: [URL], cleanupDir: URL?) {
+        let cacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let base = cacheRoot.appendingPathComponent("MagicKVM/OutgoingDrop", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        let baseVolumeID = (try? base.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+        let stageDir = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
+
+        var didCreateStageDir = false
+        var didStageAny = false
+        var usedNames = Set<String>()
+        var resultURLs: [URL] = []
+
+        for rawURL in urls {
+            let accessed = rawURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessed {
+                    rawURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            let resolved = (rawURL as NSURL).filePathURL ?? rawURL.standardizedFileURL
+            let path = resolved.path
+            let isTransientPath = path.contains("/Library/Containers/")
+                || path.contains("/Library/Group Containers/")
+                || path.contains("/var/folders/")
+                || path.contains("/tmp/")
+                || path.contains("/drag/")
+
+            let vals = try? resolved.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .volumeIdentifierKey])
+            let isDir = vals?.isDirectory ?? false
+            let isSmallFile = !isDir && (vals?.fileSize ?? Int.max) <= 64 * 1024 * 1024
+            let sameVolume: Bool = {
+                guard let baseVol = baseVolumeID,
+                      let itemVol = vals?.volumeIdentifier as? NSObject else {
+                    return false
+                }
+                return baseVol == itemVol
+            }()
+
+            if isTransientPath || sameVolume || isSmallFile {
+                if !didCreateStageDir {
+                    try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+                    didCreateStageDir = true
+                }
+                var candidateName = resolved.lastPathComponent
+                if candidateName.isEmpty {
+                    candidateName = "file"
+                }
+                if usedNames.contains(candidateName) {
+                    let ext = resolved.pathExtension
+                    let stem = ext.isEmpty ? candidateName : resolved.deletingPathExtension().lastPathComponent
+                    var counter = 2
+                    while usedNames.contains(candidateName) {
+                        candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+                        counter += 1
+                    }
+                }
+                usedNames.insert(candidateName)
+                let dst = stageDir.appendingPathComponent(candidateName, isDirectory: isDir)
+
+                var stagedOK = false
+                if (try? FileManager.default.copyItem(at: resolved, to: dst)) != nil {
+                    stagedOK = true
+                } else if !isDir && isSmallFile,
+                          let data = try? Data(contentsOf: resolved),
+                          (try? data.write(to: dst, options: .atomic)) != nil {
+                    stagedOK = true
+                }
+
+                if stagedOK {
+                    didStageAny = true
+                    resultURLs.append(dst)
+                } else {
+                    resultURLs.append(resolved)
+                }
+            } else {
+                resultURLs.append(resolved)
+            }
+        }
+
+        if !didStageAny && didCreateStageDir {
+            try? FileManager.default.removeItem(at: stageDir)
+        }
+        return (resultURLs, didStageAny ? stageDir : nil)
     }
 }

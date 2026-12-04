@@ -992,16 +992,27 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    public func sendDroppedFiles(_ urls: [URL], toPeerID: String? = nil) {
+    public func sendDroppedFiles(_ urls: [URL], toPeerID: String? = nil, cleanupDirectory: URL? = nil) {
         guard !connectedPeers.isEmpty else {
+            if let cleanupDirectory {
+                try? FileManager.default.removeItem(at: cleanupDirectory)
+            }
             lastStatusNotice = "尚未连接任何对端设备，无法发送文件"
             return
         }
         let targetID = toPeerID ?? selectedTransferTargetPeerID ?? connectedPeers.first?.deviceID
         do {
-            _ = try fileTransferEngine.enqueueSend(urls: urls, purpose: .dropZone, targetPeerID: targetID)
+            _ = try fileTransferEngine.enqueueSend(
+                urls: urls,
+                purpose: .dropZone,
+                targetPeerID: targetID,
+                cleanupDirectory: cleanupDirectory
+            )
             lastStatusNotice = nil
         } catch {
+            if let cleanupDirectory {
+                try? FileManager.default.removeItem(at: cleanupDirectory)
+            }
             lastStatusNotice = "发起传输失败: \(error.localizedDescription)"
         }
     }
@@ -1861,10 +1872,10 @@ extension AppCoordinator: InputInjectorDelegate {
 // MARK: - EdgeDropPanelDelegate
 
 extension AppCoordinator: EdgeDropPanelDelegate {
-    public func edgeDropPanel(_ panel: EdgeDropPanel, didReceiveDroppedURLs urls: [URL]) {
+    public func edgeDropPanel(_ panel: EdgeDropPanel, didReceiveDroppedURLs urls: [URL], cleanupDirectory: URL?) {
         let target = edgeDropTargetPeerID
         edgeDropTargetPeerID = nil
-        sendDroppedFiles(urls, toPeerID: target)
+        sendDroppedFiles(urls, toPeerID: target, cleanupDirectory: cleanupDirectory)
     }
 }
 
