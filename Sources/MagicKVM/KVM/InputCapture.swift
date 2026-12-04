@@ -1031,7 +1031,7 @@ public final class InputCapture: @unchecked Sendable {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         if self.isDraggingLocalFiles || self.activeDropEdge != nil {
-                            self.resetDragState()
+                            self.resetDragState(notifyHide: false)
                             self.delegate?.inputCaptureDidEndFileDrag(self)
                         }
                     }
@@ -1393,7 +1393,7 @@ public final class InputCapture: @unchecked Sendable {
     }
 
     @MainActor
-    private func resetDragState() {
+    private func resetDragState(notifyHide: Bool = true) {
         isDraggingLocalFiles = false
         stateLock.withLock {
             _localDragStartPoint = nil
@@ -1401,8 +1401,9 @@ public final class InputCapture: @unchecked Sendable {
             _isDragInspectScheduled = false
             _didTriggerDragInspect = false
         }
-        if activeDropEdge != nil {
-            activeDropEdge = nil
+        let hadActiveEdge = activeDropEdge != nil
+        activeDropEdge = nil
+        if notifyHide && hadActiveEdge {
             delegate?.inputCapture(self, didUpdateEdgeDragHover: nil, nearPoint: .zero, isNearEdge: false)
         }
     }

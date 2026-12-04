@@ -1725,6 +1725,9 @@ extension AppCoordinator: InputCaptureDelegate {
     }
 
     public func inputCaptureDidEndFileDrag(_ capture: InputCapture) {
+        if !edgeDropPanel.isDragHovering {
+            edgeDropTargetPeerID = nil
+        }
         edgeDropPanel.hidePanelIfNotHovered()
     }
 
@@ -1848,6 +1851,9 @@ extension AppCoordinator: InputInjectorDelegate {
 
     public func inputInjectorDidEndRemoteDrag(_ injector: InputInjector) {
         resetRemoteDragState()
+        if !edgeDropPanel.isDragHovering {
+            edgeDropTargetPeerID = nil
+        }
         edgeDropPanel.hidePanelIfNotHovered()
     }
 }
