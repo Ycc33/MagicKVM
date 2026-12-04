@@ -174,12 +174,13 @@ impl InputInjector {
         let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
         self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
         if crate::diagnostics::is_enabled() {
-            let cur = query_cursor_debug_info();
+            // 先执行一次同步管道 round-trip，确保 SYSTEM 代理已完成前面的 SendInput 再采样光标位置
             let stats = self
                 .agent_client
                 .query_stats()
                 .map(|s| s.format_summary())
                 .unwrap_or_else(|| "none".into());
+            let cur = query_cursor_debug_info();
             crate::diagnostics::info(
                 "hid.inject",
                 &format!("受控入口定位完成: cursor=({cur}) agentStats=({stats})"),
@@ -188,7 +189,7 @@ impl InputInjector {
     }
 
     pub fn end_remote_session(&self) -> Option<(i32, i32)> {
-        let (was_receiving, cx, cy, btns, vks, was_drop_showing) = {
+        let (was_receiving, cx, cy, return_edge, btns, vks, was_drop_showing) = {
             let mut st = self.state.lock().unwrap();
             let was = st.is_receiving;
             st.is_receiving = false;
@@ -197,7 +198,7 @@ impl InputInjector {
             let drop_was = std::mem::replace(&mut st.drop_panel_showing, false);
             let btns: Vec<u8> = st.pressed_buttons.drain().collect();
             let vks: Vec<(u16, bool)> = st.pressed_vks.drain().collect();
-            (was, st.cursor_x, st.cursor_y, btns, vks, drop_was)
+            (was, st.cursor_x, st.cursor_y, st.return_edge, btns, vks, drop_was)
         };
         self.release_inputs(cx, cy, &btns, &vks);
         if was_drop_showing {
@@ -206,23 +207,18 @@ impl InputInjector {
         if !was_receiving {
             return None;
         }
-        // 将从机光标安全收纳至虚拟桌面最右像素列且上下留 64px 边距，避免在屏幕上静止残留
-        let bounds = self.display.virtual_bounds();
-        let hide_x = (bounds.max_x() - 1.0).round() as i32;
-        let hide_y = if bounds.height > 128.0 {
-            cy.clamp(bounds.min_y() + 64.0, bounds.max_y() - 64.0).round() as i32
-        } else {
-            bounds.mid_y().round() as i32
-        };
+        // 根据真实显示器矩形选择安全的从机光标停靠点，避免异形多屏死角或误触活跃对端边缘
+        let (hide_x, hide_y) = self.display.safe_hide_cursor_point(cy, return_edge);
         let (ax, ay) = self.display.to_virtual_desktop_abs(hide_x as f64, hide_y as f64);
         self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
         if crate::diagnostics::is_enabled() {
-            let cur = query_cursor_debug_info();
+            // 先等待代理完成 SendInput 管道帧，再读取 GetCursorInfo
             let stats = self
                 .agent_client
                 .query_stats()
                 .map(|s| s.format_summary())
                 .unwrap_or_else(|| "none".into());
+            let cur = query_cursor_debug_info();
             crate::diagnostics::info(
                 "hid.inject",
                 &format!("结束从机受控会话: cursor=({cur}) agentStats=({stats})"),

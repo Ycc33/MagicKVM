@@ -233,9 +233,12 @@ unsafe extern "system" fn service_main_entry(
     report_service_status(SERVICE_START_PENDING, NO_ERROR, 5000);
 
     let mut active_agent: Option<ChildAgent> = None;
+    let mut agent_started_at = std::time::Instant::now();
+    let mut consecutive_restarts: u32 = 0;
     let initial_sid = WTSGetActiveConsoleSessionId();
     if is_valid_interactive_session(initial_sid) {
         active_agent = spawn_agent_and_wait_ready(initial_sid, stop_event);
+        agent_started_at = std::time::Instant::now();
     }
 
     // 若启动等待期间已经收到停止请求，立刻退出
@@ -275,16 +278,35 @@ unsafe extern "system" fn service_main_entry(
                 if let Some(old) = active_agent.take() {
                     old.stop_and_close();
                 }
+                consecutive_restarts = 0;
                 if is_valid_interactive_session(next_sid)
                     && WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0
                 {
                     active_agent = spawn_agent_and_wait_ready(next_sid, stop_event);
+                    agent_started_at = std::time::Instant::now();
                 }
             }
         } else if count == 3 && signaled == WAIT_OBJECT_0 + 2 {
-            // 子代理进程自行退出：仅释放句柄，禁止自动看门狗重启
+            // 子代理进程异常退出：在退避上限内做有限次数自恢复（30 秒以上稳定运行则重置计数）
             if let Some(dead) = active_agent.take() {
                 dead.close_handles_only();
+            }
+            if agent_started_at.elapsed() >= std::time::Duration::from_secs(30) {
+                consecutive_restarts = 0;
+            }
+            if consecutive_restarts < 5 {
+                let delay_ms = 1000u32.saturating_mul(consecutive_restarts + 1);
+                if WaitForSingleObject(stop_event, delay_ms) == WAIT_OBJECT_0 {
+                    break;
+                }
+                let sid = WTSGetActiveConsoleSessionId();
+                if is_valid_interactive_session(sid)
+                    && WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0
+                {
+                    active_agent = spawn_agent_and_wait_ready(sid, stop_event);
+                    agent_started_at = std::time::Instant::now();
+                }
+                consecutive_restarts += 1;
             }
         } else {
             // WAIT_FAILED 等异常情况，不再盲目阻塞或轮询，直接停止服务
@@ -1536,7 +1558,7 @@ fn install_or_update_service_impl() -> Result<String, String> {
                 .map_err(|e| format!("创建系统服务目录失败（{}）：{e}", parent.display()))?;
         }
         if !paths_equal_ignore_case(&cur_exe, &target_exe) {
-            fs::copy(&cur_exe, &target_exe)
+            copy_service_binary_with_retry(&cur_exe, &target_exe)
                 .map_err(|e| format!("复制服务程序到 Program Files 失败：{e}"))?;
         }
 
@@ -1657,9 +1679,67 @@ fn uninstall_service_impl() -> Result<String, String> {
     Ok("已停止并卸载 MagicKVM 系统级输入服务，已切换回普通权限输入模式".into())
 }
 
+fn is_file_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(32) | Some(5))
+}
+
+fn copy_service_binary_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    let old_path = dst.with_extension("exe.old");
+    if old_path.exists() {
+        let _ = fs::remove_file(&old_path);
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..20 {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let retryable = is_file_lock_error(&e);
+                last_err = Some(e);
+                if retryable && attempt < 19 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    // 若旧服务进程尚未彻底释放映射，尝试原地重命名旧文件再写入新文件
+    if dst.exists() && fs::rename(dst, &old_path).is_ok() {
+        match fs::copy(src, dst) {
+            Ok(_) => {
+                let _ = fs::remove_file(&old_path);
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = fs::rename(&old_path, dst);
+                return Err(e.to_string());
+            }
+        }
+    }
+
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "未知复制错误".into()))
+}
+
 fn cleanup_service_binary(target_exe: &Path) {
+    let old_path = target_exe.with_extension("exe.old");
+    if old_path.exists() {
+        let _ = fs::remove_file(&old_path);
+    }
     if target_exe.exists() {
-        let _ = fs::remove_file(target_exe);
+        for attempt in 0..20 {
+            match fs::remove_file(target_exe) {
+                Ok(_) => break,
+                Err(e) if is_file_lock_error(&e) && attempt < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                Err(_) => break,
+            }
+        }
     }
     if let Some(dir) = target_exe.parent() {
         let _ = fs::remove_dir(dir);

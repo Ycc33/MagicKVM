@@ -56,6 +56,7 @@ pub trait TransferEventSink: Send + Sync {
 
 struct OutgoingJob {
     manifest: TransferManifest,
+    top_level_paths: Vec<PathBuf>,
     source_files: HashMap<usize, PathBuf>,
     has_sent_manifest: bool,
     has_completed_batch: bool,
@@ -128,7 +129,7 @@ impl FileTransferEngine {
                     total_bytes: job.manifest.total_bytes,
                     completed_bytes: job.sent_bytes,
                     status: TransferStatus::Failed(reason.to_string()),
-                    saved_paths: Vec::new(),
+                    saved_paths: job.top_level_paths,
                 });
             }
             for (_, mut job) in st.incoming_jobs.drain() {
@@ -175,6 +176,7 @@ impl FileTransferEngine {
             let was_empty = st.outgoing_queue.is_empty();
             st.outgoing_queue.push(OutgoingJob {
                 manifest,
+                top_level_paths: paths.to_vec(),
                 source_files,
                 has_sent_manifest: false,
                 has_completed_batch: false,
@@ -579,7 +581,7 @@ fn produce_next_outgoing_locked(
                     total_bytes: job.manifest.total_bytes,
                     completed_bytes: job.sent_bytes,
                     status: TransferStatus::Completed,
-                    saved_paths: Vec::new(),
+                    saved_paths: job.top_level_paths.clone(),
                 });
                 return Some(WireMessage::TransferBatchComplete {
                     batch_id: job.manifest.batch_id.clone(),
@@ -601,7 +603,7 @@ fn produce_next_outgoing_locked(
                 total_bytes: err_job.manifest.total_bytes,
                 completed_bytes: err_job.sent_bytes,
                 status: TransferStatus::Failed(reason.clone()),
-                saved_paths: Vec::new(),
+                saved_paths: err_job.top_level_paths,
             });
             return Some(WireMessage::TransferError {
                 batch_id: err_job.manifest.batch_id,
@@ -639,7 +641,7 @@ fn produce_next_outgoing_locked(
                     total_bytes: job.manifest.total_bytes,
                     completed_bytes: job.sent_bytes,
                     status: TransferStatus::InProgress,
-                    saved_paths: Vec::new(),
+                    saved_paths: job.top_level_paths.clone(),
                 });
                 Ok(Some(WireMessage::TransferChunk {
                     batch_id: job.manifest.batch_id.clone(),
@@ -675,7 +677,7 @@ fn produce_next_outgoing_locked(
                     total_bytes: err_job.manifest.total_bytes,
                     completed_bytes: err_job.sent_bytes,
                     status: TransferStatus::Failed(reason.clone()),
-                    saved_paths: Vec::new(),
+                    saved_paths: err_job.top_level_paths,
                 });
                 return Some(WireMessage::TransferError {
                     batch_id: err_job.manifest.batch_id,
@@ -934,4 +936,49 @@ fn hex_lower(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0x0F) as usize] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestSink {
+        records: Mutex<Vec<TransferProgressRecord>>,
+    }
+
+    impl TransferEventSink for TestSink {
+        fn on_progress(&self, record: TransferProgressRecord) {
+            self.records.lock().unwrap().push(record);
+        }
+
+        fn on_receive_completed(&self, _purpose: TransferPurpose, _saved_paths: Vec<PathBuf>) {}
+
+        fn notify_bulk_ready(&self) {}
+    }
+
+    #[test]
+    fn outgoing_completed_record_preserves_saved_paths_count() {
+        let dir = std::env::temp_dir().join(format!("magickvm-tx-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.txt");
+        fs::write(&src, b"hello magickvm").unwrap();
+
+        let sink = Arc::new(TestSink {
+            records: Mutex::new(Vec::new()),
+        });
+        let engine = FileTransferEngine::new(dir.clone(), dir.clone(), sink.clone());
+        engine.enqueue_send(&[src.clone()], TransferPurpose::DropZone).unwrap();
+
+        while engine.next_outgoing_message().is_some() {}
+
+        let records = sink.records.lock().unwrap();
+        let completed = records
+            .iter()
+            .find(|r| r.direction == TransferDirection::Sending && r.status == TransferStatus::Completed)
+            .expect("expected completed outgoing progress record");
+        assert_eq!(completed.saved_paths, vec![src]);
+        assert_eq!(completed.saved_paths.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

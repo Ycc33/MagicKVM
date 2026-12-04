@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::protocol::ScreenBounds;
+use crate::protocol::{ScreenBounds, ScreenEdge};
 
 pub fn init_per_monitor_dpi() {
     unsafe {
@@ -42,10 +42,11 @@ pub struct DisplayGeometry {
     bounds: Mutex<BoundsSnapshot>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct BoundsSnapshot {
     virtual_bounds: ScreenBounds,
     primary_bounds: ScreenBounds,
+    monitors: Vec<ScreenBounds>,
 }
 
 impl DisplayGeometry {
@@ -67,6 +68,11 @@ impl DisplayGeometry {
 
     pub fn primary_bounds(&self) -> ScreenBounds {
         self.bounds.lock().unwrap().primary_bounds
+    }
+
+    pub fn safe_hide_cursor_point(&self, preferred_y: f64, avoid_edge: ScreenEdge) -> (i32, i32) {
+        let snap = self.bounds.lock().unwrap();
+        compute_safe_hide_point(&snap.monitors, snap.primary_bounds, preferred_y, avoid_edge)
     }
 
     pub fn clamp_to_virtual(&self, x: f64, y: f64) -> (f64, f64) {
@@ -130,6 +136,40 @@ fn query_bounds() -> BoundsSnapshot {
             }
         }
 
+        let mut monitors: Vec<ScreenBounds> = Vec::new();
+        let mon_ptr = &mut monitors as *mut Vec<ScreenBounds> as LPARAM;
+        unsafe extern "system" fn collect_monitors_proc(
+            _hmon: HMONITOR,
+            _hdc: HDC,
+            rect: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            if !rect.is_null() && data != 0 {
+                let r = &*rect;
+                let w = (r.right - r.left) as f64;
+                let h = (r.bottom - r.top) as f64;
+                if w > 0.0 && h > 0.0 {
+                    let list = &mut *(data as *mut Vec<ScreenBounds>);
+                    list.push(ScreenBounds {
+                        x: r.left as f64,
+                        y: r.top as f64,
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+            1
+        }
+        let _ = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(collect_monitors_proc),
+            mon_ptr,
+        );
+        if monitors.is_empty() {
+            monitors.push(primary);
+        }
+
         // 若 SM_CXVIRTUALSCREEN 为 0（异常情况）则枚举显示器汇总
         let virtual_bounds = if vw > 0.0 && vh > 0.0 {
             ScreenBounds {
@@ -139,35 +179,110 @@ fn query_bounds() -> BoundsSnapshot {
                 height: vh,
             }
         } else {
-            let mut acc = primary;
-            let acc_ptr = &mut acc as *mut ScreenBounds as LPARAM;
-            unsafe extern "system" fn enum_proc(
-                _hmon: HMONITOR,
-                _hdc: HDC,
-                rect: *mut RECT,
-                data: LPARAM,
-            ) -> BOOL {
-                if !rect.is_null() && data != 0 {
-                    let r = &*rect;
-                    let b = &mut *(data as *mut ScreenBounds);
-                    let min_x = b.x.min(r.left as f64);
-                    let min_y = b.y.min(r.top as f64);
-                    let max_x = b.max_x().max(r.right as f64);
-                    let max_y = b.max_y().max(r.bottom as f64);
-                    b.x = min_x;
-                    b.y = min_y;
-                    b.width = (max_x - min_x).max(1.0);
-                    b.height = (max_y - min_y).max(1.0);
-                }
-                1
+            let mut acc = monitors[0];
+            for b in &monitors[1..] {
+                let min_x = acc.x.min(b.x);
+                let min_y = acc.y.min(b.y);
+                let max_x = acc.max_x().max(b.max_x());
+                let max_y = acc.max_y().max(b.max_y());
+                acc.x = min_x;
+                acc.y = min_y;
+                acc.width = (max_x - min_x).max(1.0);
+                acc.height = (max_y - min_y).max(1.0);
             }
-            let _ = EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_proc), acc_ptr);
             acc
         };
 
         BoundsSnapshot {
             virtual_bounds,
             primary_bounds: primary,
+            monitors,
         }
+    }
+}
+
+/// 根据真实显示器矩形选择安全的从机隐藏光标坐标，避免多屏异形拼接时落入虚拟外接矩形死角或误触对端边缘
+pub fn compute_safe_hide_point(
+    monitors: &[ScreenBounds],
+    primary: ScreenBounds,
+    preferred_y: f64,
+    avoid_edge: ScreenEdge,
+) -> (i32, i32) {
+    let chosen = if monitors.is_empty() {
+        primary
+    } else if avoid_edge == ScreenEdge::Right {
+        *monitors
+            .iter()
+            .min_by(|a, b| {
+                a.min_x()
+                    .total_cmp(&b.min_x())
+                    .then_with(|| (a.mid_y() - preferred_y).abs().total_cmp(&(b.mid_y() - preferred_y).abs()))
+            })
+            .unwrap()
+    } else {
+        *monitors
+            .iter()
+            .max_by(|a, b| {
+                a.max_x()
+                    .total_cmp(&b.max_x())
+                    .then_with(|| (b.mid_y() - preferred_y).abs().total_cmp(&(a.mid_y() - preferred_y).abs()))
+            })
+            .unwrap()
+    };
+
+    let hide_x = if avoid_edge == ScreenEdge::Right {
+        chosen.min_x().round() as i32
+    } else {
+        (chosen.max_x() - 1.0).round() as i32
+    };
+    let hide_y = if chosen.height > 128.0 {
+        preferred_y.clamp(chosen.min_y() + 64.0, chosen.max_y() - 64.0)
+    } else {
+        chosen.mid_y()
+    };
+    (hide_x, hide_y.round() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_safe_hide_point;
+    use crate::protocol::{ScreenBounds, ScreenEdge};
+
+    #[test]
+    fn single_monitor_avoids_active_edge() {
+        let primary = ScreenBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 2160.0,
+            height: 1440.0,
+        };
+        assert_eq!(
+            compute_safe_hide_point(&[primary], primary, 700.0, ScreenEdge::Left),
+            (2159, 700)
+        );
+        assert_eq!(
+            compute_safe_hide_point(&[primary], primary, 700.0, ScreenEdge::Right),
+            (0, 700)
+        );
+    }
+
+    #[test]
+    fn asymmetric_dual_monitors_clamp_inside_target_monitor_not_dead_zone() {
+        let primary = ScreenBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let secondary = ScreenBounds {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 720.0,
+        };
+        // 若按虚拟外接矩形 3840x1080 计算会落在死角 (3839, 1000)；修正后应严格钳制在副屏 [64, 656] 内
+        let (hx, hy) = compute_safe_hide_point(&[primary, secondary], primary, 1000.0, ScreenEdge::Left);
+        assert_eq!(hx, 3839);
+        assert_eq!(hy, 656);
     }
 }

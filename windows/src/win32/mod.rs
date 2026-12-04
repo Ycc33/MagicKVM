@@ -44,6 +44,7 @@ pub const WM_APP_EDGE_DROP_HIDE: u32 = WM_APP + 12;
 pub const WM_APP_SHOW_REMOTE_PIN: u32 = WM_APP + 13;
 pub const WM_APP_TRIGGER_SNIP: u32 = WM_APP + 14;
 pub const WM_APP_EDGE_DROP_FORCE_HIDE: u32 = WM_APP + 15;
+pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvmRole {

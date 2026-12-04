@@ -3,7 +3,10 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, EndPaint, GdiFlush, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
@@ -17,6 +20,7 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{OleInitialize, CF_UNICODETEXT};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
@@ -29,16 +33,17 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, IsWindowVisible, LoadCursorW,
-    LoadIconW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
-    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
-    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_THICKFRAME,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, IsWindowVisible,
+    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use crate::canvas_ui::{BrandEmblemMode, PixelCanvas};
@@ -50,10 +55,13 @@ use crate::win32::display;
 use crate::win32::drop_overlay::EdgeDropOverlay;
 use crate::win32::service::ServiceInstallState;
 use crate::win32::{
-    snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_EDGE_DROP_FORCE_HIDE,
-    WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW, WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED,
-    WM_APP_TRIGGER_SNIP,
+    snipaste, KvmRole, UiSnapshot, WinCoordinator, WM_APP_ACTIVATE_INSTANCE,
+    WM_APP_EDGE_DROP_FORCE_HIDE, WM_APP_EDGE_DROP_HIDE, WM_APP_EDGE_DROP_SHOW,
+    WM_APP_SHOW_REMOTE_PIN, WM_APP_STATE_CHANGED, WM_APP_TRIGGER_SNIP,
 };
+
+const MAIN_WINDOW_CLASS: &str = "MagicKVMStudioConsoleClass";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\MagicKVM_SingleInstance_Mutex";
 
 const WM_TRAY_ICON: u32 = WM_APP + 200;
 const TRAY_ICON_ID: u32 = 1001;
@@ -306,7 +314,34 @@ unsafe impl Sync for GuiState {}
 
 static GUI_STATE: OnceLock<std::sync::Mutex<Option<GuiState>>> = OnceLock::new();
 
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub fn run_gui() {
+    let mutex_name = to_w(SINGLE_INSTANCE_MUTEX);
+    let cls_name = to_w(MAIN_WINDOW_CLASS);
+    let mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if !mutex_handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(mutex_handle);
+            let existing = FindWindowW(cls_name.as_ptr(), std::ptr::null());
+            if !existing.is_null() {
+                let _ = PostMessageW(existing, WM_APP_ACTIVATE_INSTANCE, 0, 0);
+            }
+        }
+        return;
+    }
+    let _single_instance_guard = SingleInstanceGuard(mutex_handle);
+
     unsafe {
         let _ = OleInitialize(std::ptr::null());
     }
@@ -325,7 +360,6 @@ pub fn run_gui() {
     }));
 
     let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let cls_name = to_w("MagicKVMStudioConsoleClass");
     let win_title = to_w("MagicKVM — 多设备跨屏控制 · 截图标注 · 文件直传");
 
     unsafe {
@@ -548,6 +582,11 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_TRIGGER_SNIP | WM_HOTKEY => {
             trigger_snip_from_ui(hwnd, false);
+            0
+        }
+        WM_APP_ACTIVATE_INSTANCE => {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
             0
         }
         WM_DISPLAYCHANGE => {

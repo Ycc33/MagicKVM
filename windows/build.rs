@@ -11,20 +11,26 @@ fn main() {
 
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
         let res_obj = out_dir.join("app_res.o");
-        let status = Command::new("x86_64-w64-mingw32-windres")
-            .args(["resources/app.rc", "-O", "coff", "-o"])
-            .arg(&res_obj)
-            .status();
+        let run_windres = |tool: &str| {
+            Command::new(tool)
+                .args(["resources/app.rc", "-O", "coff", "-o"])
+                .arg(&res_obj)
+                .status()
+        };
+        let (tool_used, status) = match run_windres("x86_64-w64-mingw32-windres") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("windres", run_windres("windres")),
+            other => ("x86_64-w64-mingw32-windres", other),
+        };
 
         match status {
             Ok(st) if st.success() => {
                 println!("cargo:rustc-link-arg={}", res_obj.display());
             }
             Ok(st) => {
-                panic!("x86_64-w64-mingw32-windres 编译资源失败，退出码: {:?}", st.code());
+                panic!("{tool_used} 编译资源失败，退出码: {:?}", st.code());
             }
             Err(e) => {
-                panic!("无法执行 x86_64-w64-mingw32-windres 编译资源: {e}");
+                panic!("无法执行 {tool_used} 编译资源: {e}");
             }
         }
         // 静态链接运行时，确保单文件免安装运行
