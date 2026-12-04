@@ -4,6 +4,7 @@ pub mod drop_overlay;
 pub mod gui;
 pub mod input_hook;
 pub mod input_inject;
+pub mod service;
 pub mod snipaste;
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ use crate::win32::clipboard::{ClipboardBridge, ClipboardPayload};
 use crate::win32::display::DisplayGeometry;
 use crate::win32::input_hook::{InputCapture, InputCaptureObserver};
 use crate::win32::input_inject::{InputInjector, InputInjectorObserver};
+use crate::win32::service::{InputAgentClient, ServiceInstallState};
 
 pub const WM_APP_STATE_CHANGED: u32 = WM_APP + 10;
 pub const WM_APP_EDGE_DROP_SHOW: u32 = WM_APP + 11;
@@ -96,6 +98,8 @@ pub struct UiSnapshot {
     pub archive_incoming_screenshot: bool,
     pub auto_reconnect_enabled: bool,
     pub diagnostic_logging_enabled: bool,
+    pub input_service_state: ServiceInstallState,
+    pub input_service_busy: bool,
     pub pinned_count: usize,
     pub drop_dir: PathBuf,
     pub screenshot_save_dir: PathBuf,
@@ -119,6 +123,8 @@ struct CoordinatorInner {
     archive_incoming_screenshot: bool,
     auto_reconnect_enabled: bool,
     diagnostic_logging_enabled: bool,
+    input_service_state: ServiceInstallState,
+    input_service_busy: bool,
     pinned_count: usize,
     pending_remote_pins: Vec<Vec<u8>>,
     drop_dir: PathBuf,
@@ -142,6 +148,7 @@ pub struct WinCoordinator {
     transfer: Arc<FileTransferEngine>,
     capture: Arc<InputCapture>,
     injector: Arc<InputInjector>,
+    agent_client: Arc<InputAgentClient>,
     mdns: Arc<MdnsService>,
     inner: Mutex<CoordinatorInner>,
     shutting_down: AtomicBool,
@@ -309,11 +316,26 @@ impl WinCoordinator {
             let transfer_for_prod = Arc::clone(&transfer);
             network.set_bulk_producer(Arc::new(move || transfer_for_prod.next_outgoing_message()));
 
+            let agent_client = Arc::new(InputAgentClient::new());
+            if service::is_service_running() {
+                if let Err(err) = agent_client.connect() {
+                    crate::diagnostics::warn(
+                        "service",
+                        &format!("启动时连接系统输入代理失败: {err}"),
+                    );
+                }
+            }
+            let initial_service_state = service::query_service_state(&agent_client);
+
             let capture = InputCapture::start(Arc::clone(&display), obs_capture);
             capture.set_edge_towards_peer(settings.edge_towards_peer);
             capture.set_edge_drop_enabled(settings.edge_drop_enabled);
 
-            let injector = Arc::new(InputInjector::new(Arc::clone(&display), obs_injector));
+            let injector = Arc::new(InputInjector::new(
+                Arc::clone(&display),
+                obs_injector,
+                Arc::clone(&agent_client),
+            ));
             injector.set_smart_modifier_mapping(settings.smart_modifier_mapping);
             injector.set_edge_drop_enabled(settings.edge_drop_enabled);
 
@@ -340,6 +362,7 @@ impl WinCoordinator {
                 transfer,
                 capture,
                 injector,
+                agent_client,
                 mdns,
                 inner: Mutex::new(CoordinatorInner {
                     listening_port: None,
@@ -357,6 +380,8 @@ impl WinCoordinator {
                     archive_incoming_screenshot: settings.archive_incoming_screenshot,
                     auto_reconnect_enabled: settings.auto_reconnect_enabled,
                     diagnostic_logging_enabled: settings.diagnostic_logging_enabled,
+                    input_service_state: initial_service_state,
+                    input_service_busy: false,
                     pinned_count: 0,
                     pending_remote_pins: Vec::new(),
                     drop_dir,
@@ -431,6 +456,7 @@ impl WinCoordinator {
         snipaste::close_all_pinned_windows();
         self.capture.stop();
         self.injector.end_remote_session();
+        self.agent_client.disconnect();
         self.mdns.stop();
         self.network.disconnect();
     }
@@ -455,6 +481,8 @@ impl WinCoordinator {
             archive_incoming_screenshot: st.archive_incoming_screenshot,
             auto_reconnect_enabled: st.auto_reconnect_enabled,
             diagnostic_logging_enabled: st.diagnostic_logging_enabled,
+            input_service_state: st.input_service_state,
+            input_service_busy: st.input_service_busy,
             pinned_count: st.pinned_count,
             drop_dir: st.drop_dir.clone(),
             screenshot_save_dir: st.screenshot_save_dir.clone(),
@@ -647,6 +675,95 @@ impl WinCoordinator {
         self.config_dir.join("logs")
     }
 
+    pub fn install_or_update_input_service(self: &Arc<Self>) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            if st.input_service_busy {
+                return;
+            }
+            st.input_service_busy = true;
+            st.last_notice = Some("正在请求管理员权限安装/更新系统级输入服务…".into());
+        }
+        self.notify_ui();
+
+        let coord = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("magickvm-svc-install".into())
+            .spawn(move || {
+                let res = service::launch_elevated_service_action(true);
+                coord.refresh_input_service_status(true);
+                {
+                    let mut st = coord.inner.lock().unwrap();
+                    st.input_service_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            crate::diagnostics::info("service", &msg);
+                            st.last_notice = Some(msg);
+                        }
+                        Err(err) => {
+                            crate::diagnostics::warn("service", &err);
+                            st.last_notice = Some(err);
+                        }
+                    }
+                }
+                coord.notify_ui();
+            });
+    }
+
+    pub fn uninstall_input_service(self: &Arc<Self>) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            if st.input_service_busy {
+                return;
+            }
+            st.input_service_busy = true;
+            st.last_notice = Some("正在请求管理员权限停止并卸载系统级输入服务…".into());
+        }
+        self.agent_client.disconnect();
+        self.notify_ui();
+
+        let coord = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("magickvm-svc-uninstall".into())
+            .spawn(move || {
+                let res = service::launch_elevated_service_action(false);
+                coord.refresh_input_service_status(false);
+                {
+                    let mut st = coord.inner.lock().unwrap();
+                    st.input_service_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            crate::diagnostics::info("service", &msg);
+                            st.last_notice = Some(msg);
+                        }
+                        Err(err) => {
+                            crate::diagnostics::warn("service", &err);
+                            st.last_notice = Some(err);
+                        }
+                    }
+                }
+                coord.notify_ui();
+            });
+    }
+
+    pub fn refresh_input_service_status(&self, connect_if_running: bool) {
+        if service::is_service_running() {
+            if connect_if_running && !self.agent_client.is_connected() {
+                if let Err(err) = self.agent_client.connect() {
+                    crate::diagnostics::warn(
+                        "service",
+                        &format!("连接系统输入代理管道失败: {err}"),
+                    );
+                }
+            }
+        } else {
+            self.agent_client.disconnect();
+        }
+        let next_state = service::query_service_state(&self.agent_client);
+        self.inner.lock().unwrap().input_service_state = next_state;
+        self.notify_ui();
+    }
+
     pub fn export_diagnostic_logs(&self) -> Result<PathBuf, String> {
         let summary = self.build_runtime_summary();
         let res = if let Some(logger) = crate::diagnostics::global() {
@@ -674,8 +791,9 @@ impl WinCoordinator {
 
     fn startup_diag_note(&self, prefix: &str) -> String {
         let vb = self.display.virtual_bounds();
+        let svc_state = service::query_service_state(&self.agent_client);
         format!(
-            "{prefix}: ver={} virtual=({},{} {}x{})",
+            "{prefix}: ver={} virtual=({},{} {}x{}) service={svc_state:?}",
             env!("CARGO_PKG_VERSION"),
             vb.x.round() as i32,
             vb.y.round() as i32,
@@ -725,6 +843,7 @@ impl WinCoordinator {
              LocalIPs: {}\r\n\
              SessionState: {:?}\r\n\
              KVMRole: {:?}\r\n\
+             InputService: {:?}\r\n\
              EdgeTowardsPeer: {:?}\r\n\
              PrimaryBounds: {},{} {}x{}\r\n\
              VirtualBounds: {},{} {}x{}\r\n\
@@ -737,6 +856,7 @@ impl WinCoordinator {
             ips.join(", "),
             st.session_state,
             st.kvm_role,
+            st.input_service_state,
             st.edge_towards_peer,
             pb.x.round() as i32,
             pb.y.round() as i32,
