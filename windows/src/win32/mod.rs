@@ -145,7 +145,8 @@ pub struct WinCoordinator {
     config_dir: PathBuf,
     local_device_name: String,
     pub display: Arc<DisplayGeometry>,
-    clipboard: ClipboardBridge,
+    clipboard: Arc<ClipboardBridge>,
+    clipboard_tx: Mutex<Option<std::sync::mpsc::Sender<ClipboardPayload>>>,
     trusted_store: Arc<TrustedPeerStore>,
     network: Arc<PeerNetworkManager>,
     transfer: Arc<FileTransferEngine>,
@@ -363,11 +364,33 @@ impl WinCoordinator {
                 },
             );
 
+            let clipboard = Arc::new(ClipboardBridge::new());
+            let (clipboard_tx, clipboard_rx) = std::sync::mpsc::channel::<ClipboardPayload>();
+            let clipboard_worker_bridge = Arc::clone(&clipboard);
+            let _ = std::thread::Builder::new()
+                .name("magickvm-clipboard-apply".into())
+                .spawn(move || {
+                    while let Ok(payload) = clipboard_rx.recv() {
+                        match payload {
+                            ClipboardPayload::Text(text) => {
+                                clipboard_worker_bridge.apply_remote_text(&text);
+                            }
+                            ClipboardPayload::ImagePNG(png) => {
+                                clipboard_worker_bridge.apply_remote_image_png(&png);
+                            }
+                            ClipboardPayload::Files(paths) => {
+                                clipboard_worker_bridge.apply_remote_files(&paths);
+                            }
+                        }
+                    }
+                });
+
             WinCoordinator {
                 config_dir,
                 local_device_name: host_name,
                 display,
-                clipboard: ClipboardBridge::new(),
+                clipboard,
+                clipboard_tx: Mutex::new(Some(clipboard_tx)),
                 trusted_store,
                 network,
                 transfer,
@@ -468,9 +491,19 @@ impl WinCoordinator {
         snipaste::close_all_pinned_windows();
         self.capture.stop();
         self.injector.end_remote_session();
+        let _ = self.clipboard_tx.lock().unwrap().take();
         self.agent_client.disconnect();
         self.mdns.stop();
         self.network.disconnect();
+    }
+
+    fn enqueue_remote_clipboard(&self, payload: ClipboardPayload) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(ref tx) = *self.clipboard_tx.lock().unwrap() {
+            let _ = tx.send(payload);
+        }
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -1357,18 +1390,18 @@ impl WinCoordinator {
                 if self.inner.lock().unwrap().clipboard_sync_enabled {
                     crate::diagnostics::record_clipboard_sync(text.len());
                     crate::diagnostics::info("clipboard", &format!("收到远端剪贴板文本: bytes={}", text.len()));
-                    self.clipboard.apply_remote_text(&text);
+                    self.enqueue_remote_clipboard(ClipboardPayload::Text(text));
                 }
             }
             WireMessage::ClipboardImagePNG(png_data) => {
                 if self.inner.lock().unwrap().clipboard_sync_enabled {
                     crate::diagnostics::record_clipboard_sync(png_data.len());
                     crate::diagnostics::info("clipboard", &format!("收到远端剪贴板图片: bytes={}", png_data.len()));
-                    self.clipboard.apply_remote_image_png(&png_data);
+                    self.enqueue_remote_clipboard(ClipboardPayload::ImagePNG(png_data));
                 }
             }
             WireMessage::SharedScreenshot { png_data, auto_pin } => {
-                self.clipboard.apply_remote_image_png(&png_data);
+                self.enqueue_remote_clipboard(ClipboardPayload::ImagePNG(png_data.clone()));
                 let (shot_dir, should_archive, should_pin, ui_hwnd) = {
                     let st = self.inner.lock().unwrap();
                     (
@@ -1547,7 +1580,7 @@ impl WinCoordinator {
         match purpose {
             TransferPurpose::DropZone => {
                 if clip_enabled {
-                    self.clipboard.apply_remote_files(&saved_paths);
+                    self.enqueue_remote_clipboard(ClipboardPayload::Files(saved_paths.clone()));
                 }
                 let names: Vec<String> = saved_paths
                     .iter()
@@ -1559,7 +1592,7 @@ impl WinCoordinator {
                 ));
             }
             TransferPurpose::ClipboardSync => {
-                self.clipboard.apply_remote_files(&saved_paths);
+                self.enqueue_remote_clipboard(ClipboardPayload::Files(saved_paths));
                 self.inner.lock().unwrap().last_notice =
                     Some("已同步剪贴板文件（可直接 Ctrl+V 粘贴）".into());
             }

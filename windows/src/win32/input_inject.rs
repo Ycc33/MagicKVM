@@ -189,7 +189,7 @@ impl InputInjector {
     }
 
     pub fn end_remote_session(&self) -> Option<(i32, i32)> {
-        let (was_receiving, cx, cy, return_edge, btns, vks, was_drop_showing) = {
+        let (was_receiving, cx, cy, return_edge, exit_edges_mask, btns, vks, was_drop_showing) = {
             let mut st = self.state.lock().unwrap();
             let was = st.is_receiving;
             st.is_receiving = false;
@@ -198,7 +198,16 @@ impl InputInjector {
             let drop_was = std::mem::replace(&mut st.drop_panel_showing, false);
             let btns: Vec<u8> = st.pressed_buttons.drain().collect();
             let vks: Vec<(u16, bool)> = st.pressed_vks.drain().collect();
-            (was, st.cursor_x, st.cursor_y, st.return_edge, btns, vks, drop_was)
+            (
+                was,
+                st.cursor_x,
+                st.cursor_y,
+                st.return_edge,
+                st.exit_edges_mask,
+                btns,
+                vks,
+                drop_was,
+            )
         };
         self.release_inputs(cx, cy, &btns, &vks);
         if was_drop_showing {
@@ -207,8 +216,10 @@ impl InputInjector {
         if !was_receiving {
             return None;
         }
-        // 根据真实显示器矩形选择安全的从机光标停靠点，避免异形多屏死角或误触活跃对端边缘
-        let (hide_x, hide_y) = self.display.safe_hide_cursor_point(cy, return_edge);
+        // 根据真实显示器矩形并避开所有活跃对端边缘，选择安全的从机光标停靠点
+        let (hide_x, hide_y) =
+            self.display
+                .safe_hide_cursor_point(cy, return_edge, exit_edges_mask);
         let (ax, ay) = self.display.to_virtual_desktop_abs(hide_x as f64, hide_y as f64);
         self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
         if crate::diagnostics::is_enabled() {

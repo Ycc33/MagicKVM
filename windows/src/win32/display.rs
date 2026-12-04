@@ -70,9 +70,20 @@ impl DisplayGeometry {
         self.bounds.lock().unwrap().primary_bounds
     }
 
-    pub fn safe_hide_cursor_point(&self, preferred_y: f64, avoid_edge: ScreenEdge) -> (i32, i32) {
+    pub fn safe_hide_cursor_point(
+        &self,
+        preferred_y: f64,
+        avoid_edge: ScreenEdge,
+        avoid_edges_mask: u8,
+    ) -> (i32, i32) {
         let snap = self.bounds.lock().unwrap();
-        compute_safe_hide_point(&snap.monitors, snap.primary_bounds, preferred_y, avoid_edge)
+        compute_safe_hide_point_with_mask(
+            &snap.monitors,
+            snap.primary_bounds,
+            preferred_y,
+            avoid_edge,
+            avoid_edges_mask,
+        )
     }
 
     pub fn clamp_to_virtual(&self, x: f64, y: f64) -> (f64, f64) {
@@ -208,44 +219,115 @@ pub fn compute_safe_hide_point(
     preferred_y: f64,
     avoid_edge: ScreenEdge,
 ) -> (i32, i32) {
-    let chosen = if monitors.is_empty() {
-        primary
+    compute_safe_hide_point_with_mask(
+        monitors,
+        primary,
+        preferred_y,
+        avoid_edge,
+        avoid_edge.bit_mask(),
+    )
+}
+
+/// 在多设备布局下避开所有活跃对端边缘（`avoid_edges_mask | avoid_edge`）选择安全的从机光标停靠点
+pub fn compute_safe_hide_point_with_mask(
+    monitors: &[ScreenBounds],
+    primary: ScreenBounds,
+    preferred_y: f64,
+    avoid_edge: ScreenEdge,
+    avoid_edges_mask: u8,
+) -> (i32, i32) {
+    let blocked = avoid_edges_mask | avoid_edge.bit_mask();
+    let target_edge = if (blocked & ScreenEdge::Right.bit_mask()) == 0 {
+        ScreenEdge::Right
+    } else if (blocked & ScreenEdge::Left.bit_mask()) == 0 {
+        ScreenEdge::Left
+    } else if (blocked & ScreenEdge::Bottom.bit_mask()) == 0 {
+        ScreenEdge::Bottom
+    } else if (blocked & ScreenEdge::Top.bit_mask()) == 0 {
+        ScreenEdge::Top
     } else if avoid_edge == ScreenEdge::Right {
-        *monitors
-            .iter()
-            .min_by(|a, b| {
-                a.min_x()
-                    .total_cmp(&b.min_x())
-                    .then_with(|| (a.mid_y() - preferred_y).abs().total_cmp(&(b.mid_y() - preferred_y).abs()))
-            })
-            .unwrap()
+        ScreenEdge::Left
     } else {
-        *monitors
-            .iter()
-            .max_by(|a, b| {
-                a.max_x()
-                    .total_cmp(&b.max_x())
-                    .then_with(|| (b.mid_y() - preferred_y).abs().total_cmp(&(a.mid_y() - preferred_y).abs()))
-            })
-            .unwrap()
+        ScreenEdge::Right
     };
 
-    let hide_x = if avoid_edge == ScreenEdge::Right {
-        chosen.min_x().round() as i32
+    let list: &[ScreenBounds] = if monitors.is_empty() {
+        std::slice::from_ref(&primary)
     } else {
-        (chosen.max_x() - 1.0).round() as i32
+        monitors
     };
-    let hide_y = if chosen.height > 128.0 {
-        preferred_y.clamp(chosen.min_y() + 64.0, chosen.max_y() - 64.0)
-    } else {
-        chosen.mid_y()
-    };
-    (hide_x, hide_y.round() as i32)
+
+    match target_edge {
+        ScreenEdge::Right => {
+            let chosen = *list
+                .iter()
+                .max_by(|a, b| {
+                    a.max_x().total_cmp(&b.max_x()).then_with(|| {
+                        (b.mid_y() - preferred_y)
+                            .abs()
+                            .total_cmp(&(a.mid_y() - preferred_y).abs())
+                    })
+                })
+                .unwrap();
+            let hide_x = (chosen.max_x() - 1.0).round() as i32;
+            let hide_y = if chosen.height > 128.0 {
+                preferred_y.clamp(chosen.min_y() + 64.0, chosen.max_y() - 64.0)
+            } else {
+                chosen.mid_y()
+            };
+            (hide_x, hide_y.round() as i32)
+        }
+        ScreenEdge::Left => {
+            let chosen = *list
+                .iter()
+                .min_by(|a, b| {
+                    a.min_x().total_cmp(&b.min_x()).then_with(|| {
+                        (a.mid_y() - preferred_y)
+                            .abs()
+                            .total_cmp(&(b.mid_y() - preferred_y).abs())
+                    })
+                })
+                .unwrap();
+            let hide_x = chosen.min_x().round() as i32;
+            let hide_y = if chosen.height > 128.0 {
+                preferred_y.clamp(chosen.min_y() + 64.0, chosen.max_y() - 64.0)
+            } else {
+                chosen.mid_y()
+            };
+            (hide_x, hide_y.round() as i32)
+        }
+        ScreenEdge::Bottom => {
+            let chosen = *list
+                .iter()
+                .max_by(|a, b| a.max_y().total_cmp(&b.max_y()))
+                .unwrap();
+            let hide_x = if chosen.width > 128.0 {
+                chosen.mid_x().clamp(chosen.min_x() + 64.0, chosen.max_x() - 64.0)
+            } else {
+                chosen.mid_x()
+            };
+            let hide_y = (chosen.max_y() - 1.0).round() as i32;
+            (hide_x.round() as i32, hide_y)
+        }
+        ScreenEdge::Top => {
+            let chosen = *list
+                .iter()
+                .min_by(|a, b| a.min_y().total_cmp(&b.min_y()))
+                .unwrap();
+            let hide_x = if chosen.width > 128.0 {
+                chosen.mid_x().clamp(chosen.min_x() + 64.0, chosen.max_x() - 64.0)
+            } else {
+                chosen.mid_x()
+            };
+            let hide_y = chosen.min_y().round() as i32;
+            (hide_x.round() as i32, hide_y)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compute_safe_hide_point;
+    use super::{compute_safe_hide_point, compute_safe_hide_point_with_mask};
     use crate::protocol::{ScreenBounds, ScreenEdge};
 
     #[test]
@@ -284,5 +366,19 @@ mod tests {
         let (hx, hy) = compute_safe_hide_point(&[primary, secondary], primary, 1000.0, ScreenEdge::Left);
         assert_eq!(hx, 3839);
         assert_eq!(hy, 656);
+    }
+
+    #[test]
+    fn middle_machine_with_left_and_right_peers_parks_on_bottom_edge() {
+        let primary = ScreenBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let mask = ScreenEdge::Left.bit_mask() | ScreenEdge::Right.bit_mask();
+        let (hx, hy) =
+            compute_safe_hide_point_with_mask(&[primary], primary, 500.0, ScreenEdge::Left, mask);
+        assert_eq!((hx, hy), (960, 1079));
     }
 }
