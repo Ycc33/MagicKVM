@@ -457,7 +457,10 @@ fn test_diagnostics_switch_rotation_daily_cleanup_and_zip_export() {
 fn input_ipc_frame_roundtrip_and_validation() {
     use magic_kvm_core::input_ipc::{
         pipe_name_for_session, ready_event_name_for_session, stop_event_name_for_session,
-        InputIpcFrame, IPC_FRAME_SIZE, IPC_MAGIC, PONG_FLAG_SECURE_DESKTOP, PONG_FLAG_SYSTEM,
+        InputIpcFrame, IPC_FRAME_SIZE, IPC_MAGIC, PONG_FLAG_SECURE_DESKTOP,
+        PONG_FLAG_SUPPORTS_STATS, PONG_FLAG_SYSTEM, STATS_FLAG_DESK_OPEN_OK,
+        STATS_FLAG_DESK_SET_OK, STATS_FLAG_IS_DEFAULT, STATS_FLAG_UIACCESS_OK,
+        STATS_FLAG_WINSTA0_OK,
     };
 
     let frames = [
@@ -482,9 +485,21 @@ fn input_ipc_frame_roundtrip_and_validation() {
         },
         InputIpcFrame::Ping { seq: 42 },
         InputIpcFrame::Pong {
-            status_flags: PONG_FLAG_SYSTEM | PONG_FLAG_SECURE_DESKTOP,
+            status_flags: PONG_FLAG_SYSTEM | PONG_FLAG_SECURE_DESKTOP | PONG_FLAG_SUPPORTS_STATS,
             session_id: 2,
             seq: 42,
+        },
+        InputIpcFrame::QueryStats { seq: 7 },
+        InputIpcFrame::Stats {
+            send_ok: 1024,
+            send_fail: 3,
+            last_err_pack: (5u32 << 16) | 170,
+            flags_and_recv: (999u32 << 16)
+                | STATS_FLAG_WINSTA0_OK
+                | STATS_FLAG_DESK_OPEN_OK
+                | STATS_FLAG_DESK_SET_OK
+                | STATS_FLAG_IS_DEFAULT
+                | STATS_FLAG_UIACCESS_OK,
         },
     ];
 

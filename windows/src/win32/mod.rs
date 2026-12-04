@@ -328,6 +328,14 @@ impl WinCoordinator {
                 }
             }
             let initial_service_state = service::query_service_state(&agent_client);
+            let outdated_notice = if agent_client.is_outdated() {
+                Some(
+                    "检测到旧版系统输入服务仍在运行，请前往「安全与信任设备」点击「更新 / 重装服务」"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
 
             let capture = InputCapture::start(Arc::clone(&display), obs_capture);
             capture.set_edge_towards_peer(settings.edge_towards_peer);
@@ -384,13 +392,13 @@ impl WinCoordinator {
                     diagnostic_logging_enabled: settings.diagnostic_logging_enabled,
                     input_service_state: initial_service_state,
                     input_service_busy: false,
-                    input_service_notice: None,
+                    input_service_notice: outdated_notice.as_ref().map(|m| (true, m.clone())),
                     pinned_count: 0,
                     pending_remote_pins: Vec::new(),
                     drop_dir,
                     screenshot_save_dir,
                     transfers: Vec::new(),
-                    last_notice: None,
+                    last_notice: outdated_notice,
                     did_initiate_conn: false,
                     is_applying_remote_edge: false,
                     ui_hwnd: 0,
@@ -768,11 +776,16 @@ impl WinCoordinator {
             self.agent_client.disconnect();
         }
         let next_state = service::query_service_state(&self.agent_client);
+        let outdated = self.agent_client.is_outdated();
         {
             let mut st = self.inner.lock().unwrap();
             st.input_service_state = next_state;
             if let Some(err) = connect_err {
                 st.input_service_notice = Some((true, err));
+            } else if outdated {
+                let warn_msg = "检测到旧版系统输入服务仍在运行，请点击「更新 / 重装服务」升级至当前版本".to_string();
+                st.input_service_notice = Some((true, warn_msg.clone()));
+                st.last_notice = Some(warn_msg);
             } else if matches!(next_state, ServiceInstallState::RunningAndConnected) && !st.input_service_busy {
                 st.input_service_notice = None;
             }
@@ -850,6 +863,14 @@ impl WinCoordinator {
     fn build_runtime_summary(&self) -> String {
         let pb = self.display.primary_bounds();
         let vb = self.display.virtual_bounds();
+        let agent_stats = if self.agent_client.is_outdated() {
+            "outdated-service".to_string()
+        } else {
+            self.agent_client
+                .query_stats()
+                .map(|s| s.format_summary())
+                .unwrap_or_else(|| "disconnected".into())
+        };
         let st = self.inner.lock().unwrap();
         let ips: Vec<String> = enumerate_local_ipv4().iter().map(|ip| ip.to_string()).collect();
         format!(
@@ -860,6 +881,7 @@ impl WinCoordinator {
              SessionState: {:?}\r\n\
              KVMRole: {:?}\r\n\
              InputService: {:?}\r\n\
+             InputAgentStats: {}\r\n\
              EdgeTowardsPeer: {:?}\r\n\
              PrimaryBounds: {},{} {}x{}\r\n\
              VirtualBounds: {},{} {}x{}\r\n\
@@ -873,6 +895,7 @@ impl WinCoordinator {
             st.session_state,
             st.kvm_role,
             st.input_service_state,
+            agent_stats,
             st.edge_towards_peer,
             pb.x.round() as i32,
             pb.y.round() as i32,

@@ -15,9 +15,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
-    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation,
+    TokenPrimary, TokenSessionId, TokenUIAccess, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -47,14 +46,16 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
-    DESKTOP_ACCESS_FLAGS, DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_HOOKCONTROL,
-    DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS, HDESK, UOI_NAME,
+    CloseDesktop, CloseWindowStation, GetProcessWindowStation, GetThreadDesktop,
+    GetUserObjectInformationW, OpenInputDesktop, OpenWindowStationW, SetProcessWindowStation,
+    SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
+    DESKTOP_WRITEOBJECTS, HDESK, HWINSTA, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
-    ResetEvent, SetEvent, SleepEx, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
+    GetCurrentThreadId, OpenProcessToken, ResetEvent, SetEvent, SleepEx, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+    INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -67,10 +68,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::input_ipc::{
     pipe_name_for_session, ready_event_name_for_session, stop_event_name_for_session,
-    InputIpcFrame, IPC_FRAME_SIZE, PONG_FLAG_SECURE_DESKTOP, PONG_FLAG_SYSTEM,
+    InputIpcFrame, IPC_FRAME_SIZE, PONG_FLAG_SECURE_DESKTOP, PONG_FLAG_SUPPORTS_STATS,
+    PONG_FLAG_SYSTEM, STATS_FLAG_DESK_OPEN_OK, STATS_FLAG_DESK_SET_OK, STATS_FLAG_IS_DEFAULT,
+    STATS_FLAG_IS_WINLOGON, STATS_FLAG_UIACCESS_OK, STATS_FLAG_WINSTA0_OK,
 };
-use crate::win32::display;
 use crate::win32::input_inject::INJECTED_EVENT_MAGIC;
+
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const TOKEN_QUERY_ACCESS: u32 = 0x0008;
 
 pub const SERVICE_NAME: &str = "MagicKVMService";
 pub const SERVICE_DISPLAY_NAME: &str = "MagicKVM System Input Service";
@@ -370,12 +375,7 @@ unsafe fn spawn_agent_and_wait_ready(session_id: u32, service_stop_event: HANDLE
     let _ = ResetEvent(ready_event);
 
     let mut cur_token: HANDLE = std::ptr::null_mut();
-    if OpenProcessToken(
-        GetCurrentProcess(),
-        TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY,
-        &mut cur_token,
-    ) == 0
-    {
+    if OpenProcessToken(GetCurrentProcess(), MAXIMUM_ALLOWED, &mut cur_token) == 0 {
         let _ = CloseHandle(stop_event);
         let _ = CloseHandle(ready_event);
         return None;
@@ -384,7 +384,7 @@ unsafe fn spawn_agent_and_wait_ready(session_id: u32, service_stop_event: HANDLE
     let mut dup_token: HANDLE = std::ptr::null_mut();
     let dup_ok = DuplicateTokenEx(
         cur_token,
-        TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY,
+        MAXIMUM_ALLOWED,
         std::ptr::null(),
         SecurityImpersonation,
         TokenPrimary,
@@ -410,6 +410,15 @@ unsafe fn spawn_agent_and_wait_ready(session_id: u32, service_stop_event: HANDLE
         let _ = CloseHandle(ready_event);
         return None;
     }
+
+    // 开启 TokenUIAccess，确保代理进程可在所有桌面层/系统弹窗间注入输入
+    let mut ui_access: u32 = 1;
+    let _ = SetTokenInformation(
+        dup_token,
+        TokenUIAccess,
+        (&mut ui_access as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
 
     let mut desktop_w = to_w(r"winsta0\default");
     let exe_w = to_w(&exe_path.to_string_lossy());
@@ -475,65 +484,89 @@ unsafe fn spawn_agent_and_wait_ready(session_id: u32, service_stop_event: HANDLE
 // Tier 2: Active Console Session SYSTEM Input Agent (--input-agent)
 // ============================================================================
 
+struct OwnedWinSta(HWINSTA);
+
+impl Drop for OwnedWinSta {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseWindowStation(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+struct AgentRuntimeStats {
+    frames_recv: u32,
+    send_ok: u32,
+    send_fail: u32,
+    last_send_err: u32,
+    winsta0_ok: bool,
+    uiaccess_ok: bool,
+}
+
 struct DesktopTracker {
     current_name: [u16; 64],
     current_len: usize,
     owned_hdesk: HDESK,
+    desk_open_ok: bool,
+    desk_set_ok: bool,
+    last_desk_err: u32,
+    is_default: bool,
     is_winlogon: bool,
 }
 
 impl DesktopTracker {
-    fn new() -> Self {
+    unsafe fn new() -> Self {
+        let mut current_name = [0u16; 64];
+        let mut current_len = 0usize;
+        let mut is_default = false;
+        let mut is_winlogon = false;
+
+        let init_desk = GetThreadDesktop(GetCurrentThreadId());
+        if !init_desk.is_null() {
+            if let Some(len) = read_object_name_wide(init_desk, &mut current_name) {
+                current_len = len;
+                is_default = eq_ascii_ignore_case(&current_name[..len], b"Default");
+                is_winlogon = eq_ascii_ignore_case(&current_name[..len], b"Winlogon");
+            }
+        }
+
         Self {
-            current_name: [0u16; 64],
-            current_len: 0,
+            current_name,
+            current_len,
             owned_hdesk: std::ptr::null_mut(),
-            is_winlogon: false,
+            desk_open_ok: !init_desk.is_null(),
+            desk_set_ok: is_default || is_winlogon,
+            last_desk_err: 0,
+            is_default,
+            is_winlogon,
         }
     }
 
     /// 自动跟踪当前输入桌面（Default / Winlogon 等）。该线程绝不可创建窗口或钩子。
     unsafe fn ensure_active_input_desktop(&mut self) {
-        let access: DESKTOP_ACCESS_FLAGS = DESKTOP_READOBJECTS
-            | DESKTOP_WRITEOBJECTS
-            | DESKTOP_SWITCHDESKTOP
-            | DESKTOP_HOOKCONTROL
-            | DESKTOP_CREATEWINDOW
-            | DESKTOP_ENUMERATE;
-        let hdesk = OpenInputDesktop(0, 0, access);
+        let mut hdesk = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
         if hdesk.is_null() {
+            let fallback: DESKTOP_ACCESS_FLAGS =
+                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP;
+            hdesk = OpenInputDesktop(0, 0, fallback);
+        }
+        if hdesk.is_null() {
+            self.desk_open_ok = false;
+            self.last_desk_err = GetLastError();
             return;
         }
+        self.desk_open_ok = true;
 
         let mut name_buf = [0u16; 64];
-        let mut bytes_needed = 0u32;
-        let ok = GetUserObjectInformationW(
-            hdesk,
-            UOI_NAME,
-            name_buf.as_mut_ptr().cast(),
-            (name_buf.len() * 2) as u32,
-            &mut bytes_needed,
-        );
-        if ok == 0 {
-            // 若无法读取名称但当前还没切换过，仍尝试切换
-            if SetThreadDesktop(hdesk) != 0 {
-                if !self.owned_hdesk.is_null() {
-                    let _ = CloseDesktop(self.owned_hdesk);
-                }
-                self.owned_hdesk = hdesk;
-            } else {
-                let _ = CloseDesktop(hdesk);
-            }
-            return;
-        }
-
-        let u16_len = ((bytes_needed as usize) / 2).min(name_buf.len());
-        let trimmed_len = name_buf[..u16_len]
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(u16_len);
-
-        if trimmed_len > 0 && self.current_len == trimmed_len && self.current_name[..trimmed_len] == name_buf[..trimmed_len] {
+        let trimmed_len = read_object_name_wide(hdesk, &mut name_buf).unwrap_or(0);
+        if trimmed_len > 0
+            && self.current_len == trimmed_len
+            && self.current_name[..trimmed_len] == name_buf[..trimmed_len]
+        {
+            self.desk_set_ok = true;
             let _ = CloseDesktop(hdesk);
             return;
         }
@@ -543,13 +576,58 @@ impl DesktopTracker {
                 let _ = CloseDesktop(self.owned_hdesk);
             }
             self.owned_hdesk = hdesk;
-            self.current_name[..trimmed_len].copy_from_slice(&name_buf[..trimmed_len]);
-            self.current_len = trimmed_len;
-            self.is_winlogon = eq_ascii_ignore_case(&name_buf[..trimmed_len], b"Winlogon");
+            self.desk_set_ok = true;
+            self.last_desk_err = 0;
+            if trimmed_len > 0 {
+                self.current_name[..trimmed_len].copy_from_slice(&name_buf[..trimmed_len]);
+                self.current_len = trimmed_len;
+                self.is_default = eq_ascii_ignore_case(&name_buf[..trimmed_len], b"Default");
+                self.is_winlogon = eq_ascii_ignore_case(&name_buf[..trimmed_len], b"Winlogon");
+            }
         } else {
+            self.desk_set_ok = false;
+            self.last_desk_err = GetLastError();
             let _ = CloseDesktop(hdesk);
         }
     }
+}
+
+unsafe fn read_object_name_wide(handle: HANDLE, out: &mut [u16; 64]) -> Option<usize> {
+    let mut bytes_needed = 0u32;
+    let ok = GetUserObjectInformationW(
+        handle,
+        UOI_NAME,
+        out.as_mut_ptr().cast(),
+        (out.len() * 2) as u32,
+        &mut bytes_needed,
+    );
+    if ok == 0 {
+        return None;
+    }
+    let u16_len = ((bytes_needed as usize) / 2).min(out.len());
+    let trimmed = out[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    Some(trimmed)
+}
+
+unsafe fn query_process_uiaccess() -> bool {
+    let mut tok: HANDLE = std::ptr::null_mut();
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY_ACCESS, &mut tok) == 0 {
+        return false;
+    }
+    let _guard = OwnedHandle(tok);
+    let mut ui_access: u32 = 0;
+    let mut ret_len = 0u32;
+    let ok = GetTokenInformation(
+        tok,
+        TokenUIAccess,
+        (&mut ui_access as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+        &mut ret_len,
+    );
+    ok != 0 && ui_access != 0
 }
 
 impl Drop for DesktopTracker {
@@ -589,13 +667,33 @@ impl Drop for OwnedHandle {
 }
 
 pub fn run_input_agent_main() -> i32 {
-    display::init_per_monitor_dpi();
+    // 注意：代理进程不创建任何窗口，禁止提前调用 SetProcessDpiAwarenessContext 以免污染线程导致 SetThreadDesktop 返回 ERROR_BUSY (170)
     let own_sid = current_process_session_id();
     if !is_valid_interactive_session(own_sid) {
         return 1;
     }
 
     unsafe {
+        // 显式绑定并校验当前进程连接到交互式窗口站 WinSta0
+        let winsta_w = to_w("WinSta0");
+        let opened_winsta = OpenWindowStationW(winsta_w.as_ptr(), 0, MAXIMUM_ALLOWED);
+        let mut _winsta_guard = OwnedWinSta(std::ptr::null_mut());
+        if !opened_winsta.is_null() {
+            if SetProcessWindowStation(opened_winsta) != 0 {
+                _winsta_guard = OwnedWinSta(opened_winsta);
+            } else {
+                let _ = CloseWindowStation(opened_winsta);
+            }
+        }
+        let mut winsta0_ok = false;
+        let cur_winsta = GetProcessWindowStation();
+        if !cur_winsta.is_null() {
+            let mut ws_buf = [0u16; 64];
+            if let Some(len) = read_object_name_wide(cur_winsta, &mut ws_buf) {
+                winsta0_ok = eq_ascii_ignore_case(&ws_buf[..len], b"WinSta0");
+            }
+        }
+
         let stop_name_w = to_w(&stop_event_name_for_session(own_sid));
         let ready_name_w = to_w(&ready_event_name_for_session(own_sid));
         let pipe_name_w = to_w(&pipe_name_for_session(own_sid));
@@ -646,6 +744,15 @@ pub fn run_input_agent_main() -> i32 {
         let _ = SetEvent(ready_event.0);
 
         let mut desktop_tracker = DesktopTracker::new();
+        desktop_tracker.ensure_active_input_desktop();
+        let mut stats = AgentRuntimeStats {
+            frames_recv: 0,
+            send_ok: 0,
+            send_fail: 0,
+            last_send_err: 0,
+            winsta0_ok,
+            uiaccess_ok: query_process_uiaccess(),
+        };
         let mut read_buf = [0u8; 4096];
         let mut pending: Vec<u8> = Vec::with_capacity(512);
 
@@ -682,6 +789,7 @@ pub fn run_input_agent_main() -> i32 {
                                 handle_agent_frame(
                                     frame,
                                     &mut desktop_tracker,
+                                    &mut stats,
                                     pipe_guard.0,
                                     own_sid,
                                 );
@@ -745,18 +853,19 @@ unsafe fn read_pipe_overlapped(
     ov.hEvent = io_event;
     let mut read_bytes = 0u32;
 
+    // 对 FILE_FLAG_OVERLAPPED 句柄，lpNumberOfBytesRead 必须传 NULL，统一由 GetOverlappedResult 读取真实传输字节数
     let ok = ReadFile(
         pipe,
         buf.as_mut_ptr(),
         buf.len() as u32,
-        &mut read_bytes,
+        std::ptr::null_mut(),
         &mut ov,
     );
     if ok != 0 {
-        if read_bytes == 0 {
-            return PipeReadOutcome::Disconnected;
+        if GetOverlappedResult(pipe, &ov, &mut read_bytes, 1) != 0 && read_bytes > 0 {
+            return PipeReadOutcome::Data(read_bytes as usize);
         }
-        return PipeReadOutcome::Data(read_bytes as usize);
+        return PipeReadOutcome::Disconnected;
     }
 
     match GetLastError() {
@@ -764,7 +873,7 @@ unsafe fn read_pipe_overlapped(
             let handles = [stop_event, io_event];
             let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
             if wait == WAIT_OBJECT_0 + 1 {
-                if GetOverlappedResult(pipe, &ov, &mut read_bytes, 0) != 0 && read_bytes > 0 {
+                if GetOverlappedResult(pipe, &ov, &mut read_bytes, 1) != 0 && read_bytes > 0 {
                     PipeReadOutcome::Data(read_bytes as usize)
                 } else {
                     PipeReadOutcome::Disconnected
@@ -777,7 +886,7 @@ unsafe fn read_pipe_overlapped(
             }
         }
         ERROR_MORE_DATA => {
-            if read_bytes > 0 {
+            if GetOverlappedResult(pipe, &ov, &mut read_bytes, 1) != 0 && read_bytes > 0 {
                 PipeReadOutcome::Data(read_bytes as usize)
             } else {
                 PipeReadOutcome::Disconnected
@@ -790,9 +899,11 @@ unsafe fn read_pipe_overlapped(
 unsafe fn handle_agent_frame(
     frame: InputIpcFrame,
     tracker: &mut DesktopTracker,
+    stats: &mut AgentRuntimeStats,
     pipe: HANDLE,
     own_sid: u32,
 ) {
+    stats.frames_recv = stats.frames_recv.wrapping_add(1);
     tracker.ensure_active_input_desktop();
     match frame {
         InputIpcFrame::MouseAbs {
@@ -813,7 +924,13 @@ unsafe fn handle_agent_frame(
                     },
                 },
             };
-            let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            let sent = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            if sent > 0 {
+                stats.send_ok = stats.send_ok.wrapping_add(1);
+            } else {
+                stats.send_fail = stats.send_fail.wrapping_add(1);
+                stats.last_send_err = GetLastError();
+            }
         }
         InputIpcFrame::MouseWheel { wheel_flag, amount } => {
             let input = INPUT {
@@ -829,7 +946,13 @@ unsafe fn handle_agent_frame(
                     },
                 },
             };
-            let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            let sent = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            if sent > 0 {
+                stats.send_ok = stats.send_ok.wrapping_add(1);
+            } else {
+                stats.send_fail = stats.send_fail.wrapping_add(1);
+                stats.last_send_err = GetLastError();
+            }
         }
         InputIpcFrame::Key {
             vk,
@@ -852,10 +975,16 @@ unsafe fn handle_agent_frame(
                     },
                 },
             };
-            let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            let sent = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            if sent > 0 {
+                stats.send_ok = stats.send_ok.wrapping_add(1);
+            } else {
+                stats.send_fail = stats.send_fail.wrapping_add(1);
+                stats.last_send_err = GetLastError();
+            }
         }
         InputIpcFrame::Ping { seq } => {
-            let mut flags = PONG_FLAG_SYSTEM;
+            let mut flags = PONG_FLAG_SYSTEM | PONG_FLAG_SUPPORTS_STATS;
             if tracker.is_winlogon {
                 flags |= PONG_FLAG_SECURE_DESKTOP;
             }
@@ -867,7 +996,39 @@ unsafe fn handle_agent_frame(
             .encode();
             let _ = write_all_overlapped(pipe, &pong);
         }
-        InputIpcFrame::Pong { .. } => {}
+        InputIpcFrame::QueryStats { .. } => {
+            let mut sflags = 0u32;
+            if stats.winsta0_ok {
+                sflags |= STATS_FLAG_WINSTA0_OK;
+            }
+            if tracker.desk_open_ok {
+                sflags |= STATS_FLAG_DESK_OPEN_OK;
+            }
+            if tracker.desk_set_ok {
+                sflags |= STATS_FLAG_DESK_SET_OK;
+            }
+            if tracker.is_winlogon {
+                sflags |= STATS_FLAG_IS_WINLOGON;
+            }
+            if tracker.is_default {
+                sflags |= STATS_FLAG_IS_DEFAULT;
+            }
+            if stats.uiaccess_ok {
+                sflags |= STATS_FLAG_UIACCESS_OK;
+            }
+            let last_err_pack =
+                (stats.last_send_err & 0xFFFF) | ((tracker.last_desk_err & 0xFFFF) << 16);
+            let flags_and_recv = (sflags & 0xFFFF) | ((stats.frames_recv & 0xFFFF) << 16);
+            let resp = InputIpcFrame::Stats {
+                send_ok: stats.send_ok,
+                send_fail: stats.send_fail,
+                last_err_pack,
+                flags_and_recv,
+            }
+            .encode();
+            let _ = write_all_overlapped(pipe, &resp);
+        }
+        InputIpcFrame::Pong { .. } | InputIpcFrame::Stats { .. } => {}
     }
 }
 
@@ -883,15 +1044,27 @@ unsafe fn write_all_overlapped(pipe: HANDLE, mut data: &[u8]) -> bool {
         let mut ov: OVERLAPPED = std::mem::zeroed();
         ov.hEvent = evt;
         let mut written = 0u32;
-        let ok = WriteFile(pipe, data.as_ptr(), data.len() as u32, &mut written, &mut ov);
-        if ok == 0 {
+        let ok = WriteFile(
+            pipe,
+            data.as_ptr(),
+            data.len() as u32,
+            std::ptr::null_mut(),
+            &mut ov,
+        );
+        if ok != 0 {
+            if GetOverlappedResult(pipe, &ov, &mut written, 1) == 0 {
+                return false;
+            }
+        } else {
             if GetLastError() != ERROR_IO_PENDING {
                 return false;
             }
             if WaitForSingleObject(evt, 2000) != WAIT_OBJECT_0
-                || GetOverlappedResult(pipe, &ov, &mut written, 0) == 0
+                || GetOverlappedResult(pipe, &ov, &mut written, 1) == 0
             {
                 let _ = CancelIoEx(pipe, &ov);
+                let mut dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, &ov, &mut dummy, 1);
                 return false;
             }
         }
@@ -921,8 +1094,43 @@ impl Drop for ClientPipeHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AgentStatsSnapshot {
+    pub send_ok: u32,
+    pub send_fail: u32,
+    pub last_send_err: u32,
+    pub last_desk_err: u32,
+    pub winsta0_ok: bool,
+    pub desk_open_ok: bool,
+    pub desk_set_ok: bool,
+    pub is_default: bool,
+    pub is_winlogon: bool,
+    pub uiaccess_ok: bool,
+    pub frames_recv_low16: u16,
+}
+
+impl AgentStatsSnapshot {
+    pub fn format_summary(&self) -> String {
+        format!(
+            "recv16={} ok={} fail={} sendErr={} deskErr={} winsta0={} deskOpen={} deskSet={} default={} winlogon={} uiaccess={}",
+            self.frames_recv_low16,
+            self.send_ok,
+            self.send_fail,
+            self.last_send_err,
+            self.last_desk_err,
+            self.winsta0_ok,
+            self.desk_open_ok,
+            self.desk_set_ok,
+            self.is_default,
+            self.is_winlogon,
+            self.uiaccess_ok
+        )
+    }
+}
+
 pub struct InputAgentClient {
     connected: AtomicBool,
+    supports_stats: AtomicBool,
     pipe: Mutex<Option<ClientPipeHandle>>,
     seq: AtomicU32,
 }
@@ -931,6 +1139,7 @@ impl InputAgentClient {
     pub fn new() -> Self {
         Self {
             connected: AtomicBool::new(false),
+            supports_stats: AtomicBool::new(false),
             pipe: Mutex::new(None),
             seq: AtomicU32::new(1),
         }
@@ -940,8 +1149,13 @@ impl InputAgentClient {
         self.connected.load(Ordering::Acquire)
     }
 
+    pub fn is_outdated(&self) -> bool {
+        self.connected.load(Ordering::Acquire) && !self.supports_stats.load(Ordering::Acquire)
+    }
+
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::Release);
+        self.supports_stats.store(false, Ordering::Release);
         *self.pipe.lock().unwrap() = None;
     }
 
@@ -1002,12 +1216,16 @@ impl InputAgentClient {
                 session_id,
                 seq: rseq,
             }) if rseq == seq && session_id == sid && (status_flags & PONG_FLAG_SYSTEM) != 0 => {
+                let has_stats = (status_flags & PONG_FLAG_SUPPORTS_STATS) != 0;
                 let mut guard = self.pipe.lock().unwrap();
                 *guard = Some(ClientPipeHandle(handle));
+                self.supports_stats.store(has_stats, Ordering::Release);
                 self.connected.store(true, Ordering::Release);
                 crate::diagnostics::info(
                     "service",
-                    &format!("已连接 SYSTEM 输入代理管道: session={sid}"),
+                    &format!(
+                        "已连接 SYSTEM 输入代理管道: session={sid} supportsStats={has_stats}"
+                    ),
                 );
                 Ok(())
             }
@@ -1037,11 +1255,56 @@ impl InputAgentClient {
             let err = unsafe { GetLastError() };
             *guard = None;
             self.connected.store(false, Ordering::Release);
+            self.supports_stats.store(false, Ordering::Release);
             crate::diagnostics::warn(
                 "service",
                 &format!("写入 SYSTEM 输入代理管道失败，已断开连接: err={err}"),
             );
             false
+        }
+    }
+
+    pub fn query_stats(&self) -> Option<AgentStatsSnapshot> {
+        if !self.is_connected() || !self.supports_stats.load(Ordering::Acquire) {
+            return None;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let req = InputIpcFrame::QueryStats { seq }.encode();
+        let mut guard = self.pipe.lock().unwrap();
+        let handle = guard.as_ref()?.0;
+        if !write_sync_all(handle, &req) {
+            *guard = None;
+            self.connected.store(false, Ordering::Release);
+            self.supports_stats.store(false, Ordering::Release);
+            return None;
+        }
+        let mut resp_buf = [0u8; IPC_FRAME_SIZE];
+        if !read_sync_exact(handle, &mut resp_buf) {
+            *guard = None;
+            self.connected.store(false, Ordering::Release);
+            self.supports_stats.store(false, Ordering::Release);
+            return None;
+        }
+        match InputIpcFrame::decode(&resp_buf) {
+            Ok(InputIpcFrame::Stats {
+                send_ok,
+                send_fail,
+                last_err_pack,
+                flags_and_recv,
+            }) => Some(AgentStatsSnapshot {
+                send_ok,
+                send_fail,
+                last_send_err: last_err_pack & 0xFFFF,
+                last_desk_err: (last_err_pack >> 16) & 0xFFFF,
+                winsta0_ok: (flags_and_recv & STATS_FLAG_WINSTA0_OK) != 0,
+                desk_open_ok: (flags_and_recv & STATS_FLAG_DESK_OPEN_OK) != 0,
+                desk_set_ok: (flags_and_recv & STATS_FLAG_DESK_SET_OK) != 0,
+                is_winlogon: (flags_and_recv & STATS_FLAG_IS_WINLOGON) != 0,
+                is_default: (flags_and_recv & STATS_FLAG_IS_DEFAULT) != 0,
+                uiaccess_ok: (flags_and_recv & STATS_FLAG_UIACCESS_OK) != 0,
+                frames_recv_low16: ((flags_and_recv >> 16) & 0xFFFF) as u16,
+            }),
+            _ => None,
         }
     }
 }

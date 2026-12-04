@@ -10,7 +10,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorInfo, GetCursorPos, CURSORINFO, CURSOR_SHOWING,
+};
 
 use crate::crypto::PeerPlatform;
 use crate::input_ipc::InputIpcFrame;
@@ -171,6 +173,18 @@ impl InputInjector {
 
         let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
         self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        if crate::diagnostics::is_enabled() {
+            let cur = query_cursor_debug_info();
+            let stats = self
+                .agent_client
+                .query_stats()
+                .map(|s| s.format_summary())
+                .unwrap_or_else(|| "none".into());
+            crate::diagnostics::info(
+                "hid.inject",
+                &format!("受控入口定位完成: cursor=({cur}) agentStats=({stats})"),
+            );
+        }
     }
 
     pub fn end_remote_session(&self) -> Option<(i32, i32)> {
@@ -192,7 +206,6 @@ impl InputInjector {
         if !was_receiving {
             return None;
         }
-        crate::diagnostics::info("hid.inject", "结束从机受控会话");
         // 将从机光标安全收纳至虚拟桌面最右像素列且上下留 64px 边距，避免在屏幕上静止残留
         let bounds = self.display.virtual_bounds();
         let hide_x = (bounds.max_x() - 1.0).round() as i32;
@@ -203,6 +216,20 @@ impl InputInjector {
         };
         let (ax, ay) = self.display.to_virtual_desktop_abs(hide_x as f64, hide_y as f64);
         self.send_mouse_abs(ax, ay, MOUSEEVENTF_MOVE);
+        if crate::diagnostics::is_enabled() {
+            let cur = query_cursor_debug_info();
+            let stats = self
+                .agent_client
+                .query_stats()
+                .map(|s| s.format_summary())
+                .unwrap_or_else(|| "none".into());
+            crate::diagnostics::info(
+                "hid.inject",
+                &format!("结束从机受控会话: cursor=({cur}) agentStats=({stats})"),
+            );
+        } else {
+            crate::diagnostics::info("hid.inject", "结束从机受控会话");
+        }
         Some((hide_x, hide_y))
     }
 
@@ -566,6 +593,24 @@ pub fn nudge_cursor_for_ole_drag(display: &DisplayGeometry) {
             let (ax, ay) = display.to_virtual_desktop_abs(pt.x as f64, pt.y as f64);
             let _ = send_mouse_abs_local(ax, ay, MOUSEEVENTF_MOVE);
         }
+    }
+}
+
+fn query_cursor_debug_info() -> String {
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 {
+            return format!("GetCursorInfoFailed={}", GetLastError());
+        }
+        format!(
+            "showing={} flags={} pos=({},{}) handle={}",
+            (ci.flags & CURSOR_SHOWING) != 0,
+            ci.flags,
+            ci.ptScreenPos.x,
+            ci.ptScreenPos.y,
+            !ci.hCursor.is_null()
+        )
     }
 }
 
