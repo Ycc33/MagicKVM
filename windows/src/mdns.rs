@@ -1,4 +1,4 @@
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +30,7 @@ pub struct MdnsService {
     local_port: Arc<Mutex<Option<u16>>>,
     local_ips: Arc<Mutex<Vec<Ipv4Addr>>>,
     peers: Arc<Mutex<HashMap<String, MdnsDiscoveredPeer>>>,
+    send_lock: Mutex<()>,
 }
 
 impl MdnsService {
@@ -55,6 +56,7 @@ impl MdnsService {
             local_port,
             local_ips: ips_arc,
             peers: peers_arc,
+            send_lock: Mutex::new(()),
         });
 
         if let Some(recv_sock) = udp {
@@ -82,6 +84,12 @@ impl MdnsService {
     }
 
     pub fn set_listening_port(&self, port: Option<u16>, ips: Vec<Ipv4Addr>) {
+        if let Some(sock) = &self.socket {
+            let sock_ref = SockRef::from(sock);
+            for &ip in &ips {
+                let _ = sock_ref.join_multicast_v4(&MDNS_ADDR, &ip);
+            }
+        }
         *self.local_port.lock().unwrap() = port;
         *self.local_ips.lock().unwrap() = ips;
         if port.is_some() {
@@ -90,32 +98,51 @@ impl MdnsService {
         }
     }
 
-    pub fn send_browse_query(&self) {
+    fn send_multicast_per_interface(&self, build_pkt: impl Fn(Ipv4Addr) -> Option<Vec<u8>>) {
         let Some(sock) = &self.socket else { return };
-        let pkt = build_ptr_query(SERVICE_TYPE);
+        let ips = self.local_ips.lock().unwrap().clone();
         let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
-        let _ = sock.send_to(&pkt, dest);
+        let _guard = self.send_lock.lock().unwrap();
+        let sock_ref = SockRef::from(sock);
+
+        if ips.is_empty() {
+            let _ = sock_ref.set_multicast_if_v4(&Ipv4Addr::UNSPECIFIED);
+            if let Some(pkt) = build_pkt(Ipv4Addr::UNSPECIFIED) {
+                let _ = sock.send_to(&pkt, dest);
+            }
+            return;
+        }
+
+        for ip in ips {
+            let _ = sock_ref.set_multicast_if_v4(&ip);
+            if let Some(pkt) = build_pkt(ip) {
+                let _ = sock.send_to(&pkt, dest);
+            }
+        }
+    }
+
+    pub fn send_browse_query(&self) {
+        let pkt = build_ptr_query(SERVICE_TYPE);
+        self.send_multicast_per_interface(|_| Some(pkt.clone()));
     }
 
     pub fn announce_service(&self) {
-        let Some(sock) = &self.socket else { return };
         let Some(port) = *self.local_port.lock().unwrap() else {
             return;
         };
-        let ips = self.local_ips.lock().unwrap().clone();
-        let Some(first_ip) = ips.first().copied() else {
-            return;
-        };
-        let pkt = build_service_announcement(
-            0,
-            &self.local_device_name,
-            &self.local_device_id,
-            self.local_platform,
-            port,
-            first_ip,
-        );
-        let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
-        let _ = sock.send_to(&pkt, dest);
+        self.send_multicast_per_interface(|ip| {
+            if ip.is_unspecified() {
+                return None;
+            }
+            Some(build_service_announcement(
+                0,
+                &self.local_device_name,
+                &self.local_device_id,
+                self.local_platform,
+                port,
+                ip,
+            ))
+        });
     }
 
     pub fn stop(&self) {
@@ -154,20 +181,19 @@ impl MdnsService {
                 off = next + 4;
                 if qname.eq_ignore_ascii_case(SERVICE_TYPE) && (qtype == 12 || qtype == 255) {
                     if let Some(port) = *self.local_port.lock().unwrap() {
-                        let ips = self.local_ips.lock().unwrap().clone();
-                        if let Some(ip) = ips.first().copied() {
-                            if let Some(sock) = &self.socket {
-                                let resp = build_service_announcement(
-                                    id,
-                                    &self.local_device_name,
-                                    &self.local_device_id,
-                                    self.local_platform,
-                                    port,
-                                    ip,
-                                );
-                                let _ = sock.send_to(&resp, SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
+                        self.send_multicast_per_interface(|ip| {
+                            if ip.is_unspecified() {
+                                return None;
                             }
-                        }
+                            Some(build_service_announcement(
+                                id,
+                                &self.local_device_name,
+                                &self.local_device_id,
+                                self.local_platform,
+                                port,
+                                ip,
+                            ))
+                        });
                     }
                     break;
                 }

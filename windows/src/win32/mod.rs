@@ -1719,7 +1719,7 @@ fn init_winsock() {
 }
 
 pub fn enumerate_local_ipv4() -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
+    let mut candidates: Vec<(Ipv4Addr, u32)> = Vec::new();
     unsafe {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut size = 16 * 1024u32;
@@ -1742,10 +1742,10 @@ pub fn enumerate_local_ipv4() -> Vec<Ipv4Addr> {
                 &mut size,
             ) != 0
             {
-                return out;
+                return Vec::new();
             }
         } else if ret != 0 {
-            return out;
+            return Vec::new();
         }
 
         let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
@@ -1753,16 +1753,14 @@ pub fn enumerate_local_ipv4() -> Vec<Ipv4Addr> {
             let adapter = &*ptr;
             // OperStatus == IfOperStatusUp (1)
             if adapter.OperStatus == 1 {
+                let if_type = adapter.IfType;
                 let mut ua = adapter.FirstUnicastAddress;
                 while !ua.is_null() {
                     let addr = (*ua).Address.lpSockaddr;
                     if !addr.is_null() && (*addr).sa_family == AF_INET as u16 {
                         let sin = &*(addr as *const SOCKADDR_IN);
                         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
-                        let oct = ip.octets();
-                        if !ip.is_loopback() && !(oct[0] == 169 && oct[1] == 254) && !out.contains(&ip) {
-                            out.push(ip);
-                        }
+                        candidates.push((ip, if_type));
                     }
                     ua = (*ua).Next;
                 }
@@ -1770,7 +1768,55 @@ pub fn enumerate_local_ipv4() -> Vec<Ipv4Addr> {
             ptr = adapter.Next;
         }
     }
-    out
+    filter_and_rank_local_ipv4(&candidates)
+}
+
+/// 过滤回环/链路本地/TUN 隧道及 Clash Fake-IP (198.18.0.0/15)，并优先排列物理网卡私网 LAN IP
+pub fn filter_and_rank_local_ipv4(candidates: &[(Ipv4Addr, u32)]) -> Vec<Ipv4Addr> {
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_IEEE80211: u32 = 71;
+    const IF_TYPE_TUNNEL: u32 = 131;
+
+    let mut tier0 = Vec::new(); // 物理有线/无线网卡的 RFC 1918 私网地址
+    let mut tier1 = Vec::new(); // 其他物理有线/无线网卡地址
+    let mut tier2 = Vec::new(); // 其他非隧道/非 Fake-IP 虚拟网卡地址
+
+    for &(ip, if_type) in candidates {
+        let oct = ip.octets();
+        if ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+            || if_type == IF_TYPE_SOFTWARE_LOOPBACK
+            || if_type == IF_TYPE_TUNNEL
+        {
+            continue;
+        }
+
+        if tier0.contains(&ip) || tier1.contains(&ip) || tier2.contains(&ip) {
+            continue;
+        }
+
+        let is_physical = if_type == IF_TYPE_ETHERNET_CSMACD || if_type == IF_TYPE_IEEE80211;
+        let is_rfc1918 = oct[0] == 10
+            || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+            || (oct[0] == 192 && oct[1] == 168);
+
+        if is_physical && is_rfc1918 {
+            tier0.push(ip);
+        } else if is_physical {
+            tier1.push(ip);
+        } else {
+            tier2.push(ip);
+        }
+    }
+
+    tier0.extend(tier1);
+    tier0.extend(tier2);
+    tier0
 }
 
 fn is_remote_screenshot_hotkey(key_code: u16, flags: u64, f1_enabled: bool) -> bool {
@@ -1785,4 +1831,30 @@ fn is_remote_screenshot_hotkey(key_code: u16, flags: u64, f1_enabled: bool) -> b
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_and_rank_local_ipv4;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn filters_clash_tun_fake_ip_and_prioritizes_physical_lan() {
+        let candidates = vec![
+            (Ipv4Addr::new(127, 0, 0, 1), 24),
+            (Ipv4Addr::new(198, 18, 0, 1), 53),
+            (Ipv4Addr::new(198, 19, 10, 1), 6),
+            (Ipv4Addr::new(100, 64, 0, 5), 53),
+            (Ipv4Addr::new(169, 254, 12, 34), 6),
+            (Ipv4Addr::new(192, 168, 2, 250), 6),
+            (Ipv4Addr::new(10, 0, 0, 8), 131),
+        ];
+        assert_eq!(
+            filter_and_rank_local_ipv4(&candidates),
+            vec![
+                Ipv4Addr::new(192, 168, 2, 250),
+                Ipv4Addr::new(100, 64, 0, 5),
+            ]
+        );
+    }
 }
