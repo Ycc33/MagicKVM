@@ -32,18 +32,18 @@ use windows_sys::Win32::UI::Shell::{
     HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, IsWindowVisible,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::canvas_ui::{BrandEmblemMode, PixelCanvas};
@@ -333,8 +333,20 @@ pub fn run_gui() {
     if !mutex_handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
             let _ = CloseHandle(mutex_handle);
-            let existing = FindWindowW(cls_name.as_ptr(), std::ptr::null());
+            let mut existing = std::ptr::null_mut();
+            for attempt in 0..5 {
+                existing = FindWindowW(cls_name.as_ptr(), std::ptr::null());
+                if !existing.is_null() || attempt == 4 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             if !existing.is_null() {
+                let mut existing_pid: u32 = 0;
+                let _ = GetWindowThreadProcessId(existing, &mut existing_pid);
+                if existing_pid != 0 {
+                    let _ = AllowSetForegroundWindow(existing_pid);
+                }
                 let _ = PostMessageW(existing, WM_APP_ACTIVATE_INSTANCE, 0, 0);
             }
         }
@@ -585,7 +597,11 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_APP_ACTIVATE_INSTANCE => {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             let _ = SetForegroundWindow(hwnd);
             0
         }
