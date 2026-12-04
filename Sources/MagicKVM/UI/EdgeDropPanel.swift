@@ -161,6 +161,13 @@ private final class EdgeDropTargetView: NSView {
     var onHoverChanged: ((Bool) -> Void)?
     var onDragSessionEnded: (() -> Void)?
 
+    private let promiseQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.magickvm.filepromise"
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
+
     private let effectView = NSVisualEffectView()
     private let borderLayer = CAShapeLayer()
     private let stackView = NSStackView()
@@ -174,7 +181,9 @@ private final class EdgeDropTargetView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setupUI()
-        registerForDraggedTypes([.fileURL])
+        var types: [NSPasteboard.PasteboardType] = [.fileURL]
+        types.append(contentsOf: NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
+        registerForDraggedTypes(types)
     }
 
     required init?(coder: NSCoder) {
@@ -254,8 +263,7 @@ private final class EdgeDropTargetView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let urls = extractFileURLs(from: sender.draggingPasteboard)
-        guard !urls.isEmpty else {
+        guard hasSupportedDragContent(in: sender.draggingPasteboard) else {
             onHoverChanged?(false)
             return []
         }
@@ -265,8 +273,7 @@ private final class EdgeDropTargetView: NSView {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let urls = extractFileURLs(from: sender.draggingPasteboard)
-        return urls.isEmpty ? [] : .copy
+        return hasSupportedDragContent(in: sender.draggingPasteboard) ? .copy : []
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -275,9 +282,45 @@ private final class EdgeDropTargetView: NSView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = extractFileURLs(from: sender.draggingPasteboard)
+        let pb = sender.draggingPasteboard
         configure(edge: edge, targetDeviceName: targetName, isHovered: false)
         onHoverChanged?(false)
+
+        if let promises = pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
+           !promises.isEmpty
+        {
+            let stagingDir = Self.makeStagingDirectory()
+            do {
+                try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            } catch {
+                return false
+            }
+
+            let lock = NSLock()
+            var receivedURLs: [URL] = []
+            let group = DispatchGroup()
+            for promise in promises {
+                group.enter()
+                promise.receivePromisedFiles(atDestination: stagingDir, options: [:], operationQueue: promiseQueue) { fileURL, err in
+                    defer { group.leave() }
+                    if err == nil {
+                        lock.lock()
+                        receivedURLs.append(fileURL)
+                        lock.unlock()
+                    }
+                }
+            }
+            group.notify(queue: .main) { [weak self] in
+                if receivedURLs.isEmpty {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                } else {
+                    self?.onDropURLs?(receivedURLs, stagingDir)
+                }
+            }
+            return true
+        }
+
+        let urls = extractFileURLs(from: pb)
         guard !urls.isEmpty else { return false }
         let staged = stageDroppedURLsIfNeeded(urls)
         onDropURLs?(staged.urls, staged.cleanupDir)
@@ -290,19 +333,33 @@ private final class EdgeDropTargetView: NSView {
         onDragSessionEnded?()
     }
 
+    private func hasSupportedDragContent(in pb: NSPasteboard) -> Bool {
+        if !extractFileURLs(from: pb).isEmpty {
+            return true
+        }
+        let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+        return pb.availableType(from: promiseTypes) != nil
+    }
+
     private func extractFileURLs(from pb: NSPasteboard) -> [URL] {
         (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    private static func makeStagingDirectory() -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("MagicKVM/OutgoingStaging", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
     }
 
     /// 在 performDragOperation 同步回调窗口内把沙盒临时拖拽文件（如微信 `.../drag/`）复制/克隆到应用缓存目录，
     /// 避免系统在拖拽会话结束后立即回收临时沙盒授权或清理临时文件导致后续读取报无权限错误。
     private func stageDroppedURLsIfNeeded(_ urls: [URL]) -> (urls: [URL], cleanupDir: URL?) {
-        let cacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let base = cacheRoot.appendingPathComponent("MagicKVM/OutgoingDrop", isDirectory: true)
+        let stageDir = Self.makeStagingDirectory()
+        let base = stageDir.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         let baseVolumeID = (try? base.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
-        let stageDir = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
 
         var didCreateStageDir = false
         var didStageAny = false
@@ -317,12 +374,7 @@ private final class EdgeDropTargetView: NSView {
                 }
             }
             let resolved = (rawURL as NSURL).filePathURL ?? rawURL.standardizedFileURL
-            let path = resolved.path
-            let isTransientPath = path.contains("/Library/Containers/")
-                || path.contains("/Library/Group Containers/")
-                || path.contains("/var/folders/")
-                || path.contains("/tmp/")
-                || path.contains("/drag/")
+            let isTransientPath = FileTransferEngine.needsImmediateStaging(url: resolved)
 
             let vals = try? resolved.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .volumeIdentifierKey])
             let isDir = vals?.isDirectory ?? false

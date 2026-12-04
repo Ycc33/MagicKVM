@@ -411,13 +411,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                     )
                 }
             } catch {
-                let nsErr = error as NSError
-                var reason = "读取文件 \(fileURL.lastPathComponent) 失败: \(error.localizedDescription)"
-                if nsErr.domain == NSCocoaErrorDomain
-                    && (nsErr.code == NSFileReadNoPermissionError || nsErr.code == NSFileWriteNoPermissionError) {
-                    reason += "（若从微信等沙盒 App 拖出，请先保存到桌面/访达，或在 Mac「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 MagicKVM）"
-                }
-                return failOutgoingJobLocked(at: jobIndex, reason: reason)
+                return failOutgoingJobLocked(at: jobIndex, reason: Self.describeReadError(error, fileURL: fileURL))
             }
         }
         return nil
@@ -706,6 +700,61 @@ public final class FileTransferEngine: @unchecked Sendable {
         )
     }
 
+    // MARK: - 跨应用临时拖拽文件暂存与权限错误诊断
+
+    public static func needsImmediateStaging(url: URL) -> Bool {
+        let std = url.standardizedFileURL
+        let path = std.path
+        if path.contains("/Library/Containers/")
+            || path.contains("/Library/Group Containers/")
+            || path.hasPrefix("/var/folders/")
+            || path.hasPrefix("/private/var/folders/")
+            || path.hasPrefix("/tmp/")
+            || path.hasPrefix("/private/tmp/")
+        {
+            return true
+        }
+        let parentComponents = std.deletingLastPathComponent().pathComponents
+        return parentComponents.contains { $0.caseInsensitiveCompare("drag") == .orderedSame }
+    }
+
+    public static func stageTransientURLIfNeeded(_ url: URL, into stagingDirectory: URL) -> URL {
+        guard url.isFileURL, needsImmediateStaging(url: url) else {
+            return url
+        }
+        let fm = FileManager.default
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        do {
+            try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+            let rawName = url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent
+            let target = uniqueDestinationURL(in: stagingDirectory, preferredName: rawName)
+            try fm.copyItem(at: url, to: target)
+            return target
+        } catch {
+            return url
+        }
+    }
+
+    public static func describeReadError(_ error: Error, fileURL: URL) -> String {
+        let nsErr = error as NSError
+        let isPerm = (nsErr.domain == NSCocoaErrorDomain && (nsErr.code == NSFileWriteNoPermissionError || nsErr.code == NSFileReadNoPermissionError))
+            || (nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EPERM) || nsErr.code == Int(EACCES)))
+            || ((nsErr.userInfo[NSUnderlyingErrorKey] as? NSError).map {
+                $0.domain == NSPOSIXErrorDomain && ($0.code == Int(EPERM) || $0.code == Int(EACCES))
+            } ?? false)
+        if isPerm {
+            let parentName = fileURL.deletingLastPathComponent().lastPathComponent
+            let dirHint = parentName.isEmpty ? "源目录" : "文件夹“\(parentName)”"
+            return "macOS 拦截了对\(dirHint)中“\(fileURL.lastPathComponent)”的读取权限（请在「系统设置 → 隐私与安全性」授予对应 App 数据/完全磁盘访问权限，或先保存至桌面/下载后再拖放）"
+        }
+        return "读取文件 \(fileURL.lastPathComponent) 失败: \(error.localizedDescription)"
+    }
+
     // MARK: - 扫描、防重名与路径安全校验
 
     private static func buildManifest(
@@ -752,7 +801,8 @@ public final class FileTransferEngine: @unchecked Sendable {
                     byteSize: size,
                     posixPermissions: perms
                 ))
-                sourceFiles[idx] = url
+                // 保留 rawURL 以维持沙盒/拖拽安全作用域访问令牌
+                sourceFiles[idx] = rawURL
                 totalBytes += size
             } else {
                 items.append(TransferItemDescriptor(

@@ -1098,4 +1098,39 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(darkPalette.iconDisabled.contrastRatio(against: darkBar), 2.5)
         XCTAssertGreaterThanOrEqual(lightPalette.iconDisabled.contrastRatio(against: lightBar), 2.5)
     }
+
+    func testTransientDragStagingDetectionCleanupAndPermissionDescription() throws {
+        // 1. 临时/容器/drag 路径必须识别为需要拖拽时立即暂存
+        XCTAssertTrue(FileTransferEngine.needsImmediateStaging(url: URL(fileURLWithPath: "/Users/elejoai/Library/Containers/com.app/Data/drag/test.fot")))
+        XCTAssertTrue(FileTransferEngine.needsImmediateStaging(url: URL(fileURLWithPath: "/Users/elejoai/Desktop/drag/sample.bin")))
+        XCTAssertTrue(FileTransferEngine.needsImmediateStaging(url: URL(fileURLWithPath: "/var/folders/xx/yy/T/item.dat")))
+        XCTAssertFalse(FileTransferEngine.needsImmediateStaging(url: URL(fileURLWithPath: "/Users/elejoai/Downloads/report.pdf")))
+        XCTAssertFalse(FileTransferEngine.needsImmediateStaging(url: URL(fileURLWithPath: "/Users/elejoai/Desktop/drag_note.txt")))
+
+        // 2. Foundation 错误码 513 (EPERM) 必须转换为清晰中文读取权限说明，不再误报“保存到文件夹”
+        let sampleURL = URL(fileURLWithPath: "/Users/elejoai/Library/Containers/com.app/Data/drag/6868.fot")
+        let err513 = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError, userInfo: nil)
+        let msg = FileTransferEngine.describeReadError(err513, fileURL: sampleURL)
+        XCTAssertTrue(msg.contains("读取权限"))
+        XCTAssertTrue(msg.contains("drag"))
+        XCTAssertFalse(msg.contains("保存到文件夹"))
+
+        // 3. stageTransientURLIfNeeded + cleanupDirectory 在发送结束后应自动清理暂存目录
+        let root = try makeTempDir()
+        let fakeDragDir = root.appendingPathComponent("drag", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeDragDir, withIntermediateDirectories: true)
+        let srcFile = fakeDragDir.appendingPathComponent("payload.bin")
+        try Data(repeating: 0x5A, count: 64).write(to: srcFile)
+
+        let stagingDir = root.appendingPathComponent("staging", isDirectory: true)
+        let stagedURL = FileTransferEngine.stageTransientURLIfNeeded(srcFile, into: stagingDir)
+        XCTAssertNotEqual(stagedURL, srcFile)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stagedURL.path))
+
+        let engine = FileTransferEngine(dropDirectoryURL: root.appendingPathComponent("drop", isDirectory: true))
+        _ = try engine.enqueueSend(urls: [stagedURL], purpose: .dropZone, targetPeerID: "peer-1", cleanupDirectory: stagingDir)
+        while engine.nextOutgoingChunk(forPeer: "peer-1") != nil {}
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stagingDir.path))
+    }
 }
