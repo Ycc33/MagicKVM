@@ -1256,6 +1256,10 @@ impl WinCoordinator {
             .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
             .sum();
 
+        crate::diagnostics::info(
+            "drag.relay",
+            &format!("Windows 发起接力发送: id={} files={} bytes={total_bytes} edge={edge:?}", &batch_id[..8.min(batch_id.len())], top_level_names.len()),
+        );
         self.network.send(WireMessage::DragRelayStart {
             batch_id: batch_id.clone(),
             top_level_names,
@@ -1674,6 +1678,14 @@ impl WinCoordinator {
                     }
                     (pt.x, pt.y)
                 };
+                crate::diagnostics::info(
+                    "drag.relay",
+                    &format!(
+                        "Windows 收到接力起点: id={} files={} bytes={total_bytes} localHold={is_local_physical} pos=({cx},{cy})",
+                        &batch_id[..8.min(batch_id.len())],
+                        top_level_names.len()
+                    ),
+                );
                 self.drag_relay.begin_receiving(
                     batch_id,
                     &top_level_names,

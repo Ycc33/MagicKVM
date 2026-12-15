@@ -122,6 +122,11 @@ public final class InputInjector: @unchecked Sendable {
     private var _pendingRemoteExitMask: UInt8 = 0
     private var _isRemoteDragScheduled: Bool = false
 
+    // 接力拖拽光标 HUD 更新合并器（最多 1 个在飞）
+    private let dragRelayHudLock = NSLock()
+    private var _pendingHudPoint: CGPoint = .zero
+    private var _isHudUpdateScheduled: Bool = false
+
     // 以下状态仅在 queue 上读写
     private var returnEdge: ScreenEdge = .left
     private var exitEdgesMask: UInt8 = ScreenEdge.left.bitMask
@@ -133,6 +138,9 @@ public final class InputInjector: @unchecked Sendable {
     private var mouseEventNumber: Int64 = 0
     private var dragStartPoint: CGPoint?
     private var didNotifyRemoteDragActive: Bool = false
+    private var didInspectRemoteDragOnce: Bool = false
+    private var lastRemoteDragInspectPoint: CGPoint = .zero
+    private var lastFallbackEdgeNotifyPoint: CGPoint = CGPoint(x: -10000, y: -10000)
 
     private let displayGeometry: DisplayGeometry
     private let eventSource: CGEventSource?
@@ -172,6 +180,9 @@ public final class InputInjector: @unchecked Sendable {
         queue.async { [self] in
             self.dragStartPoint = nil
             self.didNotifyRemoteDragActive = false
+            self.didInspectRemoteDragOnce = false
+            self.lastRemoteDragInspectPoint = .zero
+            self.lastFallbackEdgeNotifyPoint = CGPoint(x: -10000, y: -10000)
             self.stateLock.withLock {
                 self._remoteDragHasFiles = false
             }
@@ -229,6 +240,7 @@ public final class InputInjector: @unchecked Sendable {
         queue.async { [self] in
             self.releaseAllHeldInputsOnQueue()
             self.dragStartPoint = nil
+            self.didInspectRemoteDragOnce = false
             if self.didNotifyRemoteDragActive {
                 self.didNotifyRemoteDragActive = false
                 DispatchQueue.main.async { [weak self] in
@@ -520,10 +532,24 @@ public final class InputInjector: @unchecked Sendable {
 
         if dragRelayActive {
             let pt = cursorPoint
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                MainActor.assumeIsolated {
-                    self.delegate?.inputInjector(self, didUpdateDragRelayCursorPoint: pt)
+            let shouldDispatchHud = dragRelayHudLock.withLock { () -> Bool in
+                _pendingHudPoint = pt
+                if _isHudUpdateScheduled {
+                    return false
+                }
+                _isHudUpdateScheduled = true
+                return true
+            }
+            if shouldDispatchHud {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let latestPt = self.dragRelayHudLock.withLock { () -> CGPoint in
+                        self._isHudUpdateScheduled = false
+                        return self._pendingHudPoint
+                    }
+                    MainActor.assumeIsolated {
+                        self.delegate?.inputInjector(self, didUpdateDragRelayCursorPoint: latestPt)
+                    }
                 }
             }
         }
@@ -539,7 +565,7 @@ public final class InputInjector: @unchecked Sendable {
             } ?? true
             if movedEnough {
                 let effectiveFallbackMask = seamlessOn ? (exitEdgesMask & ~relayExitMask) : exitEdgesMask
-                let nearEdge = didNotifyRemoteDragActive || ScreenEdge.allCases.contains { edge in
+                let nearFallbackEdge = didNotifyRemoteDragActive || ScreenEdge.allCases.contains { edge in
                     (effectiveFallbackMask & edge.bitMask) != 0 && ScreenGeometry.isNearEdge(
                         point: cursorPoint,
                         bounds: displayGeometry.edgeBounds(for: edge),
@@ -547,9 +573,20 @@ public final class InputInjector: @unchecked Sendable {
                         threshold: InputCapture.edgeHideThreshold
                     )
                 }
-                if nearEdge || (seamlessOn && (exitEdgesMask & relayExitMask) != 0) {
-                    if nearEdge {
+                let shouldInspectSeamless = seamlessOn
+                    && (exitEdgesMask & relayExitMask) != 0
+                    && !remoteHasFiles
+                    && (!didInspectRemoteDragOnce || hypot(cursorPoint.x - lastRemoteDragInspectPoint.x, cursorPoint.y - lastRemoteDragInspectPoint.y) >= 40.0)
+                let movedForFallback = nearFallbackEdge && hypot(cursorPoint.x - lastFallbackEdgeNotifyPoint.x, cursorPoint.y - lastFallbackEdgeNotifyPoint.y) >= 6.0
+
+                if movedForFallback || shouldInspectSeamless {
+                    if nearFallbackEdge {
                         didNotifyRemoteDragActive = true
+                        lastFallbackEdgeNotifyPoint = cursorPoint
+                    }
+                    if shouldInspectSeamless {
+                        didInspectRemoteDragOnce = true
+                        lastRemoteDragInspectPoint = cursorPoint
                     }
                     let pt = cursorPoint
                     let mask = exitEdgesMask
@@ -662,6 +699,7 @@ public final class InputInjector: @unchecked Sendable {
                 _remoteDragHasFiles = false
                 return prev
             }
+            didInspectRemoteDragOnce = false
             if wasRelayReceiving {
                 pressedButtons.remove(0)
                 dragStartPoint = nil
@@ -676,6 +714,9 @@ public final class InputInjector: @unchecked Sendable {
         if button == 0 && isDown {
             dragStartPoint = cursorPoint
             didNotifyRemoteDragActive = false
+            didInspectRemoteDragOnce = false
+            lastRemoteDragInspectPoint = cursorPoint
+            lastFallbackEdgeNotifyPoint = CGPoint(x: -10000, y: -10000)
             stateLock.withLock { _remoteDragHasFiles = false }
         }
         if isDown {

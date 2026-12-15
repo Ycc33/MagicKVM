@@ -108,6 +108,8 @@ pub struct InputCapture {
     drag_start_y: AtomicI32,
     has_drag_start: AtomicBool,
     drop_panel_showing: AtomicBool,
+    last_sensor_x: AtomicI32,
+    last_sensor_y: AtomicI32,
     hook_thread_id: AtomicU32,
     click_tracker: Mutex<ClickTracker>,
 }
@@ -140,6 +142,8 @@ impl InputCapture {
             drag_start_y: AtomicI32::new(0),
             has_drag_start: AtomicBool::new(false),
             drop_panel_showing: AtomicBool::new(false),
+            last_sensor_x: AtomicI32::new(-10000),
+            last_sensor_y: AtomicI32::new(-10000),
             hook_thread_id: AtomicU32::new(0),
             click_tracker: Mutex::new(ClickTracker::new()),
         });
@@ -515,13 +519,21 @@ impl InputCapture {
                                 && is_near_edge(x as f64, y as f64, bounds, active_edge, show_thresh)
                             {
                                 self.drop_panel_showing.store(true, Ordering::SeqCst);
+                                self.last_sensor_x.store(x, Ordering::SeqCst);
+                                self.last_sensor_y.store(y, Ordering::SeqCst);
                                 self.observer.on_edge_drag_hover(active_edge, x, y, true);
                             }
                         } else if !is_near_edge(x as f64, y as f64, bounds, active_edge, hide_thresh) {
                             self.drop_panel_showing.store(false, Ordering::SeqCst);
                             self.observer.on_edge_drag_hover(active_edge, x, y, false);
                         } else {
-                            self.observer.on_edge_drag_hover(active_edge, x, y, true);
+                            let sx = self.last_sensor_x.load(Ordering::SeqCst);
+                            let sy = self.last_sensor_y.load(Ordering::SeqCst);
+                            if !seamless || (x - sx).abs() >= 120 || (y - sy).abs() >= 120 {
+                                self.last_sensor_x.store(x, Ordering::SeqCst);
+                                self.last_sensor_y.store(y, Ordering::SeqCst);
+                                self.observer.on_edge_drag_hover(active_edge, x, y, true);
+                            }
                         }
                     }
                     return false;

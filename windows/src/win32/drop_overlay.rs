@@ -560,6 +560,19 @@ impl EdgeDropOverlay {
         if self.hwnd.is_null() {
             return;
         }
+        {
+            let st = self.state.lock().unwrap();
+            if st.visible && st.relay_sensor_mode && st.edge == edge {
+                if let Some((cx, cy)) = cursor_pos {
+                    let r = st.last_rect;
+                    if cx >= r.left - 48 && cx <= r.right + 48 && cy >= r.top - 48 && cy <= r.bottom + 48 {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
         let b = display.virtual_bounds();
         let thickness = 6i32;
         let span_v = (b.height * 0.55).min(520.0).max(240.0) as i32;

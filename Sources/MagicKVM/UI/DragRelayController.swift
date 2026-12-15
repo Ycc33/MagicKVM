@@ -251,6 +251,8 @@ private final class DragRelayHUDPanel: NSPanel {
     private let effectView = NSVisualEffectView()
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    private var lastShownText: String = ""
+    private var lastShownPoint: CGPoint = CGPoint(x: -10000, y: -10000)
 
     init() {
         super.init(
@@ -322,11 +324,14 @@ private final class DragRelayHUDPanel: NSPanel {
         displayGeometry: DisplayGeometry
     ) {
         let pct = Int((fraction * 100).rounded())
-        if totalBytes > 0 {
-            label.stringValue = "\(title) · \(pct)%"
-        } else {
-            label.stringValue = "正在接收 \(title)…"
+        let nextText = totalBytes > 0 ? "\(title) · \(pct)%" : "正在接收 \(title)…"
+        let moved = hypot(point.x - lastShownPoint.x, point.y - lastShownPoint.y)
+        if isVisible && nextText == lastShownText && moved < 2.0 {
+            return
         }
+        lastShownText = nextText
+        lastShownPoint = point
+        label.stringValue = nextText
 
         let fittingWidth = min(280, max(150, label.intrinsicContentSize.width + 44))
         let quartzRect = CGRect(x: point.x + 18, y: point.y + 18, width: fittingWidth, height: 32)
@@ -343,11 +348,11 @@ private final class DragRelaySourcePanel: NSPanel {
     var onNativeSessionStarted: (() -> Void)?
     var onNativeSessionEnded: ((NSDragOperation) -> Void)?
 
-    private let sourceView = DragRelaySourceView(frame: NSRect(x: 0, y: 0, width: 48, height: 48))
+    private let sourceView = DragRelaySourceView(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
 
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 48, height: 48),
+            contentRect: NSRect(x: 0, y: 0, width: 96, height: 96),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -362,13 +367,14 @@ private final class DragRelaySourcePanel: NSPanel {
         ignoresMouseEvents = true
 
         sourceView.onSessionStarted = { [weak self] in
-            self?.ignoresMouseEvents = true
-            self?.alphaValue = 0.0
             self?.onNativeSessionStarted?()
+            // 严禁在此同步设置 alphaValue = 0.0，否则 CoreDrag 可能立即撤消刚启动的拖拽上下文
+            DispatchQueue.main.async { [weak self] in
+                self?.ignoresMouseEvents = true
+            }
         }
         sourceView.onSessionEnded = { [weak self] op in
             self?.ignoresMouseEvents = true
-            self?.alphaValue = 0.0
             self?.orderOut(nil)
             self?.onNativeSessionEnded?(op)
         }
@@ -380,7 +386,7 @@ private final class DragRelaySourcePanel: NSPanel {
         centeredAtQuartzPoint point: CGPoint,
         displayGeometry: DisplayGeometry
     ) {
-        let size: CGFloat = 48
+        let size: CGFloat = 96
         let quartzRect = CGRect(x: point.x - size * 0.5, y: point.y - size * 0.5, width: size, height: size)
         let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
         sourceView.pendingURLs = urls
@@ -420,12 +426,17 @@ private final class DragRelaySourceView: NSView, NSDraggingSource {
     }
 
     override func mouseDown(with event: NSEvent) {
+        startNativeDragIfNeeded(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        startNativeDragIfNeeded(with: event)
+    }
+
+    private func startNativeDragIfNeeded(with event: NSEvent) {
         let urls = pendingURLs
+        guard !urls.isEmpty else { return }
         pendingURLs = []
-        guard !urls.isEmpty else {
-            onSessionEnded?([])
-            return
-        }
 
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
         var items: [NSDraggingItem] = []

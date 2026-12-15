@@ -70,7 +70,7 @@ public protocol InputCaptureDelegate: AnyObject {
     func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, nearPoint: CGPoint, isNearEdge: Bool)
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
     func inputCaptureDidObserveLocalClipboardActivity()
-    func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double)
+    func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double, urls: [URL])
     func inputCapture(_ capture: InputCapture, didHitEdgeWithPromisedFileDragOn edge: ScreenEdge, at point: CGPoint, normalizedOffset: Double)
     func inputCapture(_ capture: InputCapture, didMoveLocalDestinationDragRelayTo point: CGPoint)
     func inputCaptureDidReleaseLocalDestinationDragRelay(_ capture: InputCapture)
@@ -312,6 +312,7 @@ public final class InputCapture: @unchecked Sendable {
     // 拖拽监测状态（仅主线程读写）
     private var lastDragChangeCount: Int = -1
     private var isDraggingLocalFiles: Bool = false
+    private var cachedLocalDragURLs: [URL] = []
     private var activeDropEdge: ScreenEdge?
 
     public init(displayGeometry: DisplayGeometry) {
@@ -639,6 +640,7 @@ public final class InputCapture: @unchecked Sendable {
                 _alreadyWarpedOnTap = false
                 _hasSlaveExitShield = false
                 _expectSlaveShieldWarp = false
+                _isDestinationDragRelayWaitingLocalRelease = false
                 if !prev && !warped {
                     _remoteButtonMask = 0
                     _parkPoint = parkPt
@@ -1095,25 +1097,10 @@ public final class InputCapture: @unchecked Sendable {
                 }
 
                 let movedEnough = dragStart.map { hypot(loc.x - $0.x, loc.y - $0.y) >= 12.0 } ?? true
-                let movedSinceInspect = hypot(loc.x - lastInspectPt.x, loc.y - lastInspectPt.y) >= 20.0
-                var nearAnyEdgeForInspect = false
-                if !hasFiles && movedEnough {
-                    for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
-                        let bounds = displayGeometry.edgeBounds(for: edge)
-                        if ScreenGeometry.isNearEdge(
-                            point: loc,
-                            bounds: bounds,
-                            edge: edge,
-                            threshold: Self.edgeHideThreshold
-                        ) {
-                            nearAnyEdgeForInspect = true
-                            break
-                        }
-                    }
-                }
+                let movedSinceInspect = hypot(loc.x - lastInspectPt.x, loc.y - lastInspectPt.y) >= 28.0
 
-                // 未检测到文件时，支持延迟写入 drag pasteboard 的应用（如微信/Electron）在移动 >= 20pt 或进入边缘区后重新探测
-                if movedEnough && !hasFiles && (!inspectDone || movedSinceInspect || nearAnyEdgeForInspect) {
+                // 未检测到文件时，支持延迟写入 drag pasteboard 的应用在移动 >= 28pt 后最多探测一次（避免每帧派发）
+                if movedEnough && !hasFiles && (!inspectDone || movedSinceInspect) {
                     let shouldInspect = stateLock.withLock { () -> Bool in
                         if _isDragInspectScheduled { return false }
                         _pendingDragPoint = loc
@@ -1172,13 +1159,21 @@ public final class InputCapture: @unchecked Sendable {
                             return Unmanaged.passUnretained(event)
                         }
 
+                        // 必须先发 Esc + leftMouseUp 取消本机 CoreDrag，再隐藏光标并切至中心停靠点
+                        Self.postSyntheticDragCancelEscapeAndLeftUp(at: loc)
                         if crossToRemoteHoldingLeftButtonOnTap(edge: hitEdge, normalizedOffset: hitNormalized, loc: loc) {
-                            Self.postSyntheticDragCancelEscapeAndLeftUp(at: loc)
                             let norm = hitNormalized
                             DispatchQueue.main.async { [weak self] in
                                 guard let self else { return }
                                 MainActor.assumeIsolated {
-                                    self.delegate?.inputCapture(self, didCrossToRemoteWithFileDragOn: hitEdge, normalizedOffset: norm)
+                                    let urls = self.cachedLocalDragURLs
+                                    self.cachedLocalDragURLs = []
+                                    self.delegate?.inputCapture(
+                                        self,
+                                        didCrossToRemoteWithFileDragOn: hitEdge,
+                                        normalizedOffset: norm,
+                                        urls: urls
+                                    )
                                 }
                             }
                             return nil
@@ -1246,6 +1241,7 @@ public final class InputCapture: @unchecked Sendable {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.lastDragChangeCount = NSPasteboard(name: .drag).changeCount
+                    self.cachedLocalDragURLs = []
                     if needsReset && (self.isDraggingLocalFiles || self.activeDropEdge != nil) {
                         self.resetDragState(notifyHide: false)
                         self.delegate?.inputCaptureDidEndFileDrag(self)
@@ -1634,6 +1630,31 @@ public final class InputCapture: @unchecked Sendable {
         }
     }
 
+    /// 解析拖拽剪贴板中的真实本地文件路径（解决 Finder 写入 `file:///.file/id=...` 导致 `isReadableFile` 误判的问题）
+    @MainActor
+    public static func resolveDraggedFileURLs(from pb: NSPasteboard) -> [URL] {
+        var resolved: [URL] = []
+        if let rawURLs = pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] {
+            for raw in rawURLs {
+                let candidate = ((raw as NSURL).filePathURL ?? raw.standardizedFileURL)
+                if candidate.isFileURL, !candidate.path.isEmpty, !candidate.path.hasPrefix("/.file/") {
+                    resolved.append(candidate)
+                }
+            }
+        }
+        if resolved.isEmpty,
+           let paths = pb.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [String]
+        {
+            for path in paths where !path.isEmpty {
+                resolved.append(URL(fileURLWithPath: path))
+            }
+        }
+        return resolved
+    }
+
     @MainActor
     private func inspectFileDragAtCurrentPoint(_ point: CGPoint) {
         guard isConnected, isEdgeDropEnabled, !isControllingRemote else { return }
@@ -1641,17 +1662,16 @@ public final class InputCapture: @unchecked Sendable {
         let currentCount = dragPasteboard.changeCount
         if currentCount != lastDragChangeCount {
             lastDragChangeCount = currentCount
-            let urls = dragPasteboard.readObjects(
-                forClasses: [NSURL.self],
-                options: [.urlReadingFileURLsOnly: true]
-            ) as? [URL] ?? []
+            let resolvedURLs = Self.resolveDraggedFileURLs(from: dragPasteboard)
             let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
             let hasPromise = dragPasteboard.availableType(from: promiseTypes) != nil
-            let hasFiles = !urls.isEmpty || hasPromise
-            let needsCapture = hasPromise || urls.contains(where: {
-                !FileManager.default.isReadableFile(atPath: $0.path)
-            })
+            let hasFiles = !resolvedURLs.isEmpty || hasPromise
+            let allReadable = !resolvedURLs.isEmpty && resolvedURLs.allSatisfy {
+                FileManager.default.isReadableFile(atPath: $0.path)
+            }
+            let needsCapture = !allReadable && (hasPromise || !resolvedURLs.isEmpty)
             isDraggingLocalFiles = hasFiles
+            cachedLocalDragURLs = resolvedURLs
             stateLock.withLock {
                 _localDragHasFiles = hasFiles
                 _localDragNeedsCaptureDrop = needsCapture
@@ -1703,6 +1723,7 @@ public final class InputCapture: @unchecked Sendable {
     @MainActor
     private func resetDragState(notifyHide: Bool = true) {
         isDraggingLocalFiles = false
+        cachedLocalDragURLs = []
         stateLock.withLock {
             _localDragStartPoint = nil
             _hasActiveDropPanel = false

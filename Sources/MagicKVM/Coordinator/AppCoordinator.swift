@@ -355,7 +355,9 @@ public final class AppCoordinator: ObservableObject {
     private var edgeDropTargetPeerID: String?
     private var remoteDragLastChangeCount: Int = -1
     private var isRemoteDraggingFiles: Bool = false
+    private var cachedRemoteDragURLs: [URL] = []
     private var activeRemoteDropEdge: ScreenEdge?
+    private var lastLocalReturnPoint: CGPoint?
 
     private let runtimeDiagState = RuntimeDiagState()
 
@@ -491,15 +493,17 @@ public final class AppCoordinator: ObservableObject {
             guard let self else { return }
             self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
             self.inputInjector.isDragRelayReceiving = false
+            DiagnosticLogger.shared.info("drag.relay", "接力未完成提前松手，转后台保存并写入剪贴板: count=\(urls.count)")
             if self.isClipboardSyncEnabled {
                 self.clipboardBridge.applyRemoteFileURLs(urls)
             }
             let names = urls.map(\.lastPathComponent).joined(separator: "、")
             self.lastStatusNotice = "接力文件已保存至接收目录并写入剪贴板：\(names)"
         }
-        self.dragRelayController.onNativeDragEnded = { [weak self] urls, _ in
+        self.dragRelayController.onNativeDragEnded = { [weak self] urls, op in
             guard let self else { return }
             self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            DiagnosticLogger.shared.info("drag.relay", "原生系统拖拽结束: count=\(urls.count) op=\(op.rawValue)")
             let names = urls.map(\.lastPathComponent).joined(separator: "、")
             self.lastStatusNotice = "已完成跨屏接力拖拽（同时已保留副本至接收目录）：\(names)"
         }
@@ -1146,6 +1150,7 @@ public final class AppCoordinator: ObservableObject {
 
     private func resetRemoteDragState() {
         isRemoteDraggingFiles = false
+        cachedRemoteDragURLs = []
         activeRemoteDropEdge = nil
     }
 
@@ -1277,6 +1282,7 @@ public final class AppCoordinator: ObservableObject {
                     totalBytes: record.totalBytes
                 )
             case .completed:
+                DiagnosticLogger.shared.info("drag.relay", "接力文件接收完成，准备发起系统原生拖拽: id=\(record.id.prefix(8)) count=\(record.savedURLs.count)")
                 dragRelayController.completeTransfer(batchID: record.id, urls: record.savedURLs)
             case .failed(let reason):
                 dragRelayController.failTransfer(batchID: record.id, reason: reason)
@@ -1520,6 +1526,8 @@ extension AppCoordinator: NetworkManagerDelegate {
                 activeControlledPeerID = nil
                 fastRoutingState.setActiveControlledPeerID(nil)
                 networkManager.setActiveHIDTargetPeerID(nil)
+                lastLocalReturnPoint = returnPoint
+                dragRelayController.cancel(batchID: nil)
                 inputCapture.setControllingRemote(false, returnPoint: returnPoint)
                 kvmRole = .idle
             } else if case .controlledByPeer = kvmRole {
@@ -1579,6 +1587,8 @@ extension AppCoordinator: NetworkManagerDelegate {
                 activeControlledPeerID = nil
                 fastRoutingState.setActiveControlledPeerID(nil)
                 networkManager.setActiveHIDTargetPeerID(nil)
+                lastLocalReturnPoint = returnPoint
+                dragRelayController.cancel(batchID: nil)
                 inputCapture.setControllingRemote(false, returnPoint: returnPoint)
                 kvmRole = .idle
             } else if case .controlledByPeer = kvmRole {
@@ -1632,17 +1642,19 @@ extension AppCoordinator: NetworkManagerDelegate {
         case .dragRelayStart(let batchID, let topLevelNames, let totalBytes):
             let isControlledNow = (kvmRole == .controlledByPeer(peerName: senderName) || activeControllerPeerID == peerID)
             let isLocalPhysical = !isControlledNow
-            if isControlledNow {
-                inputInjector.isDragRelayReceiving = true
-            } else {
-                inputCapture.isDestinationDragRelayWaitingLocalRelease = true
-            }
             let initialPoint: CGPoint
             if isControlledNow {
+                inputInjector.isDragRelayReceiving = true
                 initialPoint = inputInjector.currentCursorPoint
             } else {
-                initialPoint = CGEvent(source: nil)?.location ?? displayGeometry.mainDisplayBounds.origin
+                inputCapture.isDestinationDragRelayWaitingLocalRelease = true
+                initialPoint = lastLocalReturnPoint ?? (CGEvent(source: nil)?.location ?? displayGeometry.mainDisplayBounds.origin)
+                lastLocalReturnPoint = nil
             }
+            DiagnosticLogger.shared.info(
+                "drag.relay",
+                "收到接力起点: id=\(batchID.prefix(8)) files=\(topLevelNames.count) bytes=\(totalBytes) localHold=\(isLocalPhysical)"
+            )
             dragRelayController.beginReceiving(
                 batchID: batchID,
                 topLevelNames: topLevelNames,
@@ -1774,6 +1786,9 @@ extension AppCoordinator: InputCaptureDelegate {
             return
         }
         let alreadySentOnTap = fastRoutingState.consumeFastCross(peerID: targetPeer.deviceID)
+        dragRelayController.cancel(batchID: nil)
+        inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+        lastLocalReturnPoint = nil
         activeControlledPeerID = targetPeer.deviceID
         fastRoutingState.setActiveControlledPeerID(targetPeer.deviceID)
         if !alreadySentOnTap {
@@ -1842,12 +1857,11 @@ extension AppCoordinator: InputCaptureDelegate {
         pushClipboardIfChanged()
     }
 
-    public func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double) {
+    public func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double, urls: [URL]) {
         guard let target = peerForEdge(edge) else { return }
-        let pb = NSPasteboard(name: .drag)
-        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
-        guard !urls.isEmpty else { return }
-        let staged = EdgeDropPanel.stageFileURLsForOutgoing(urls)
+        let finalURLs = urls.isEmpty ? InputCapture.resolveDraggedFileURLs(from: NSPasteboard(name: .drag)) : urls
+        guard !finalURLs.isEmpty else { return }
+        let staged = EdgeDropPanel.stageFileURLsForOutgoing(finalURLs)
         startOutgoingDragRelay(urls: staged.urls, cleanupDirectory: staged.cleanupDir, toPeerID: target.deviceID)
     }
 
@@ -1897,6 +1911,7 @@ extension AppCoordinator: InputCaptureDelegate {
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             return sum + UInt64(max(0, size))
         }
+        DiagnosticLogger.shared.info("drag.relay", "发起跨屏接力发送: id=\(batchID.prefix(8)) files=\(topNames.count) bytes=\(estimatedBytes)")
         networkManager.send(
             .dragRelayStart(batchID: batchID, topLevelNames: topNames, totalBytes: estimatedBytes),
             to: targetID
@@ -1920,8 +1935,17 @@ extension AppCoordinator: InputCaptureDelegate {
     }
 
     private static func postInjectedLocalLeftMouseDown(at point: CGPoint) {
+        DisplayGeometry.configureZeroEventSuppression()
+        CGWarpMouseCursorPosition(point)
         let src = CGEventSource(stateID: .hidSystemState)
         if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+            let base =
+                CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
+                + CGEventSource.counterForEventType(.hidSystemState, eventType: .rightMouseDown)
+                + CGEventSource.counterForEventType(.hidSystemState, eventType: .otherMouseDown)
+            ev.setIntegerValueField(.mouseEventClickState, value: 1)
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+            ev.setIntegerValueField(.mouseEventNumber, value: Int64(base) + 1)
             ev.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
             ev.post(tap: .cghidEventTap)
         }
@@ -1992,13 +2016,11 @@ extension AppCoordinator: InputInjectorDelegate {
         let currentCount = dragPasteboard.changeCount
         if currentCount != remoteDragLastChangeCount {
             remoteDragLastChangeCount = currentCount
-            let urls = dragPasteboard.readObjects(
-                forClasses: [NSURL.self],
-                options: [.urlReadingFileURLsOnly: true]
-            ) as? [URL]
+            let resolved = InputCapture.resolveDraggedFileURLs(from: dragPasteboard)
             let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
             let hasPromise = dragPasteboard.availableType(from: promiseTypes) != nil
-            isRemoteDraggingFiles = !(urls?.isEmpty ?? true) || hasPromise
+            cachedRemoteDragURLs = resolved
+            isRemoteDraggingFiles = !resolved.isEmpty || hasPromise
             inputInjector.setRemoteDragHasFiles(isRemoteDraggingFiles)
         }
         guard isRemoteDraggingFiles else { return }
@@ -2095,8 +2117,9 @@ extension AppCoordinator: InputInjectorDelegate {
         parkedHidePoint: CGPoint
     ) {
         let controllerID = activeControllerPeerID ?? connectedPeers.first?.deviceID
-        let pb = NSPasteboard(name: .drag)
-        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        let urls = cachedRemoteDragURLs.isEmpty
+            ? InputCapture.resolveDraggedFileURLs(from: NSPasteboard(name: .drag))
+            : cachedRemoteDragURLs
 
         activeControllerPeerID = nil
         activeIncomingReturnEdge = nil

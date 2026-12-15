@@ -50,6 +50,7 @@ struct InjectorState {
     drag_origin: Option<(f64, f64)>,
     drop_panel_showing: bool,
     active_drop_edge: Option<ScreenEdge>,
+    last_sensor_pos: (i32, i32),
 }
 
 pub struct InputInjector {
@@ -93,6 +94,7 @@ impl InputInjector {
                 drag_origin: None,
                 drop_panel_showing: false,
                 active_drop_edge: None,
+                last_sensor_pos: (-10000, -10000),
             }),
         }
     }
@@ -372,7 +374,15 @@ impl InputInjector {
                                 st.active_drop_edge = None;
                                 evt = Some((active, cx.round() as i32, cy.round() as i32, false));
                             } else {
-                                evt = Some((active, cx.round() as i32, cy.round() as i32, true));
+                                let ix = cx.round() as i32;
+                                let iy = cy.round() as i32;
+                                if !seamless_on
+                                    || (ix - st.last_sensor_pos.0).abs() >= 120
+                                    || (iy - st.last_sensor_pos.1).abs() >= 120
+                                {
+                                    st.last_sensor_pos = (ix, iy);
+                                    evt = Some((active, ix, iy, true));
+                                }
                             }
                         }
                     } else if moved_enough {
@@ -387,9 +397,12 @@ impl InputInjector {
                             }
                         }
                         if let Some(edge) = matched_edge {
+                            let ix = cx.round() as i32;
+                            let iy = cy.round() as i32;
                             st.drop_panel_showing = true;
                             st.active_drop_edge = Some(edge);
-                            evt = Some((edge, cx.round() as i32, cy.round() as i32, true));
+                            st.last_sensor_pos = (ix, iy);
+                            evt = Some((edge, ix, iy, true));
                         }
                     }
                 }

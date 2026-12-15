@@ -529,6 +529,7 @@ struct RelayInner {
 pub struct DragRelayManager {
     inner: Arc<Mutex<RelayInner>>,
     observer: Arc<dyn DragRelayObserver>,
+    hud_update_pending: AtomicBool,
     shutting_down: AtomicBool,
 }
 
@@ -544,6 +545,7 @@ impl DragRelayManager {
         let mgr = Arc::new(Self {
             inner: Arc::clone(&inner),
             observer: Arc::clone(&observer),
+            hud_update_pending: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         });
         let mgr_thread = Arc::clone(&mgr);
@@ -617,18 +619,20 @@ impl DragRelayManager {
     pub fn update_cursor(&self, x: i32, y: i32) {
         let (tid, should_update) = {
             let mut st = self.inner.lock().unwrap();
+            let moved = (x - st.cursor_x).abs() >= 2 || (y - st.cursor_y).abs() >= 2;
             st.cursor_x = x;
             st.cursor_y = y;
-            let show = matches!(
-                st.phase,
-                RelayPhase::Receiving {
-                    released_early: false,
-                    ..
-                }
-            );
+            let show = moved
+                && matches!(
+                    st.phase,
+                    RelayPhase::Receiving {
+                        released_early: false,
+                        ..
+                    }
+                );
             (st.sta_tid, show)
         };
-        if should_update && tid != 0 {
+        if should_update && tid != 0 && !self.hud_update_pending.swap(true, Ordering::AcqRel) {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_APP_RELAY_UPDATE_HUD, 0, 0);
             }
@@ -834,6 +838,7 @@ impl DragRelayManager {
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 match msg.message {
                     WM_APP_RELAY_UPDATE_HUD => {
+                        self.hud_update_pending.store(false, Ordering::Release);
                         if !hud_hwnd.is_null() {
                             let (cx, cy) = {
                                 let st = self.inner.lock().unwrap();
@@ -943,6 +948,10 @@ impl DragRelayManager {
                 drop_src as *mut c_void,
                 DROPEFFECT_COPY,
                 &mut effect,
+            );
+            crate::diagnostics::info(
+                "drag.relay",
+                &format!("Windows 原生 DoDragDrop 结束: hr=0x{hr:08X} effect={effect} count={}", paths.len()),
             );
 
             do_release(data_obj);
