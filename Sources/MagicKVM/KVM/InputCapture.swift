@@ -225,6 +225,49 @@ public final class InputCapture: @unchecked Sendable {
         set { stateLock.withLock { _isDestinationDragRelayWaitingLocalRelease = newValue } }
     }
 
+    public var currentPhysicalLeftEventNumber: Int {
+        stateLock.withLock {
+            if _lastPhysicalLeftEventNumber > 0 {
+                return Int(_lastPhysicalLeftEventNumber)
+            }
+            let base =
+                CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
+                + CGEventSource.counterForEventType(.hidSystemState, eventType: .rightMouseDown)
+                + CGEventSource.counterForEventType(.hidSystemState, eventType: .otherMouseDown)
+            let fallback = Int64(base) + 1
+            _lastPhysicalLeftEventNumber = fallback
+            return Int(fallback)
+        }
+    }
+
+    public func setLocalDestinationNativeDragActive(_ active: Bool, eventNumber: Int64 = 0) {
+        stateLock.withLock {
+            _isLocalDestinationNativeDragActive = active
+            if active {
+                _localDestinationNativeDragEventNumber = eventNumber
+                _loggedLocalNativeDragMove = false
+            } else {
+                _localDestinationNativeDragEventNumber = 0
+                _loggedLocalNativeDragMove = false
+            }
+        }
+    }
+
+    public static func postSyntheticLocalDragNudge(at point: CGPoint, eventNumber: Int64) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: point, mouseButton: .left) {
+            ev.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+            ev.setDoubleValueField(.mouseEventDeltaX, value: 0)
+            ev.setDoubleValueField(.mouseEventDeltaY, value: 0)
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+            ev.setIntegerValueField(.mouseEventClickState, value: 1)
+            if eventNumber > 0 {
+                ev.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+            }
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
     public var isF1ScreenshotEnabled: Bool {
         get { stateLock.withLock { _isF1ScreenshotEnabled } }
         set { stateLock.withLock { _isF1ScreenshotEnabled = newValue } }
@@ -263,6 +306,10 @@ public final class InputCapture: @unchecked Sendable {
     private var _isSeamlessDragRelayEnabled: Bool = true
     private var _seamlessRelayEdgesMask: UInt8 = 0
     private var _isDestinationDragRelayWaitingLocalRelease: Bool = false
+    private var _lastPhysicalLeftEventNumber: Int64 = 0
+    private var _isLocalDestinationNativeDragActive: Bool = false
+    private var _localDestinationNativeDragEventNumber: Int64 = 0
+    private var _loggedLocalNativeDragMove: Bool = false
     private var _localDragHasFiles: Bool = false
     private var _localDragNeedsCaptureDrop: Bool = false
     private var _localDragInspectDone: Bool = false
@@ -656,6 +703,8 @@ public final class InputCapture: @unchecked Sendable {
                 _hasSlaveExitShield = false
                 _expectSlaveShieldWarp = false
                 _isDestinationDragRelayWaitingLocalRelease = false
+                _isLocalDestinationNativeDragActive = false
+                _localDestinationNativeDragEventNumber = 0
                 if !prev && !warped {
                     _remoteButtonMask = 0
                     _parkPoint = parkPt
@@ -783,6 +832,8 @@ public final class InputCapture: @unchecked Sendable {
         stateLock.withLock {
             _isControllingRemote = false
             _isBeingControlledByRemote = false
+            _isLocalDestinationNativeDragActive = false
+            _localDestinationNativeDragEventNumber = 0
             _remoteButtonMask = 0
             _hasSlaveExitShield = false
             _expectSlaveShieldWarp = false
@@ -1063,6 +1114,14 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
 
         case .leftMouseDown:
+            let evNum = event.getIntegerValueField(.mouseEventNumber)
+            stateLock.withLock {
+                if evNum > 0 {
+                    _lastPhysicalLeftEventNumber = evNum
+                }
+                _isLocalDestinationNativeDragActive = false
+                _localDestinationNativeDragEventNumber = 0
+            }
             if !snipActive && dropEnabled {
                 let loc = event.location
                 stateLock.withLock {
@@ -1080,7 +1139,21 @@ public final class InputCapture: @unchecked Sendable {
 
         case .leftMouseDragged:
             let loc = event.location
-            let isDestRelayWaiting = stateLock.withLock { _isDestinationDragRelayWaitingLocalRelease }
+            let (isDestRelayWaiting, isNativeDrag, nativeEvNum) = stateLock.withLock {
+                (
+                    _isDestinationDragRelayWaitingLocalRelease,
+                    _isLocalDestinationNativeDragActive,
+                    _localDestinationNativeDragEventNumber
+                )
+            }
+            if isNativeDrag {
+                event.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+                event.setIntegerValueField(.mouseEventClickState, value: 1)
+                if nativeEvNum > 0 {
+                    event.setIntegerValueField(.mouseEventNumber, value: nativeEvNum)
+                }
+                return Unmanaged.passUnretained(event)
+            }
             if isDestRelayWaiting {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1234,6 +1307,24 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp:
+            let (isNativeDrag, nativeEvNum) = stateLock.withLock { () -> (Bool, Int64) in
+                let active = _isLocalDestinationNativeDragActive
+                let num = _localDestinationNativeDragEventNumber
+                if active {
+                    _isLocalDestinationNativeDragActive = false
+                    _localDestinationNativeDragEventNumber = 0
+                }
+                return (active, num)
+            }
+            if isNativeDrag {
+                event.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+                event.setIntegerValueField(.mouseEventClickState, value: 1)
+                if nativeEvNum > 0 {
+                    event.setIntegerValueField(.mouseEventNumber, value: nativeEvNum)
+                }
+                DiagnosticLogger.shared.info("drag.relay", "透传本地原生接力左键松开: evNum=\(nativeEvNum)")
+                return Unmanaged.passUnretained(event)
+            }
             if stateLock.withLock({ _isDestinationDragRelayWaitingLocalRelease }) {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1271,6 +1362,46 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved:
+            let (isNativeDrag, nativeEvNum) = stateLock.withLock {
+                (_isLocalDestinationNativeDragActive, _localDestinationNativeDragEventNumber)
+            }
+            if isNativeDrag {
+                let loc = event.location
+                if CGEventSource.buttonState(.hidSystemState, button: .left) {
+                    event.type = .leftMouseDragged
+                    event.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+                    event.setIntegerValueField(.mouseEventClickState, value: 1)
+                    if nativeEvNum > 0 {
+                        event.setIntegerValueField(.mouseEventNumber, value: nativeEvNum)
+                    }
+                    let shouldLog = stateLock.withLock { () -> Bool in
+                        guard !_loggedLocalNativeDragMove else { return false }
+                        _loggedLocalNativeDragMove = true
+                        return true
+                    }
+                    if shouldLog {
+                        DiagnosticLogger.shared.info("drag.relay", "桥接 mouseMoved -> leftMouseDragged 以驱动本地 CoreDrag: evNum=\(nativeEvNum)")
+                    }
+                    return Unmanaged.passUnretained(event)
+                } else {
+                    stateLock.withLock {
+                        _isLocalDestinationNativeDragActive = false
+                        _localDestinationNativeDragEventNumber = 0
+                    }
+                    DiagnosticLogger.shared.info("drag.relay", "检测到物理左键已松开，补发 leftMouseUp 结束本地 CoreDrag: evNum=\(nativeEvNum)")
+                    let src = CGEventSource(stateID: .hidSystemState)
+                    if let upEv = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left) {
+                        upEv.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+                        upEv.setIntegerValueField(.mouseEventButtonNumber, value: 0)
+                        upEv.setIntegerValueField(.mouseEventClickState, value: 1)
+                        if nativeEvNum > 0 {
+                            upEv.setIntegerValueField(.mouseEventNumber, value: nativeEvNum)
+                        }
+                        upEv.post(tap: .cghidEventTap)
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+            }
             if stateLock.withLock({ _isDestinationDragRelayWaitingLocalRelease }) {
                 let loc = event.location
                 Task { @MainActor [weak self] in
@@ -1487,7 +1618,13 @@ public final class InputCapture: @unchecked Sendable {
             }
 
         case .leftMouseDown:
-            stateLock.withLock { _remoteButtonMask |= 0x01 }
+            let evNum = event.getIntegerValueField(.mouseEventNumber)
+            stateLock.withLock {
+                if evNum > 0 {
+                    _lastPhysicalLeftEventNumber = evNum
+                }
+                _remoteButtonMask |= 0x01
+            }
             sendMouseButton(button: 0, isDown: true, event: event)
             return nil
 

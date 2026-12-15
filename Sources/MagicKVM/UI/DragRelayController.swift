@@ -452,7 +452,7 @@ private final class DragRelaySourceView: NSView, NSDraggingSource {
 
         let session = beginDraggingSession(with: items, event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = false
-        DiagnosticLogger.shared.info("drag.relay", "已直接调用 beginDraggingSession: count=\(items.count) win=\(window?.windowNumber ?? 0)")
+        DiagnosticLogger.shared.info("drag.relay", "已直接调用 beginDraggingSession: count=\(items.count) win=\(window?.windowNumber ?? 0) evNum=\(event.eventNumber)")
         return true
     }
 

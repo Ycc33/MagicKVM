@@ -485,7 +485,9 @@ public final class AppCoordinator: ObservableObject {
             guard let self else { return nil }
             if isLocalPhysicalHold {
                 self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
-                return (NSEvent.mouseLocation, 0)
+                let evNum = self.inputCapture.currentPhysicalLeftEventNumber
+                self.inputCapture.setLocalDestinationNativeDragActive(true, eventNumber: Int64(evNum))
+                return (NSEvent.mouseLocation, evNum)
             }
             guard let evNum = self.inputInjector.activateDragRelayNativeSession() else {
                 return nil
@@ -498,13 +500,18 @@ public final class AppCoordinator: ObservableObject {
             guard let self else { return }
             self.inputCapture.syncDragPasteboardChangeCount()
             self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
-            if !isLocalPhysicalHold {
+            if isLocalPhysicalHold {
+                let currentQuartz = CGEvent(source: nil)?.location ?? self.displayGeometry.mainDisplayBounds.origin
+                let evNum = Int64(self.inputCapture.currentPhysicalLeftEventNumber)
+                InputCapture.postSyntheticLocalDragNudge(at: currentQuartz, eventNumber: evNum)
+            } else {
                 self.inputInjector.nudgeDragRelayNativeMoved()
             }
         }
         self.dragRelayController.onFallbackToClipboard = { [weak self] urls in
             guard let self else { return }
             self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            self.inputCapture.setLocalDestinationNativeDragActive(false)
             self.inputInjector.isDragRelayReceiving = false
             DiagnosticLogger.shared.info("drag.relay", "接力未完成提前松手，转后台保存并写入剪贴板: count=\(urls.count)")
             if self.isClipboardSyncEnabled {
@@ -516,6 +523,7 @@ public final class AppCoordinator: ObservableObject {
         self.dragRelayController.onNativeDragEnded = { [weak self] urls, op in
             guard let self else { return }
             self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            self.inputCapture.setLocalDestinationNativeDragActive(false)
             self.inputCapture.syncDragPasteboardChangeCount()
             self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
             DiagnosticLogger.shared.info("drag.relay", "原生系统拖拽结束: count=\(urls.count) op=\(op.rawValue)")
@@ -1329,6 +1337,7 @@ public final class AppCoordinator: ObservableObject {
     private func resetKVMAndTransfers(reason: String) {
         inputCapture.isConnected = false
         inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+        inputCapture.setLocalDestinationNativeDragActive(false)
         inputCapture.setControllingRemote(false)
         inputCapture.setBeingControlledByRemote(false)
         inputInjector.isDragRelayReceiving = false
@@ -1683,6 +1692,7 @@ extension AppCoordinator: NetworkManagerDelegate {
             dragRelayController.cancel(batchID: batchID)
             inputInjector.isDragRelayReceiving = false
             inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            inputCapture.setLocalDestinationNativeDragActive(false)
 
         case .handshakeHello, .pairingDecision:
             break
@@ -1804,6 +1814,7 @@ extension AppCoordinator: InputCaptureDelegate {
         let alreadySentOnTap = fastRoutingState.consumeFastCross(peerID: targetPeer.deviceID)
         dragRelayController.cancel(batchID: nil)
         inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+        inputCapture.setLocalDestinationNativeDragActive(false)
         lastLocalReturnPoint = nil
         activeControlledPeerID = targetPeer.deviceID
         fastRoutingState.setActiveControlledPeerID(targetPeer.deviceID)
