@@ -391,7 +391,22 @@ public final class InputCapture: @unchecked Sendable {
         }
         thread.start()
         startupSemaphore.wait()
+        if startSucceeded {
+            syncDragPasteboardChangeCount()
+        }
         return startSucceeded
+    }
+
+    /// 同步当前 `.drag` 剪贴板 changeCount，避免自身接力或旧拖拽残留被误判为新文件拖拽
+    @MainActor
+    public func syncDragPasteboardChangeCount() {
+        lastDragChangeCount = NSPasteboard(name: .drag).changeCount
+        cachedLocalDragURLs = []
+        isDraggingLocalFiles = false
+        stateLock.withLock {
+            _localDragHasFiles = false
+            _localDragNeedsCaptureDrop = false
+        }
     }
 
     private func runCaptureThread(startupSemaphore: DispatchSemaphore, resultFlag: UnsafeMutablePointer<Bool>) {

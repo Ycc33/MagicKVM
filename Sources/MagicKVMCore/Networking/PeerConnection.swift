@@ -54,7 +54,8 @@ public final class PeerConnection: @unchecked Sendable {
         tcpOptions.keepaliveInterval = 2
         tcpOptions.keepaliveCount = 3
         let params = NWParameters(tls: nil, tcp: tcpOptions)
-        params.includePeerToPeer = true
+        params.includePeerToPeer = false
+        params.serviceClass = .responsiveData
         return params
     }
 
@@ -133,6 +134,16 @@ public final class PeerConnection: @unchecked Sendable {
     private func handleStateUpdate(_ state: NWConnection.State) {
         switch state {
         case .ready:
+            let path = connection.currentPath
+            let ifaceDesc: String = {
+                guard let path else { return "unknown" }
+                if path.usesInterfaceType(.wiredEthernet) { return "wiredEthernet" }
+                if path.usesInterfaceType(.wifi) { return "wifi" }
+                if path.usesInterfaceType(.loopback) { return "loopback" }
+                return path.availableInterfaces.first?.name ?? "other"
+            }()
+            let endpointDesc = connection.currentPath?.remoteEndpoint?.debugDescription ?? connection.endpoint.debugDescription
+            DiagnosticLogger.shared.info("net.peer", "连接就绪(outgoing=\(isOutgoing)): iface=\(ifaceDesc) endpoint=\(endpointDesc)")
             eventHandler?(.ready)
             receiveLoop()
             do {

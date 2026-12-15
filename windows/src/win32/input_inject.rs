@@ -60,6 +60,7 @@ pub struct InputInjector {
     edge_drop_enabled: AtomicBool,
     seamless_drag_relay_active: AtomicBool,
     drag_relay_receiving: AtomicBool,
+    drag_relay_native_active: AtomicBool,
     uipi_warn_logged: AtomicBool,
     state: Mutex<InjectorState>,
 }
@@ -77,6 +78,7 @@ impl InputInjector {
             edge_drop_enabled: AtomicBool::new(true),
             seamless_drag_relay_active: AtomicBool::new(false),
             drag_relay_receiving: AtomicBool::new(false),
+            drag_relay_native_active: AtomicBool::new(false),
             uipi_warn_logged: AtomicBool::new(false),
             state: Mutex::new(InjectorState {
                 is_receiving: false,
@@ -133,6 +135,7 @@ impl InputInjector {
 
     pub fn inject_drag_relay_left_down(&self) {
         self.drag_relay_receiving.store(false, Ordering::SeqCst);
+        self.drag_relay_native_active.store(true, Ordering::SeqCst);
         let (cx, cy) = {
             let mut st = self.state.lock().unwrap();
             if !st.is_receiving {
@@ -240,6 +243,7 @@ impl InputInjector {
 
     pub fn end_remote_session(&self) -> Option<(i32, i32)> {
         self.drag_relay_receiving.store(false, Ordering::SeqCst);
+        self.drag_relay_native_active.store(false, Ordering::SeqCst);
         let (was_receiving, cx, cy, return_edge, exit_edges_mask, btns, vks, was_drop_showing) = {
             let mut st = self.state.lock().unwrap();
             let was = st.is_receiving;
@@ -316,6 +320,7 @@ impl InputInjector {
     fn handle_mouse_move(&self, dx: f64, dy: f64) {
         let edge_drop_on = self.edge_drop_enabled.load(Ordering::SeqCst);
         let relay_receiving = self.drag_relay_receiving.load(Ordering::SeqCst);
+        let relay_native_active = self.drag_relay_native_active.load(Ordering::SeqCst);
         let seamless_on = self.seamless_drag_relay_active.load(Ordering::SeqCst);
         let snip_active = crate::win32::snipaste::is_snip_overlay_active();
         let (next_x, next_y, crossed, drag_evt) = {
@@ -357,7 +362,7 @@ impl InputInjector {
                 st.cursor_y = cy;
 
                 let mut evt: Option<(ScreenEdge, i32, i32, bool)> = None;
-                if edge_drop_on && !snip_active && !relay_receiving && st.pressed_buttons.contains(&0) {
+                if edge_drop_on && !snip_active && !relay_receiving && !relay_native_active && st.pressed_buttons.contains(&0) {
                     let moved_enough = st
                         .drag_origin
                         .map(|(ox, oy)| (cx - ox).hypot(cy - oy) >= 12.0)
@@ -438,13 +443,16 @@ impl InputInjector {
     }
 
     fn handle_mouse_button(&self, button: u8, is_down: bool) {
-        if button == 0 && !is_down && self.drag_relay_receiving.swap(false, Ordering::SeqCst) {
-            let mut st = self.state.lock().unwrap();
-            st.pressed_buttons.remove(&0);
-            st.drag_origin = None;
-            drop(st);
-            self.observer.on_remote_drag_relay_released();
-            return;
+        if button == 0 && !is_down {
+            self.drag_relay_native_active.store(false, Ordering::SeqCst);
+            if self.drag_relay_receiving.swap(false, Ordering::SeqCst) {
+                let mut st = self.state.lock().unwrap();
+                st.pressed_buttons.remove(&0);
+                st.drag_origin = None;
+                drop(st);
+                self.observer.on_remote_drag_relay_released();
+                return;
+            }
         }
         let (cx, cy, notify_end_drag) = {
             let mut st = self.state.lock().unwrap();

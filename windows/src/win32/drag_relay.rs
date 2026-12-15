@@ -8,7 +8,7 @@ use std::thread;
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GlobalFree, HGLOBAL, HWND,
-    LPARAM, LRESULT, S_FALSE, S_OK, WPARAM,
+    LPARAM, LRESULT, POINT, S_FALSE, S_OK, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
@@ -22,9 +22,10 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::System::Ole::{
     DoDragDrop, OleInitialize, OleUninitialize, CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_PAINT,
@@ -879,16 +880,40 @@ impl DragRelayManager {
                                 }
                             };
                             if let Some((is_local, cx, cy)) = trigger_info {
-                                let _ = SetWindowPos(
-                                    trig_hwnd,
-                                    HWND_TOPMOST,
-                                    cx - 12,
-                                    cy - 12,
-                                    24,
-                                    24,
-                                    SWP_SHOWWINDOW,
-                                );
-                                self.observer.on_request_left_down_trigger(is_local, cx, cy);
+                                if is_local {
+                                    let left_held = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
+                                    if left_held {
+                                        self.execute_ole_drag_on_sta(trig_hwnd);
+                                    } else {
+                                        let fallback_paths = {
+                                            let mut st = self.inner.lock().unwrap();
+                                            let taken = match &mut st.phase {
+                                                RelayPhase::ReadyAwaitingTrigger { paths, .. } => {
+                                                    std::mem::take(paths)
+                                                }
+                                                _ => Vec::new(),
+                                            };
+                                            st.phase = RelayPhase::Idle;
+                                            taken
+                                        };
+                                        if !fallback_paths.is_empty() {
+                                            self.observer.on_fallback_to_clipboard(fallback_paths);
+                                        }
+                                    }
+                                } else {
+                                    let mut pt = POINT { x: cx, y: cy };
+                                    let _ = GetCursorPos(&mut pt);
+                                    let _ = SetWindowPos(
+                                        trig_hwnd,
+                                        HWND_TOPMOST,
+                                        pt.x - 48,
+                                        pt.y - 48,
+                                        96,
+                                        96,
+                                        SWP_SHOWWINDOW,
+                                    );
+                                    self.observer.on_request_left_down_trigger(false, pt.x, pt.y);
+                                }
                             }
                         }
                         continue;
@@ -1132,8 +1157,8 @@ unsafe fn create_trigger_window(
         WS_POPUP,
         0,
         0,
-        24,
-        24,
+        96,
+        96,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hmod,

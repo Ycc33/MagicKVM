@@ -601,7 +601,7 @@ public final class NetworkManager: @unchecked Sendable {
     private func startBrowser() {
         browser?.cancel()
         let params = NWParameters()
-        params.includePeerToPeer = true
+        params.includePeerToPeer = false
         let newBrowser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.bonjourServiceType, domain: nil), using: params)
 
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in

@@ -48,10 +48,12 @@ public final class InputInjector: @unchecked Sendable {
     private var _isReceivingRemoteControl: Bool = false
     private var _isScreenshotOverlayActive: Bool = false
     private var _isDragRelayReceiving: Bool = false
+    private var _isDragRelayNativeActive: Bool = false
     private var _isSeamlessDragRelayEnabled: Bool = true
     private var _seamlessRelayExitMask: UInt8 = 0
     private var _remoteDragHasFiles: Bool = false
     private var _latestCursorPoint: CGPoint = .zero
+    private var _mouseEventNumber: Int64 = 0
 
     public var currentCursorPoint: CGPoint {
         stateLock.withLock { _latestCursorPoint }
@@ -135,7 +137,6 @@ public final class InputInjector: @unchecked Sendable {
     private var pressedButtons: Set<UInt8> = []
     private var pressedKeys: Set<UInt16> = []
     private var pressedModifiers: Set<UInt16> = []
-    private var mouseEventNumber: Int64 = 0
     private var dragStartPoint: CGPoint?
     private var didNotifyRemoteDragActive: Bool = false
     private var didInspectRemoteDragOnce: Bool = false
@@ -174,6 +175,7 @@ public final class InputInjector: @unchecked Sendable {
         )
         stateLock.withLock {
             _isReceivingRemoteControl = true
+            _isDragRelayNativeActive = false
             _latestCursorPoint = entryStart
         }
 
@@ -233,6 +235,7 @@ public final class InputInjector: @unchecked Sendable {
             let prev = _isReceivingRemoteControl
             _isReceivingRemoteControl = false
             _isDragRelayReceiving = false
+            _isDragRelayNativeActive = false
             _remoteDragHasFiles = false
             return prev
         }
@@ -355,13 +358,15 @@ public final class InputInjector: @unchecked Sendable {
 
     private func applyMouseMoveOnQueue(dx: Double, dy: Double) {
         let candidate = CGPoint(x: cursorPoint.x + dx, y: cursorPoint.y + dy)
-        let (snipActive, dragRelayActive, seamlessOn, relayExitMask, remoteHasFiles) = stateLock.withLock {
+        let (snipActive, dragRelayActive, dragRelayNativeActive, seamlessOn, relayExitMask, remoteHasFiles, currentEventNum) = stateLock.withLock {
             (
                 _isScreenshotOverlayActive,
                 _isDragRelayReceiving,
+                _isDragRelayNativeActive,
                 _isSeamlessDragRelayEnabled,
                 _seamlessRelayExitMask,
-                _remoteDragHasFiles
+                _remoteDragHasFiles,
+                _mouseEventNumber
             )
         }
 
@@ -422,8 +427,8 @@ public final class InputInjector: @unchecked Sendable {
             }
         }
 
-        // 从机按住左键拖拽本机文件撞击允许接力的边缘时，无缝接力反向拖回控制端
-        if pressedButtons.contains(0) && !snipActive && !dragRelayActive && seamlessOn && remoteHasFiles {
+        // 从机按住左键拖拽本机文件撞击允许接力的边缘时，无缝接力反向拖回控制端（本机正在执行原生接力拖拽时禁止回弹）
+        if pressedButtons.contains(0) && !snipActive && !dragRelayActive && !dragRelayNativeActive && seamlessOn && remoteHasFiles {
             let effectiveRelayMask = exitEdgesMask & relayExitMask
             if effectiveRelayMask != 0 {
                 var hitRelayEdge: ScreenEdge?
@@ -523,8 +528,8 @@ public final class InputInjector: @unchecked Sendable {
         ) {
             ev.setDoubleValueField(.mouseEventDeltaX, value: dx)
             ev.setDoubleValueField(.mouseEventDeltaY, value: dy)
-            if eventType != .mouseMoved && mouseEventNumber > 0 {
-                ev.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
+            if eventType != .mouseMoved && currentEventNum > 0 {
+                ev.setIntegerValueField(.mouseEventNumber, value: currentEventNum)
                 ev.setIntegerValueField(.mouseEventClickState, value: 1)
             }
             post(ev)
@@ -559,7 +564,7 @@ public final class InputInjector: @unchecked Sendable {
             DiagnosticLogger.shared.recordHIDInject(durationUs: elapsedUs)
         }
 
-        if pressedButtons.contains(0), !snipActive, !dragRelayActive {
+        if pressedButtons.contains(0), !snipActive, !dragRelayActive, !dragRelayNativeActive {
             let movedEnough = dragStartPoint.map {
                 hypot(cursorPoint.x - $0.x, cursorPoint.y - $0.y) >= 12.0
             } ?? true
@@ -619,42 +624,41 @@ public final class InputInjector: @unchecked Sendable {
         delegate?.inputInjector(self, didUpdateRemoteDragPoint: pt, exitEdgesMask: mask)
     }
 
-    /// 接力文件落盘就绪后，在当前光标位置注入一帧 leftMouseDown 命中 DragRelaySourcePanel 以开启系统原生 NSDraggingSession
-    public func injectDragRelayLeftDown() {
+    /// 接力文件落盘就绪后激活被控端原生拖拽持键状态，并返回供 `NSEvent.mouseEvent` 使用的 eventNumber；若此时已退出受控则返回 nil
+    public func activateDragRelayNativeSession() -> Int? {
+        let evNum: Int64? = stateLock.withLock {
+            _isDragRelayReceiving = false
+            _remoteDragHasFiles = false
+            guard _isReceivingRemoteControl else { return nil }
+            _isDragRelayNativeActive = true
+            return bumpMouseEventNumberLocked()
+        }
+        guard let evNum else { return nil }
         queue.async { [self] in
-            self.stateLock.withLock {
-                self._isDragRelayReceiving = false
-            }
             guard self.stateLock.withLock({ self._isReceivingRemoteControl }) else { return }
             self.pressedButtons.insert(0)
             self.dragStartPoint = self.cursorPoint
-            self.bumpMouseEventNumberOnQueue()
-            if let ev = CGEvent(
-                mouseEventSource: self.eventSource,
-                mouseType: .leftMouseDown,
-                mouseCursorPosition: self.cursorPoint,
-                mouseButton: .left
-            ) {
-                ev.setIntegerValueField(.mouseEventClickState, value: 1)
-                ev.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-                if self.mouseEventNumber > 0 {
-                    ev.setIntegerValueField(.mouseEventNumber, value: self.mouseEventNumber)
-                }
-                self.post(ev)
-            }
+            self.didInspectRemoteDragOnce = false
         }
+        return Int(evNum)
     }
 
-    private func bumpMouseEventNumberOnQueue() {
-        if mouseEventNumber == 0 {
+    /// 原生 `NSDraggingSession` 直接启动后补发一帧原地拖拽事件，使 CoreDrag 立即绑定当前光标位置
+    public func nudgeDragRelayNativeMoved() {
+        nudgeActiveDragAfterPanelShown()
+    }
+
+    private func bumpMouseEventNumberLocked() -> Int64 {
+        if _mouseEventNumber == 0 {
             let base =
                 CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
                 + CGEventSource.counterForEventType(.hidSystemState, eventType: .rightMouseDown)
                 + CGEventSource.counterForEventType(.hidSystemState, eventType: .otherMouseDown)
-            mouseEventNumber = Int64(base) + 1
+            _mouseEventNumber = Int64(base) + 1
         } else {
-            mouseEventNumber += 1
+            _mouseEventNumber += 1
         }
+        return _mouseEventNumber
     }
 
     private func postDragCancelEscapeAndLeftUpOnQueue(at point: CGPoint) {
@@ -682,8 +686,9 @@ public final class InputInjector: @unchecked Sendable {
             ) {
                 ev.setDoubleValueField(.mouseEventDeltaX, value: 0)
                 ev.setDoubleValueField(.mouseEventDeltaY, value: 0)
-                if self.mouseEventNumber > 0 {
-                    ev.setIntegerValueField(.mouseEventNumber, value: self.mouseEventNumber)
+                let evNum = self.stateLock.withLock { self._mouseEventNumber }
+                if evNum > 0 {
+                    ev.setIntegerValueField(.mouseEventNumber, value: evNum)
                     ev.setIntegerValueField(.mouseEventClickState, value: 1)
                 }
                 self.post(ev)
@@ -696,6 +701,7 @@ public final class InputInjector: @unchecked Sendable {
             let wasRelayReceiving = stateLock.withLock { () -> Bool in
                 let prev = _isDragRelayReceiving
                 _isDragRelayReceiving = false
+                _isDragRelayNativeActive = false
                 _remoteDragHasFiles = false
                 return prev
             }
@@ -735,8 +741,8 @@ public final class InputInjector: @unchecked Sendable {
             remotePlatform: plat,
             smartMapping: smart
         )
-        if isDown {
-            bumpMouseEventNumberOnQueue()
+        let evNum = stateLock.withLock { () -> Int64 in
+            isDown ? bumpMouseEventNumberLocked() : _mouseEventNumber
         }
         if let ev = CGEvent(
             mouseEventSource: eventSource,
@@ -746,8 +752,8 @@ public final class InputInjector: @unchecked Sendable {
         ) {
             ev.setIntegerValueField(.mouseEventClickState, value: max(1, clickCount))
             ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
-            if mouseEventNumber > 0 {
-                ev.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
+            if evNum > 0 {
+                ev.setIntegerValueField(.mouseEventNumber, value: evNum)
             }
             ev.flags = CGEventFlags(rawValue: mappedFlags)
             post(ev)

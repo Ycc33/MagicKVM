@@ -480,13 +480,26 @@ public final class AppCoordinator: ObservableObject {
         self.inputCapture.delegate = self
         self.inputInjector.delegate = self
         self.edgeDropPanel.dropDelegate = self
-        self.dragRelayController.onRequestLeftDownTrigger = { [weak self] isLocalPhysicalHold, quartzPoint in
-            guard let self else { return }
+        self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
+        self.dragRelayController.onPrepareNativeDrag = { [weak self] isLocalPhysicalHold in
+            guard let self else { return nil }
             if isLocalPhysicalHold {
                 self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
-                Self.postInjectedLocalLeftMouseDown(at: quartzPoint)
-            } else {
-                self.inputInjector.injectDragRelayLeftDown()
+                return (NSEvent.mouseLocation, 0)
+            }
+            guard let evNum = self.inputInjector.activateDragRelayNativeSession() else {
+                return nil
+            }
+            let quartzPt = self.inputInjector.currentCursorPoint
+            let appKitPt = self.displayGeometry.quartzToAppKitRect(CGRect(origin: quartzPt, size: .zero)).origin
+            return (appKitPt, evNum)
+        }
+        self.dragRelayController.onNativeDragStarted = { [weak self] isLocalPhysicalHold, _ in
+            guard let self else { return }
+            self.inputCapture.syncDragPasteboardChangeCount()
+            self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
+            if !isLocalPhysicalHold {
+                self.inputInjector.nudgeDragRelayNativeMoved()
             }
         }
         self.dragRelayController.onFallbackToClipboard = { [weak self] urls in
@@ -503,6 +516,8 @@ public final class AppCoordinator: ObservableObject {
         self.dragRelayController.onNativeDragEnded = { [weak self] urls, op in
             guard let self else { return }
             self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            self.inputCapture.syncDragPasteboardChangeCount()
+            self.remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
             DiagnosticLogger.shared.info("drag.relay", "原生系统拖拽结束: count=\(urls.count) op=\(op.rawValue)")
             let names = urls.map(\.lastPathComponent).joined(separator: "、")
             self.lastStatusNotice = "已完成跨屏接力拖拽（同时已保留副本至接收目录）：\(names)"
@@ -1152,6 +1167,7 @@ public final class AppCoordinator: ObservableObject {
         isRemoteDraggingFiles = false
         cachedRemoteDragURLs = []
         activeRemoteDropEdge = nil
+        remoteDragLastChangeCount = NSPasteboard(name: .drag).changeCount
     }
 
     private func syncInputCaptureLocalEdges() {
@@ -1931,23 +1947,6 @@ extension AppCoordinator: InputCaptureDelegate {
                 try? FileManager.default.removeItem(at: cleanupDirectory)
             }
             lastStatusNotice = "接力拖拽失败: \(error.localizedDescription)"
-        }
-    }
-
-    private static func postInjectedLocalLeftMouseDown(at point: CGPoint) {
-        DisplayGeometry.configureZeroEventSuppression()
-        CGWarpMouseCursorPosition(point)
-        let src = CGEventSource(stateID: .hidSystemState)
-        if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
-            let base =
-                CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
-                + CGEventSource.counterForEventType(.hidSystemState, eventType: .rightMouseDown)
-                + CGEventSource.counterForEventType(.hidSystemState, eventType: .otherMouseDown)
-            ev.setIntegerValueField(.mouseEventClickState, value: 1)
-            ev.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-            ev.setIntegerValueField(.mouseEventNumber, value: Int64(base) + 1)
-            ev.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
-            ev.post(tap: .cghidEventTap)
         }
     }
 

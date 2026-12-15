@@ -18,11 +18,6 @@ public final class DragRelayController {
             isLocalPhysicalHold: Bool,
             releasedEarly: Bool
         )
-        case readyAwaitingTrigger(
-            batchID: String,
-            urls: [URL],
-            isLocalPhysicalHold: Bool
-        )
         case draggingNative(
             batchID: String,
             urls: [URL]
@@ -37,7 +32,7 @@ public final class DragRelayController {
             return false
         case .receiving(_, _, _, _, _, let releasedEarly):
             return !releasedEarly
-        case .readyAwaitingTrigger, .draggingNative:
+        case .draggingNative:
             return true
         }
     }
@@ -46,8 +41,6 @@ public final class DragRelayController {
         switch phase {
         case .receiving(_, _, _, _, let isLocal, let releasedEarly):
             return isLocal && !releasedEarly
-        case .readyAwaitingTrigger(_, _, let isLocal):
-            return isLocal
         default:
             return false
         }
@@ -59,15 +52,15 @@ public final class DragRelayController {
             return nil
         case .receiving(let id, _, _, _, _, _):
             return id
-        case .readyAwaitingTrigger(let id, _, _):
-            return id
         case .draggingNative(let id, _):
             return id
         }
     }
 
-    /// 传输完成且用户仍在按住左键时，回调请求注入一帧 `leftMouseDown` 以命中原生拖拽面板
-    public var onRequestLeftDownTrigger: ((_ isLocalPhysicalHold: Bool, _ quartzPoint: CGPoint) -> Void)?
+    /// 传输完成且用户仍在按住左键时，向协调器请求当前鼠标 AppKit 坐标与事件序号；若此时已非拖拽按住态则返回 nil 回退剪贴板
+    public var onPrepareNativeDrag: ((_ isLocalPhysicalHold: Bool) -> (appKitPoint: NSPoint, eventNumber: Int)?)?
+    /// 原生拖拽会话已直接启动（用于通知协调器同步剪贴板 changeCount 并补发原地拖拽帧）
+    public var onNativeDragStarted: ((_ isLocalPhysicalHold: Bool, _ urls: [URL]) -> Void)?
     /// 未传完提前松手或接力完成后需要回退/提示剪贴板时触发
     public var onFallbackToClipboard: (([URL]) -> Void)?
     /// 原生拖拽会话结束
@@ -80,17 +73,11 @@ public final class DragRelayController {
 
     public init(displayGeometry: DisplayGeometry) {
         self.displayGeometry = displayGeometry
-        sourcePanel.onNativeSessionStarted = { [weak self] in
-            guard let self else { return }
-            if case .readyAwaitingTrigger(let id, let urls, _) = self.phase {
-                self.phase = .draggingNative(batchID: id, urls: urls)
-            }
-        }
         sourcePanel.onNativeSessionEnded = { [weak self] operation in
             guard let self else { return }
             let finishedURLs: [URL]
             switch self.phase {
-            case .draggingNative(_, let urls), .readyAwaitingTrigger(_, let urls, _):
+            case .draggingNative(_, let urls):
                 finishedURLs = urls
             default:
                 finishedURLs = []
@@ -166,19 +153,31 @@ public final class DragRelayController {
             return
         }
 
-        if releasedEarly {
+        let stillPhysicallyHeld = !isLocal || (NSEvent.pressedMouseButtons & 1) != 0
+        if releasedEarly || !stillPhysicallyHeld {
             phase = .idle
             onFallbackToClipboard?(urls)
             return
         }
 
-        phase = .readyAwaitingTrigger(batchID: batchID, urls: urls, isLocalPhysicalHold: isLocal)
-        sourcePanel.prepareForNativeDrag(
+        guard let prep = onPrepareNativeDrag?(isLocal) else {
+            phase = .idle
+            onFallbackToClipboard?(urls)
+            return
+        }
+
+        phase = .draggingNative(batchID: batchID, urls: urls)
+        let started = sourcePanel.startNativeDragDirectly(
             urls: urls,
-            centeredAtQuartzPoint: lastQuartzPoint,
-            displayGeometry: displayGeometry
+            centeredAtAppKitPoint: prep.appKitPoint,
+            eventNumber: prep.eventNumber
         )
-        onRequestLeftDownTrigger?(isLocal, lastQuartzPoint)
+        if started {
+            onNativeDragStarted?(isLocal, urls)
+        } else {
+            phase = .idle
+            onFallbackToClipboard?(urls)
+        }
     }
 
     public func failTransfer(batchID: String, reason: String) {
@@ -200,11 +199,6 @@ public final class DragRelayController {
                 isLocalPhysicalHold: isLocal,
                 releasedEarly: true
             )
-        case .readyAwaitingTrigger(_, let urls, _):
-            hudPanel.orderOut(nil)
-            sourcePanel.cancelPreparedDrag()
-            phase = .idle
-            onFallbackToClipboard?(urls)
         default:
             break
         }
@@ -341,11 +335,10 @@ private final class DragRelayHUDPanel: NSPanel {
     }
 }
 
-// MARK: - 隐形原生拖拽源面板（接收注入左键按下后立即启动 NSDraggingSession）
+// MARK: - 隐形原生拖拽源面板（永久鼠标穿透，直接通过 beginDraggingSession 启动系统原生 CoreDrag）
 
 @MainActor
 private final class DragRelaySourcePanel: NSPanel {
-    var onNativeSessionStarted: (() -> Void)?
     var onNativeSessionEnded: ((NSDragOperation) -> Void)?
 
     private let sourceView = DragRelaySourceView(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
@@ -366,77 +359,71 @@ private final class DragRelaySourcePanel: NSPanel {
         hidesOnDeactivate = false
         ignoresMouseEvents = true
 
-        sourceView.onSessionStarted = { [weak self] in
-            self?.onNativeSessionStarted?()
-            // 严禁在此同步设置 alphaValue = 0.0，否则 CoreDrag 可能立即撤消刚启动的拖拽上下文
-            DispatchQueue.main.async { [weak self] in
-                self?.ignoresMouseEvents = true
-            }
-        }
         sourceView.onSessionEnded = { [weak self] op in
-            self?.ignoresMouseEvents = true
             self?.orderOut(nil)
             self?.onNativeSessionEnded?(op)
         }
         contentView = sourceView
     }
 
-    func prepareForNativeDrag(
+    @discardableResult
+    func startNativeDragDirectly(
         urls: [URL],
-        centeredAtQuartzPoint point: CGPoint,
-        displayGeometry: DisplayGeometry
-    ) {
+        centeredAtAppKitPoint appKitPoint: NSPoint,
+        eventNumber: Int
+    ) -> Bool {
+        guard !urls.isEmpty else { return false }
         let size: CGFloat = 96
-        let quartzRect = CGRect(x: point.x - size * 0.5, y: point.y - size * 0.5, width: size, height: size)
-        let appKitRect = displayGeometry.quartzToAppKitRect(quartzRect)
-        sourceView.pendingURLs = urls
+        let appKitRect = NSRect(
+            x: appKitPoint.x - size * 0.5,
+            y: appKitPoint.y - size * 0.5,
+            width: size,
+            height: size
+        )
         alphaValue = 1.0
-        ignoresMouseEvents = false
+        ignoresMouseEvents = true
         setFrame(appKitRect, display: true)
         orderFrontRegardless()
+
+        guard let syntheticDown = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: size * 0.5, y: size * 0.5),
+            modifierFlags: NSEvent.modifierFlags,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: windowNumber,
+            context: nil,
+            eventNumber: eventNumber,
+            clickCount: 1,
+            pressure: 1.0
+        ) else {
+            orderOut(nil)
+            return false
+        }
+
+        return sourceView.startNativeDrag(urls: urls, with: syntheticDown)
     }
 
     func cancelPreparedDrag() {
-        sourceView.pendingURLs = []
-        ignoresMouseEvents = true
-        alphaValue = 0.0
         orderOut(nil)
     }
 }
 
 @MainActor
 private final class DragRelaySourceView: NSView, NSDraggingSource {
-    var pendingURLs: [URL] = []
-    var onSessionStarted: (() -> Void)?
     var onSessionEnded: ((NSDragOperation) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        // 极微非零透明底色确保 WindowServer 命中测试绝不穿透至下层应用
-        layer?.backgroundColor = NSColor(white: 0.0, alpha: 0.005).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        startNativeDragIfNeeded(with: event)
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        startNativeDragIfNeeded(with: event)
-    }
-
-    private func startNativeDragIfNeeded(with event: NSEvent) {
-        let urls = pendingURLs
-        guard !urls.isEmpty else { return }
-        pendingURLs = []
+    func startNativeDrag(urls: [URL], with event: NSEvent) -> Bool {
+        guard !urls.isEmpty else { return false }
 
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
         var items: [NSDraggingItem] = []
@@ -459,7 +446,15 @@ private final class DragRelaySourceView: NSView, NSDraggingSource {
 
         let session = beginDraggingSession(with: items, event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = false
-        onSessionStarted?()
+        DiagnosticLogger.shared.info("drag.relay", "已直接调用 beginDraggingSession: count=\(items.count) win=\(window?.windowNumber ?? 0)")
+        return true
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        willBeginAt screenPoint: NSPoint
+    ) {
+        DiagnosticLogger.shared.info("drag.relay", "CoreDrag 原生拖拽已启动: point=(\(Int(screenPoint.x)),\(Int(screenPoint.y)))")
     }
 
     func draggingSession(
@@ -474,6 +469,7 @@ private final class DragRelaySourceView: NSView, NSDraggingSource {
         endedAt screenPoint: NSPoint,
         operation: NSDragOperation
     ) {
+        DiagnosticLogger.shared.info("drag.relay", "CoreDrag 原生拖拽结束: point=(\(Int(screenPoint.x)),\(Int(screenPoint.y))) op=\(operation.rawValue)")
         onSessionEnded?(operation)
     }
 }

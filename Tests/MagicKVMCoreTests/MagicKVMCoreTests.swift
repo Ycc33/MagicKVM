@@ -1192,4 +1192,10 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertNotEqual(completedURLs[0].lastPathComponent, "note.txt")
         XCTAssertEqual(try Data(contentsOf: completedURLs[0]), payload)
     }
+
+    func testTCPParametersDisablePeerToPeerAWDLAndUseResponsiveData() {
+        let params = PeerConnection.makeTCPParameters()
+        XCTAssertFalse(params.includePeerToPeer)
+        XCTAssertEqual(params.serviceClass, .responsiveData)
+    }
 }
