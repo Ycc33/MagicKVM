@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import SystemConfiguration
 
 /// 断线自动重连指数退避策略（2s -> 4s -> 8s -> 15s 上限）
 public enum ReconnectBackoff {
@@ -19,7 +20,8 @@ public struct DiscoveredPeer: Identifiable, Equatable, Sendable {
     public let deviceID: String?
     public let platform: PeerPlatform
     public let endpoint: NWEndpoint
-    public let prefersWiredEthernet: Bool
+    public let wiredHost: String?
+    public let wiredPort: UInt16?
 
     public init(
         id: String,
@@ -27,14 +29,16 @@ public struct DiscoveredPeer: Identifiable, Equatable, Sendable {
         deviceID: String?,
         platform: PeerPlatform,
         endpoint: NWEndpoint,
-        prefersWiredEthernet: Bool = false
+        wiredHost: String? = nil,
+        wiredPort: UInt16? = nil
     ) {
         self.id = id
         self.deviceName = deviceName
         self.deviceID = deviceID
         self.platform = platform
         self.endpoint = endpoint
-        self.prefersWiredEthernet = prefersWiredEthernet
+        self.wiredHost = wiredHost
+        self.wiredPort = wiredPort
     }
 }
 
@@ -114,12 +118,12 @@ public final class NetworkManager: @unchecked Sendable {
     }
 
     private enum OutgoingTarget: Sendable, Equatable {
-        case bonjour(deviceID: String?, endpoint: NWEndpoint, name: String, prefersWiredEthernet: Bool)
+        case bonjour(deviceID: String?, endpoint: NWEndpoint, name: String, wiredHost: String?, wiredPort: UInt16?)
         case hostPort(deviceID: String?, host: String, port: UInt16, name: String)
 
         var key: String {
             switch self {
-            case .bonjour(let deviceID, let endpoint, _, _):
+            case .bonjour(let deviceID, let endpoint, _, _, _):
                 if let deviceID, !deviceID.isEmpty {
                     return "dev:\(deviceID)"
                 }
@@ -134,22 +138,28 @@ public final class NetworkManager: @unchecked Sendable {
 
         var deviceID: String? {
             switch self {
-            case .bonjour(let deviceID, _, _, _): return deviceID
+            case .bonjour(let deviceID, _, _, _, _): return deviceID
             case .hostPort(let deviceID, _, _, _): return deviceID
             }
         }
 
         var displayName: String {
             switch self {
-            case .bonjour(_, _, let name, _): return name
+            case .bonjour(_, _, let name, _, _): return name
             case .hostPort(_, _, _, let name): return name
             }
         }
 
         func withDeviceID(_ newID: String, name: String? = nil) -> OutgoingTarget {
             switch self {
-            case .bonjour(_, let endpoint, let oldName, let wired):
-                return .bonjour(deviceID: newID, endpoint: endpoint, name: name ?? oldName, prefersWiredEthernet: wired)
+            case .bonjour(_, let endpoint, let oldName, let wiredHost, let wiredPort):
+                return .bonjour(
+                    deviceID: newID,
+                    endpoint: endpoint,
+                    name: name ?? oldName,
+                    wiredHost: wiredHost,
+                    wiredPort: wiredPort
+                )
             case .hostPort(_, let host, let port, let oldName):
                 return .hostPort(deviceID: newID, host: host, port: port, name: name ?? oldName)
             }
@@ -165,7 +175,7 @@ public final class NetworkManager: @unchecked Sendable {
             switch (self, other) {
             case (.hostPort(_, let h1, let p1, _), .hostPort(_, let h2, let p2, _)):
                 return h1 == h2 && p1 == p2
-            case (.bonjour(_, let e1, _, _), .bonjour(_, let e2, _, _)):
+            case (.bonjour(_, let e1, _, _, _), .bonjour(_, let e2, _, _, _)):
                 return e1 == e2
             default:
                 return false
@@ -299,13 +309,17 @@ public final class NetworkManager: @unchecked Sendable {
                 deviceID: peer.deviceID,
                 endpoint: peer.endpoint,
                 name: peer.deviceName,
-                prefersWiredEthernet: peer.prefersWiredEthernet
+                wiredHost: peer.wiredHost,
+                wiredPort: peer.wiredPort
             )
             self.cancelMatchingReconnectLocked(target: target)
-            let conn = NWConnection(
-                to: peer.endpoint,
-                using: PeerConnection.makeTCPParameters(preferWiredEthernet: peer.prefersWiredEthernet)
+            let endpoint = Self.makeOutgoingEndpoint(
+                bonjourEndpoint: peer.endpoint,
+                wiredHost: peer.wiredHost,
+                wiredPort: peer.wiredPort,
+                allowWiredDirect: true
             )
+            let conn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters())
             self.establishConnection(conn, isOutgoing: true, targetName: peer.deviceName, outgoingTarget: target)
         }
     }
@@ -529,6 +543,124 @@ public final class NetworkManager: @unchecked Sendable {
         }
     }
 
+    /// 枚举本机所有活跃的有线以太网 IPv4 地址与子网掩码（排除 Wi-Fi 与链路本地 169.254.x.x）
+    public static func localWiredIPv4Subnets() -> [(ip: String, ipRaw: UInt32, maskRaw: UInt32)] {
+        let scIfaces = (SCNetworkInterfaceCopyAll() as? [SCNetworkInterface]) ?? []
+        var wiredBSDNames = Set<String>()
+        for iface in scIfaces {
+            let type = SCNetworkInterfaceGetInterfaceType(iface) as String?
+            let bsd = SCNetworkInterfaceGetBSDName(iface) as String?
+            if type == (kSCNetworkInterfaceTypeEthernet as String), let bsd {
+                wiredBSDNames.insert(bsd)
+            }
+        }
+        guard !wiredBSDNames.isEmpty else { return [] }
+
+        var result: [(ip: String, ipRaw: UInt32, maskRaw: UInt32)] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
+            return []
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let interface = current.pointee
+            let flags = Int32(interface.ifa_flags)
+            let name = String(cString: interface.ifa_name)
+            if wiredBSDNames.contains(name),
+               (flags & IFF_UP) != 0,
+               (flags & IFF_RUNNING) != 0,
+               (flags & IFF_LOOPBACK) == 0,
+               let addr = interface.ifa_addr,
+               let mask = interface.ifa_netmask,
+               addr.pointee.sa_family == UInt8(AF_INET),
+               mask.pointee.sa_family == UInt8(AF_INET)
+            {
+                let ipIn = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                let maskIn = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostname)
+                    if !ip.hasPrefix("169.254.") && !result.contains(where: { $0.ip == ip }) {
+                        result.append((
+                            ip: ip,
+                            ipRaw: UInt32(bigEndian: ipIn.s_addr),
+                            maskRaw: UInt32(bigEndian: maskIn.s_addr)
+                        ))
+                    }
+                }
+            }
+            ptr = interface.ifa_next
+        }
+        return result
+    }
+
+    public static func primaryWiredIPv4Address() -> String? {
+        localWiredIPv4Subnets().first?.ip
+    }
+
+    public static func isSameIPv4Subnet(ipA: String, ipB: String, mask: String) -> Bool {
+        var a = in_addr()
+        var b = in_addr()
+        var m = in_addr()
+        guard inet_pton(AF_INET, ipA, &a) == 1,
+              inet_pton(AF_INET, ipB, &b) == 1,
+              inet_pton(AF_INET, mask, &m) == 1
+        else {
+            return false
+        }
+        let aRaw = UInt32(bigEndian: a.s_addr)
+        let bRaw = UInt32(bigEndian: b.s_addr)
+        let mRaw = UInt32(bigEndian: m.s_addr)
+        return (aRaw & mRaw) == (bRaw & mRaw)
+    }
+
+    public static func matchesLocalWiredSubnet(_ remoteIP: String) -> Bool {
+        var remoteAddr = in_addr()
+        guard inet_pton(AF_INET, remoteIP, &remoteAddr) == 1 else {
+            return false
+        }
+        let remoteRaw = UInt32(bigEndian: remoteAddr.s_addr)
+        return localWiredIPv4Subnets().contains { entry in
+            (entry.ipRaw & entry.maskRaw) == (remoteRaw & entry.maskRaw)
+        }
+    }
+
+    private static func makeOutgoingEndpoint(
+        bonjourEndpoint: NWEndpoint,
+        wiredHost: String?,
+        wiredPort: UInt16?,
+        allowWiredDirect: Bool
+    ) -> NWEndpoint {
+        if allowWiredDirect,
+           let host = wiredHost,
+           let port = wiredPort,
+           let nwPort = NWEndpoint.Port(rawValue: port),
+           matchesLocalWiredSubnet(host)
+        {
+            return .hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        }
+        return bonjourEndpoint
+    }
+
+    private func makeListenerService(port: UInt16?) -> NWListener.Service {
+        var txt = NWTXTRecord()
+        txt["deviceID"] = localIdentity.deviceID
+        txt["platform"] = PeerPlatform.macos.rawValue
+        if let wiredIP = Self.primaryWiredIPv4Address() {
+            txt["wiredIP"] = wiredIP
+        }
+        if let port, port > 0 {
+            txt["port"] = "\(port)"
+        }
+        return NWListener.Service(
+            name: localIdentity.deviceName,
+            type: Self.bonjourServiceType,
+            txtRecord: txt
+        )
+    }
+
     /// 枚举本机所有活跃的非回环 IPv4 局域网地址
     public static func localIPv4Addresses() -> [String] {
         var addresses: [String] = []
@@ -572,20 +704,16 @@ public final class NetworkManager: @unchecked Sendable {
         listener?.cancel()
         do {
             let newListener = try NWListener(using: PeerConnection.makeTCPParameters(), on: port)
-            var txt = NWTXTRecord()
-            txt["deviceID"] = localIdentity.deviceID
-            txt["platform"] = PeerPlatform.macos.rawValue
-            newListener.service = NWListener.Service(
-                name: localIdentity.deviceName,
-                type: Self.bonjourServiceType,
-                txtRecord: txt
-            )
+            newListener.service = makeListenerService(port: port == .any ? nil : port.rawValue)
 
             newListener.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
                 case .ready:
                     let actualPort = newListener.port?.rawValue
+                    if port == .any, let actualPort {
+                        newListener.service = self.makeListenerService(port: actualPort)
+                    }
                     DiagnosticLogger.shared.info("net.mgr", "TCP 监听就绪: port=\(actualPort.map(String.init) ?? "nil")")
                     self.delegate?.networkManager(self, didUpdateListeningPort: actualPort)
                 case .failed(let error):
@@ -635,10 +763,20 @@ public final class NetworkManager: @unchecked Sendable {
             for result in results {
                 var peerDeviceID: String?
                 var peerPlatform: PeerPlatform = .macos
+                var wiredHost: String?
+                var wiredPort: UInt16?
                 if case .bonjour(let txt) = result.metadata {
                     peerDeviceID = txt["deviceID"]
                     if let rawPlat = txt["platform"], let parsed = PeerPlatform(rawValue: rawPlat) {
                         peerPlatform = parsed
+                    }
+                    if let rawWired = txt["wiredIP"], !rawWired.isEmpty {
+                        wiredHost = rawWired
+                        if let rawPort = txt["port"], let parsedPort = UInt16(rawPort), parsedPort > 0 {
+                            wiredPort = parsedPort
+                        } else {
+                            wiredPort = NetworkManager.defaultPort
+                        }
                     }
                 }
                 if peerDeviceID == self.localIdentity.deviceID {
@@ -652,14 +790,14 @@ public final class NetworkManager: @unchecked Sendable {
                     name = result.endpoint.debugDescription
                 }
                 let id = peerDeviceID ?? result.endpoint.debugDescription
-                let prefersWired = result.interfaces.contains { $0.type == .wiredEthernet }
                 peers.append(DiscoveredPeer(
                     id: id,
                     deviceName: name,
                     deviceID: peerDeviceID,
                     platform: peerPlatform,
                     endpoint: result.endpoint,
-                    prefersWiredEthernet: prefersWired
+                    wiredHost: wiredHost,
+                    wiredPort: wiredPort
                 ))
             }
             peers.sort { $0.deviceName.localizedCaseInsensitiveCompare($1.deviceName) == .orderedAscending }
@@ -1084,7 +1222,8 @@ public final class NetworkManager: @unchecked Sendable {
                     deviceID: did,
                     endpoint: peer.endpoint,
                     name: peer.deviceName,
-                    prefersWiredEthernet: peer.prefersWiredEthernet
+                    wiredHost: peer.wiredHost,
+                    wiredPort: peer.wiredPort
                 )
             }
             fireReconnectLocked(key: pending.key, resetAttempt: true)
@@ -1104,7 +1243,8 @@ public final class NetworkManager: @unchecked Sendable {
                 deviceID: did,
                 endpoint: discovered.endpoint,
                 name: trusted.deviceName,
-                prefersWiredEthernet: discovered.prefersWiredEthernet
+                wiredHost: discovered.wiredHost,
+                wiredPort: discovered.wiredPort
             )
         } else if let did = resolvedTarget?.deviceID ?? droppedPeerID,
                   let discovered = discoveredByDeviceID[did],
@@ -1113,7 +1253,8 @@ public final class NetworkManager: @unchecked Sendable {
                 deviceID: did,
                 endpoint: discovered.endpoint,
                 name: discovered.deviceName,
-                prefersWiredEthernet: discovered.prefersWiredEthernet
+                wiredHost: discovered.wiredHost,
+                wiredPort: discovered.wiredPort
             )
         }
 
@@ -1165,16 +1306,22 @@ public final class NetworkManager: @unchecked Sendable {
                 deviceID: did,
                 endpoint: discovered.endpoint,
                 name: discovered.deviceName,
-                prefersWiredEthernet: discovered.prefersWiredEthernet
+                wiredHost: discovered.wiredHost,
+                wiredPort: discovered.wiredPort
             )
         }
 
         let nwConn: NWConnection
         switch target {
-        case .bonjour(_, let endpoint, _, let prefersWired):
-            // 首次重连尝试优先锁千兆有线；若连续重连失败（attempt >= 1）自动放宽允许 Wi-Fi 回退
-            let useWiredOnly = prefersWired && currentAttempt == 0
-            nwConn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters(preferWiredEthernet: useWiredOnly))
+        case .bonjour(_, let endpoint, _, let wiredHost, let wiredPort):
+            // 首次重连尝试优先同网段有线 IPv4 直连；连续失败（attempt >= 1）自动回退标准 Bonjour
+            let resolvedEndpoint = Self.makeOutgoingEndpoint(
+                bonjourEndpoint: endpoint,
+                wiredHost: wiredHost,
+                wiredPort: wiredPort,
+                allowWiredDirect: currentAttempt == 0
+            )
+            nwConn = NWConnection(to: resolvedEndpoint, using: PeerConnection.makeTCPParameters())
         case .hostPort(_, let host, let port, _):
             guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)

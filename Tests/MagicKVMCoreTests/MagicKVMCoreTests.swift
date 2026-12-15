@@ -1198,10 +1198,11 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertFalse(params.includePeerToPeer)
         XCTAssertEqual(params.serviceClass, .responsiveData)
         XCTAssertEqual(params.requiredInterfaceType, .other)
+    }
 
-        let wiredParams = PeerConnection.makeTCPParameters(preferWiredEthernet: true)
-        XCTAssertFalse(wiredParams.includePeerToPeer)
-        XCTAssertEqual(wiredParams.serviceClass, .responsiveData)
-        XCTAssertEqual(wiredParams.requiredInterfaceType, .wiredEthernet)
+    func testWiredSubnetMatching() {
+        XCTAssertTrue(NetworkManager.isSameIPv4Subnet(ipA: "192.168.2.26", ipB: "192.168.2.21", mask: "255.255.255.0"))
+        XCTAssertFalse(NetworkManager.isSameIPv4Subnet(ipA: "192.168.5.34", ipB: "192.168.2.21", mask: "255.255.255.0"))
+        XCTAssertFalse(NetworkManager.isSameIPv4Subnet(ipA: "invalid", ipB: "192.168.2.21", mask: "255.255.255.0"))
     }
 }

@@ -46,7 +46,7 @@ public final class PeerConnection: @unchecked Sendable {
         self.trustedStore = trustedStore
     }
 
-    public static func makeTCPParameters(preferWiredEthernet: Bool = false) -> NWParameters {
+    public static func makeTCPParameters() -> NWParameters {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
         tcpOptions.enableKeepalive = true
@@ -56,9 +56,6 @@ public final class PeerConnection: @unchecked Sendable {
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = false
         params.serviceClass = .responsiveData
-        if preferWiredEthernet {
-            params.requiredInterfaceType = .wiredEthernet
-        }
         return params
     }
 
@@ -156,6 +153,9 @@ public final class PeerConnection: @unchecked Sendable {
             } catch {
                 closeInternal(notifyClosed: false, errorMessage: "生成握手信息失败: \(error.localizedDescription)")
             }
+
+        case .waiting(let error):
+            DiagnosticLogger.shared.warn("net.peer", "连接等待中(outgoing=\(isOutgoing)): \(error.localizedDescription)")
 
         case .failed(let error):
             closeInternal(notifyClosed: false, errorMessage: "连接失败: \(error.localizedDescription)")
