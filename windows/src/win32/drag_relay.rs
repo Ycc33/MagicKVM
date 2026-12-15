@@ -8,12 +8,13 @@ use std::thread;
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GlobalFree, HGLOBAL, HWND,
-    LPARAM, LRESULT, POINT, S_FALSE, S_OK, WPARAM,
+    LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, PS_SOLID,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID,
     TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::{FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
@@ -22,15 +23,16 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::System::Ole::{
     DoDragDrop, OleInitialize, OleUninitialize, CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_PAINT,
-    WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, GetWindowLongW, PostThreadMessageW, RegisterClassW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
+    TranslateMessage, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const DRAGDROP_S_DROP: HRESULT = 0x0004_0100;
@@ -42,9 +44,11 @@ const MK_LBUTTON: u32 = 0x0001;
 const DVASPECT_CONTENT: u32 = 1;
 const DATADIR_GET: u32 = 1;
 
+const SHELF_WIDTH: i32 = 276;
+const SHELF_HEIGHT: i32 = 66;
+
 const WM_APP_RELAY_UPDATE_HUD: u32 = WM_APP + 81;
-const WM_APP_RELAY_HIDE_HUD: u32 = WM_APP + 82;
-const WM_APP_RELAY_START_TRIGGER: u32 = WM_APP + 83;
+const WM_APP_RELAY_SHOW_READY: u32 = WM_APP + 83;
 const WM_APP_RELAY_CANCEL: u32 = WM_APP + 84;
 
 const IID_IUNKNOWN: GUID = GUID {
@@ -494,9 +498,8 @@ unsafe extern "system" fn ds_give_feedback(_this: *mut RelayDropSource, _dw_effe
 // MARK: - STA DragRelayManager
 
 pub trait DragRelayObserver: Send + Sync {
-    fn on_request_left_down_trigger(&self, is_local_physical_hold: bool, x: i32, y: i32);
-    fn on_request_cancel_ole_drag(&self);
-    fn on_fallback_to_clipboard(&self, paths: Vec<PathBuf>);
+    fn on_files_ready_for_clipboard(&self, paths: Vec<PathBuf>);
+    fn on_shelf_drag_started(&self);
     fn on_native_drag_ended(&self, paths: Vec<PathBuf>);
 }
 
@@ -509,22 +512,26 @@ enum RelayPhase {
         total_bytes: u64,
         completed_bytes: u64,
         is_local_physical_hold: bool,
-        released_early: bool,
     },
-    ReadyAwaitingTrigger {
+    Ready {
         batch_id: String,
         paths: Vec<PathBuf>,
-        is_local_physical_hold: bool,
+        title: String,
+        total_bytes: u64,
     },
-    DraggingNative,
 }
 
 struct RelayInner {
     phase: RelayPhase,
     cursor_x: i32,
     cursor_y: i32,
-    hud_text: String,
+    title_text: String,
+    subtitle_text: String,
+    progress_fraction: f64,
+    is_ready: bool,
+    item_count: usize,
     sta_tid: u32,
+    drag_down_pos: Option<(i32, i32)>,
 }
 
 pub struct DragRelayManager {
@@ -540,8 +547,13 @@ impl DragRelayManager {
             phase: RelayPhase::Idle,
             cursor_x: 0,
             cursor_y: 0,
-            hud_text: String::new(),
+            title_text: String::new(),
+            subtitle_text: String::new(),
+            progress_fraction: 0.0,
+            is_ready: false,
+            item_count: 0,
             sta_tid: 0,
+            drag_down_pos: None,
         }));
         let mgr = Arc::new(Self {
             inner: Arc::clone(&inner),
@@ -570,18 +582,13 @@ impl DragRelayManager {
 
     pub fn is_waiting_local_physical_release(&self) -> bool {
         let st = self.inner.lock().unwrap();
-        match &st.phase {
+        matches!(
+            st.phase,
             RelayPhase::Receiving {
-                is_local_physical_hold,
-                released_early,
+                is_local_physical_hold: true,
                 ..
-            } => *is_local_physical_hold && !*released_early,
-            RelayPhase::ReadyAwaitingTrigger {
-                is_local_physical_hold,
-                ..
-            } => *is_local_physical_hold,
-            _ => false,
-        }
+            }
+        )
     }
 
     pub fn begin_receiving(
@@ -594,20 +601,24 @@ impl DragRelayManager {
         is_local_physical_hold: bool,
     ) {
         let title = format_title(top_level_names);
-        let hud_text = format_hud_text(&title, 0, total_bytes);
+        let subtitle = format_receiving_subtitle(0, total_bytes);
         let tid = {
             let mut st = self.inner.lock().unwrap();
             st.phase = RelayPhase::Receiving {
                 batch_id,
-                title,
+                title: title.clone(),
                 total_bytes,
                 completed_bytes: 0,
                 is_local_physical_hold,
-                released_early: false,
             };
             st.cursor_x = x;
             st.cursor_y = y;
-            st.hud_text = hud_text;
+            st.title_text = title;
+            st.subtitle_text = subtitle;
+            st.progress_fraction = 0.0;
+            st.is_ready = false;
+            st.item_count = top_level_names.len();
+            st.drag_down_pos = None;
             st.sta_tid
         };
         if tid != 0 {
@@ -623,14 +634,7 @@ impl DragRelayManager {
             let moved = (x - st.cursor_x).abs() >= 2 || (y - st.cursor_y).abs() >= 2;
             st.cursor_x = x;
             st.cursor_y = y;
-            let show = moved
-                && matches!(
-                    st.phase,
-                    RelayPhase::Receiving {
-                        released_early: false,
-                        ..
-                    }
-                );
+            let show = moved && matches!(st.phase, RelayPhase::Receiving { .. });
             (st.sta_tid, show)
         };
         if should_update && tid != 0 && !self.hud_update_pending.swap(true, Ordering::AcqRel) {
@@ -646,10 +650,8 @@ impl DragRelayManager {
             let tid = st.sta_tid;
             if let RelayPhase::Receiving {
                 batch_id: ref cur_id,
-                ref title,
                 total_bytes: ref mut tot,
                 completed_bytes: ref mut comp,
-                released_early,
                 ..
             } = st.phase
             {
@@ -658,10 +660,15 @@ impl DragRelayManager {
                         *tot = total_bytes;
                     }
                     *comp = completed_bytes;
-                    let text = format_hud_text(title, *comp, *tot);
-                    let show = !released_early;
-                    st.hud_text = text;
-                    (tid, show)
+                    let frac = if *tot > 0 {
+                        (*comp as f64 / *tot as f64).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let subtitle = format_receiving_subtitle(*comp, *tot);
+                    st.subtitle_text = subtitle;
+                    st.progress_fraction = frac;
+                    (tid, true)
                 } else {
                     (tid, false)
                 }
@@ -677,73 +684,91 @@ impl DragRelayManager {
     }
 
     pub fn complete_transfer(&self, batch_id: &str, paths: Vec<PathBuf>) {
-        enum Action {
-            None,
-            Fallback(Vec<PathBuf>, u32),
-            Trigger(u32),
-        }
-
-        let act = {
+        let (tid, ready_paths) = {
             let mut st = self.inner.lock().unwrap();
             let tid = st.sta_tid;
             match &st.phase {
                 RelayPhase::Receiving {
                     batch_id: cur_id,
-                    is_local_physical_hold,
-                    released_early,
+                    title,
+                    total_bytes,
                     ..
                 } if cur_id == batch_id => {
                     if paths.is_empty() {
                         st.phase = RelayPhase::Idle;
-                        Action::None
-                    } else if *released_early {
-                        st.phase = RelayPhase::Idle;
-                        Action::Fallback(paths, tid)
+                        st.is_ready = false;
+                        (tid, None)
                     } else {
-                        let is_local = *is_local_physical_hold;
-                        st.phase = RelayPhase::ReadyAwaitingTrigger {
-                            batch_id: batch_id.to_string(),
-                            paths,
-                            is_local_physical_hold: is_local,
+                        let actual_bytes: u64 = paths
+                            .iter()
+                            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                            .sum();
+                        let display_bytes = if actual_bytes > 0 { actual_bytes } else { *total_bytes };
+                        let final_title = if paths.len() == 1 {
+                            paths[0]
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| title.clone())
+                        } else {
+                            title.clone()
                         };
-                        Action::Trigger(tid)
+                        let count = paths.len();
+                        let subtitle = format!("{} · 拖走使用 · Ctrl+V", format_byte_size(display_bytes));
+                        st.phase = RelayPhase::Ready {
+                            batch_id: batch_id.to_string(),
+                            paths: paths.clone(),
+                            title: final_title.clone(),
+                            total_bytes: display_bytes,
+                        };
+                        st.title_text = final_title;
+                        st.subtitle_text = subtitle;
+                        st.progress_fraction = 1.0;
+                        st.is_ready = true;
+                        st.item_count = count;
+                        st.drag_down_pos = None;
+                        (tid, Some(paths))
                     }
                 }
-                _ => Action::None,
+                _ => (tid, None),
             }
         };
 
-        match act {
-            Action::None => {}
-            Action::Fallback(p, tid) => {
-                if tid != 0 {
-                    unsafe {
-                        let _ = PostThreadMessageW(tid, WM_APP_RELAY_HIDE_HUD, 0, 0);
-                    }
+        if let Some(p) = ready_paths {
+            self.observer.on_files_ready_for_clipboard(p);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_APP_RELAY_SHOW_READY, 0, 0);
                 }
-                self.observer.on_fallback_to_clipboard(p);
             }
-            Action::Trigger(tid) => {
-                if tid != 0 {
-                    unsafe {
-                        let _ = PostThreadMessageW(tid, WM_APP_RELAY_HIDE_HUD, 0, 0);
-                        let _ = PostThreadMessageW(tid, WM_APP_RELAY_START_TRIGGER, 0, 0);
-                    }
-                }
+        } else if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_RELAY_CANCEL, 0, 0);
             }
         }
     }
 
     pub fn fail_transfer(&self, batch_id: &str) {
+        self.cancel(Some(batch_id));
+    }
+
+    pub fn handle_button_released(&self) {
+        let mut st = self.inner.lock().unwrap();
+        if let RelayPhase::Receiving {
+            is_local_physical_hold,
+            ..
+        } = &mut st.phase
+        {
+            *is_local_physical_hold = false;
+        }
+    }
+
+    pub fn cancel_if_receiving(&self) {
         let tid = {
             let mut st = self.inner.lock().unwrap();
-            let matches = match &st.phase {
-                RelayPhase::Receiving { batch_id: cur, .. }
-                | RelayPhase::ReadyAwaitingTrigger { batch_id: cur, .. } => cur == batch_id,
-                _ => false,
-            };
-            if matches {
+            if matches!(st.phase, RelayPhase::Receiving { .. }) {
                 st.phase = RelayPhase::Idle;
+                st.is_ready = false;
                 st.sta_tid
             } else {
                 0
@@ -756,72 +781,28 @@ impl DragRelayManager {
         }
     }
 
-    pub fn handle_button_released(&self) {
-        enum Action {
-            None,
-            HideHud(u32),
-            Fallback(Vec<PathBuf>, u32),
-        }
-        let act = {
-            let mut st = self.inner.lock().unwrap();
-            let tid = st.sta_tid;
-            match &mut st.phase {
-                RelayPhase::Receiving { released_early, .. } if !*released_early => {
-                    *released_early = true;
-                    Action::HideHud(tid)
-                }
-                RelayPhase::ReadyAwaitingTrigger { paths, .. } => {
-                    let out = std::mem::take(paths);
-                    st.phase = RelayPhase::Idle;
-                    Action::Fallback(out, tid)
-                }
-                _ => Action::None,
-            }
-        };
-        match act {
-            Action::None => {}
-            Action::HideHud(tid) => {
-                if tid != 0 {
-                    unsafe {
-                        let _ = PostThreadMessageW(tid, WM_APP_RELAY_HIDE_HUD, 0, 0);
-                    }
-                }
-            }
-            Action::Fallback(p, tid) => {
-                if tid != 0 {
-                    unsafe {
-                        let _ = PostThreadMessageW(tid, WM_APP_RELAY_CANCEL, 0, 0);
-                    }
-                }
-                self.observer.on_fallback_to_clipboard(p);
-            }
-        }
-    }
-
     pub fn cancel(&self, batch_id: Option<&str>) {
-        let (tid, was_dragging) = {
+        let tid = {
             let mut st = self.inner.lock().unwrap();
             if let Some(target_id) = batch_id {
                 let matches = match &st.phase {
                     RelayPhase::Receiving { batch_id: cur, .. }
-                    | RelayPhase::ReadyAwaitingTrigger { batch_id: cur, .. } => cur == target_id,
+                    | RelayPhase::Ready { batch_id: cur, .. } => cur == target_id,
                     _ => false,
                 };
                 if !matches {
                     return;
                 }
             }
-            let dragging = matches!(st.phase, RelayPhase::DraggingNative);
             st.phase = RelayPhase::Idle;
-            (st.sta_tid, dragging)
+            st.is_ready = false;
+            st.drag_down_pos = None;
+            st.sta_tid
         };
         if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_APP_RELAY_CANCEL, 0, 0);
             }
-        }
-        if was_dragging {
-            self.observer.on_request_cancel_ole_drag();
         }
     }
 
@@ -832,98 +813,59 @@ impl DragRelayManager {
             self.inner.lock().unwrap().sta_tid = tid;
 
             let hmod = GetModuleHandleW(std::ptr::null());
-            let hud_hwnd = create_hud_window(hmod, Arc::clone(&self.inner));
-            let trig_hwnd = create_trigger_window(hmod, Arc::clone(&self));
+            let shelf_hwnd = create_shelf_window(hmod, Arc::clone(&self));
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 match msg.message {
                     WM_APP_RELAY_UPDATE_HUD => {
                         self.hud_update_pending.store(false, Ordering::Release);
-                        if !hud_hwnd.is_null() {
+                        if !shelf_hwnd.is_null() {
                             let (cx, cy) = {
                                 let st = self.inner.lock().unwrap();
                                 (st.cursor_x, st.cursor_y)
                             };
+                            set_shelf_transparent(shelf_hwnd, true);
+                            let (px, py) = clamp_shelf_pos(cx + 18, cy + 18);
                             let _ = SetWindowPos(
-                                hud_hwnd,
+                                shelf_hwnd,
                                 HWND_TOPMOST,
-                                cx + 18,
-                                cy + 18,
-                                240,
-                                34,
+                                px,
+                                py,
+                                SHELF_WIDTH,
+                                SHELF_HEIGHT,
                                 SWP_NOACTIVATE,
                             );
-                            let _ = InvalidateRect(hud_hwnd, std::ptr::null(), 1);
-                            let _ = ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
+                            let _ = InvalidateRect(shelf_hwnd, std::ptr::null(), 1);
+                            let _ = ShowWindow(shelf_hwnd, SW_SHOWNOACTIVATE);
                         }
                         continue;
                     }
-                    WM_APP_RELAY_HIDE_HUD => {
-                        if !hud_hwnd.is_null() {
-                            let _ = ShowWindow(hud_hwnd, SW_HIDE);
-                        }
-                        continue;
-                    }
-                    WM_APP_RELAY_START_TRIGGER => {
-                        if !trig_hwnd.is_null() {
-                            let trigger_info = {
+                    WM_APP_RELAY_SHOW_READY => {
+                        if !shelf_hwnd.is_null() {
+                            let (cx, cy) = {
                                 let st = self.inner.lock().unwrap();
-                                if let RelayPhase::ReadyAwaitingTrigger {
-                                    is_local_physical_hold,
-                                    ..
-                                } = st.phase
-                                {
-                                    Some((is_local_physical_hold, st.cursor_x, st.cursor_y))
-                                } else {
-                                    None
-                                }
+                                (st.cursor_x, st.cursor_y)
                             };
-                            if let Some((is_local, cx, cy)) = trigger_info {
-                                if is_local {
-                                    let left_held = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
-                                    if left_held {
-                                        self.execute_ole_drag_on_sta(trig_hwnd);
-                                    } else {
-                                        let fallback_paths = {
-                                            let mut st = self.inner.lock().unwrap();
-                                            let taken = match &mut st.phase {
-                                                RelayPhase::ReadyAwaitingTrigger { paths, .. } => {
-                                                    std::mem::take(paths)
-                                                }
-                                                _ => Vec::new(),
-                                            };
-                                            st.phase = RelayPhase::Idle;
-                                            taken
-                                        };
-                                        if !fallback_paths.is_empty() {
-                                            self.observer.on_fallback_to_clipboard(fallback_paths);
-                                        }
-                                    }
-                                } else {
-                                    let mut pt = POINT { x: cx, y: cy };
-                                    let _ = GetCursorPos(&mut pt);
-                                    let _ = SetWindowPos(
-                                        trig_hwnd,
-                                        HWND_TOPMOST,
-                                        pt.x - 48,
-                                        pt.y - 48,
-                                        96,
-                                        96,
-                                        SWP_SHOWWINDOW,
-                                    );
-                                    self.observer.on_request_left_down_trigger(false, pt.x, pt.y);
-                                }
-                            }
+                            set_shelf_transparent(shelf_hwnd, false);
+                            let (px, py) = clamp_shelf_pos(cx + 14, cy + 14);
+                            let _ = SetWindowPos(
+                                shelf_hwnd,
+                                HWND_TOPMOST,
+                                px,
+                                py,
+                                SHELF_WIDTH,
+                                SHELF_HEIGHT,
+                                SWP_NOACTIVATE,
+                            );
+                            let _ = InvalidateRect(shelf_hwnd, std::ptr::null(), 1);
+                            let _ = ShowWindow(shelf_hwnd, SW_SHOWNOACTIVATE);
                         }
                         continue;
                     }
                     WM_APP_RELAY_CANCEL => {
-                        if !hud_hwnd.is_null() {
-                            let _ = ShowWindow(hud_hwnd, SW_HIDE);
-                        }
-                        if !trig_hwnd.is_null() {
-                            let _ = ShowWindow(trig_hwnd, SW_HIDE);
+                        if !shelf_hwnd.is_null() {
+                            let _ = ShowWindow(shelf_hwnd, SW_HIDE);
                         }
                         continue;
                     }
@@ -937,24 +879,18 @@ impl DragRelayManager {
         }
     }
 
-    fn execute_ole_drag_on_sta(&self, trigger_hwnd: HWND) {
-        unsafe {
-            let _ = ShowWindow(trigger_hwnd, SW_HIDE);
-        }
+    fn execute_shelf_ole_drag(&self, shelf_hwnd: HWND) {
         let paths = {
-            let mut st = self.inner.lock().unwrap();
-            match &mut st.phase {
-                RelayPhase::ReadyAwaitingTrigger { paths, .. } => {
-                    let taken = std::mem::take(paths);
-                    st.phase = RelayPhase::DraggingNative;
-                    taken
-                }
+            let st = self.inner.lock().unwrap();
+            match &st.phase {
+                RelayPhase::Ready { paths, .. } => paths.clone(),
                 _ => Vec::new(),
             }
         };
         if paths.is_empty() {
             return;
         }
+        self.observer.on_shelf_drag_started();
 
         unsafe {
             let data_obj = Box::into_raw(Box::new(FileDataObject {
@@ -976,29 +912,72 @@ impl DragRelayManager {
             );
             crate::diagnostics::info(
                 "drag.relay",
-                &format!("Windows 原生 DoDragDrop 结束: hr=0x{hr:08X} effect={effect} count={}", paths.len()),
+                &format!(
+                    "Windows 随手浮卡 DoDragDrop 结束: hr=0x{hr:08X} effect={effect} count={}",
+                    paths.len()
+                ),
             );
 
             do_release(data_obj);
             ds_release(drop_src);
 
-            {
-                let mut st = self.inner.lock().unwrap();
-                st.phase = RelayPhase::Idle;
-            }
-            if hr == DRAGDROP_S_DROP {
+            if hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE {
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.phase = RelayPhase::Idle;
+                    st.is_ready = false;
+                }
+                let _ = ShowWindow(shelf_hwnd, SW_HIDE);
                 self.observer.on_native_drag_ended(paths);
             }
         }
     }
 }
 
-unsafe fn create_hud_window(
+unsafe fn set_shelf_transparent(hwnd: HWND, transparent: bool) {
+    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let next = if transparent {
+        cur | WS_EX_TRANSPARENT
+    } else {
+        cur & !WS_EX_TRANSPARENT
+    };
+    if next != cur {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+unsafe fn clamp_shelf_pos(x: i32, y: i32) -> (i32, i32) {
+    let pt = POINT { x, y };
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+        let wa: RECT = mi.rcWork;
+        let margin = 16;
+        let min_x = wa.left + margin;
+        let max_x = (wa.right - SHELF_WIDTH - margin).max(min_x);
+        let min_y = wa.top + margin;
+        let max_y = (wa.bottom - SHELF_HEIGHT - margin).max(min_y);
+        return (x.clamp(min_x, max_x), y.clamp(min_y, max_y));
+    }
+    (x, y)
+}
+
+unsafe fn create_shelf_window(
     hmod: windows_sys::Win32::Foundation::HMODULE,
-    inner: Arc<Mutex<RelayInner>>,
+    mgr: Arc<DragRelayManager>,
 ) -> HWND {
-    let cls_name: Vec<u16> = "MagicKVMDragRelayHudWnd\0".encode_utf16().collect();
-    let ptr = Arc::into_raw(inner) as isize;
+    let cls_name: Vec<u16> = "MagicKVMDragRelayShelfWnd\0".encode_utf16().collect();
+    let ptr = Arc::into_raw(mgr) as isize;
 
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
@@ -1006,72 +985,167 @@ unsafe fn create_hud_window(
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_PAINT {
-            let user_ptr = GetWindowLongPtrW(hwnd, -21) as *const Mutex<RelayInner>;
-            let text = if !user_ptr.is_null() {
-                (&*user_ptr).lock().unwrap().hud_text.clone()
-            } else {
-                String::new()
-            };
+        let user_ptr = GetWindowLongPtrW(hwnd, -21) as *const DragRelayManager;
+        match msg {
+            WM_LBUTTONDOWN if !user_ptr.is_null() => {
+                let mgr = &*user_ptr;
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                if x >= SHELF_WIDTH - 30 && y <= 30 {
+                    mgr.cancel(None);
+                    return 0;
+                }
+                let is_ready = {
+                    let mut st = mgr.inner.lock().unwrap();
+                    if st.is_ready {
+                        st.drag_down_pos = Some((x, y));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_ready {
+                    SetCapture(hwnd);
+                }
+                return 0;
+            }
+            WM_MOUSEMOVE if !user_ptr.is_null() => {
+                let mgr = &*user_ptr;
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                let should_drag = {
+                    let mut st = mgr.inner.lock().unwrap();
+                    if let Some((ox, oy)) = st.drag_down_pos {
+                        if ((x - ox).abs() >= 4 || (y - oy).abs() >= 4) && st.is_ready {
+                            st.drag_down_pos = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_drag {
+                    let _ = ReleaseCapture();
+                    mgr.execute_shelf_ole_drag(hwnd);
+                }
+                return 0;
+            }
+            WM_LBUTTONUP if !user_ptr.is_null() => {
+                let mgr = &*user_ptr;
+                mgr.inner.lock().unwrap().drag_down_pos = None;
+                let _ = ReleaseCapture();
+                return 0;
+            }
+            WM_PAINT => {
+                let (title, subtitle, frac, is_ready, count) = if !user_ptr.is_null() {
+                    let st = (&*user_ptr).inner.lock().unwrap();
+                    (
+                        st.title_text.clone(),
+                        st.subtitle_text.clone(),
+                        st.progress_fraction,
+                        st.is_ready,
+                        st.item_count,
+                    )
+                } else {
+                    (String::new(), String::new(), 0.0, false, 0)
+                };
 
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = std::mem::zeroed();
-            let _ = GetClientRect(hwnd, &mut rc);
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = std::mem::zeroed();
+                let _ = GetClientRect(hwnd, &mut rc);
 
-            let bg_brush = CreateSolidBrush(0x002B_1F_1A);
-            let _ = FillRect(hdc, &rc, bg_brush);
-            let _ = DeleteObject(bg_brush as _);
+                let bg_brush = CreateSolidBrush(0x0026_1E_1A);
+                let _ = FillRect(hdc, &rc, bg_brush);
+                let _ = DeleteObject(bg_brush as _);
 
-            let pen = CreatePen(PS_SOLID as i32, 1, 0x00FF_B8_60);
-            let old_pen = SelectObject(hdc, pen as _);
-            let inner_brush = CreateSolidBrush(0x002B_1F_1A);
-            let old_brush = SelectObject(hdc, inner_brush as _);
-            let _ = RoundRect(hdc, 1, 1, rc.right - 1, rc.bottom - 1, 14, 14);
-            SelectObject(hdc, old_brush);
-            SelectObject(hdc, old_pen);
-            let _ = DeleteObject(pen as _);
-            let _ = DeleteObject(inner_brush as _);
+                let pen = CreatePen(PS_SOLID as i32, 1, 0x00D8_96_48);
+                let old_pen = SelectObject(hdc, pen as _);
+                let inner_brush = CreateSolidBrush(0x0026_1E_1A);
+                let old_brush = SelectObject(hdc, inner_brush as _);
+                let _ = RoundRect(hdc, 1, 1, rc.right - 1, rc.bottom - 1, 14, 14);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(pen as _);
+                let _ = DeleteObject(inner_brush as _);
 
-            let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-            let font = CreateFontW(
-                -13,
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                font_name.as_ptr(),
-            );
-            let old_font = SelectObject(hdc, font as _);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, 0x00FF_FF_FF);
+                // 左侧文件徽章
+                let badge_brush = CreateSolidBrush(if is_ready { 0x00D8_88_2E } else { 0x0048_3A_32 });
+                let badge_pen = CreatePen(PS_SOLID as i32, 1, 0x00E6_A2_54);
+                let old_bp = SelectObject(hdc, badge_pen as _);
+                let old_bb = SelectObject(hdc, badge_brush as _);
+                let _ = RoundRect(hdc, 12, 14, 48, 50, 10, 10);
+                SelectObject(hdc, old_bb);
+                SelectObject(hdc, old_bp);
+                let _ = DeleteObject(badge_brush as _);
+                let _ = DeleteObject(badge_pen as _);
 
-            let mut wtext: Vec<u16> = text.encode_utf16().collect();
-            let mut text_rc = windows_sys::Win32::Foundation::RECT {
-                left: 12,
-                top: 0,
-                right: rc.right - 12,
-                bottom: rc.bottom,
-            };
-            DrawTextW(
-                hdc,
-                wtext.as_mut_ptr(),
-                wtext.len() as i32,
-                &mut text_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(hdc, old_font);
-            let _ = DeleteObject(font as _);
-            EndPaint(hwnd, &ps);
-            return 0;
+                let font_name: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+                let badge_font = CreateFontW(
+                    -12, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY as u32, 0, font_name.as_ptr(),
+                );
+                let old_f0 = SelectObject(hdc, badge_font as _);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, 0x00FF_FF_FF);
+                let mut badge_label: Vec<u16> = if count > 1 {
+                    format!("{count}").encode_utf16().collect()
+                } else {
+                    "FILE".encode_utf16().collect()
+                };
+                let mut badge_rc = RECT { left: 12, top: 14, right: 48, bottom: 50 };
+                DrawTextW(hdc, badge_label.as_mut_ptr(), badge_label.len() as i32, &mut badge_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(hdc, old_f0);
+                let _ = DeleteObject(badge_font as _);
+
+                // 标题与副标题
+                let title_font = CreateFontW(
+                    -13, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY as u32, 0, font_name.as_ptr(),
+                );
+                let old_f1 = SelectObject(hdc, title_font as _);
+                SetTextColor(hdc, 0x00FF_FF_FF);
+                let mut wtitle: Vec<u16> = title.encode_utf16().collect();
+                let mut title_rc = RECT { left: 58, top: 12, right: rc.right - 34, bottom: 32 };
+                DrawTextW(hdc, wtitle.as_mut_ptr(), wtitle.len() as i32, &mut title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(hdc, old_f1);
+                let _ = DeleteObject(title_font as _);
+
+                let sub_font = CreateFontW(
+                    -11, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY as u32, 0, font_name.as_ptr(),
+                );
+                let old_f2 = SelectObject(hdc, sub_font as _);
+                SetTextColor(hdc, 0x00C8_B8_B0);
+                let mut wsub: Vec<u16> = subtitle.encode_utf16().collect();
+                let mut sub_rc = RECT { left: 58, top: 34, right: rc.right - 14, bottom: 52 };
+                DrawTextW(hdc, wsub.as_mut_ptr(), wsub.len() as i32, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                if is_ready {
+                    SetTextColor(hdc, 0x00B8_A8_A0);
+                    let mut xtext: Vec<u16> = "×".encode_utf16().collect();
+                    let mut x_rc = RECT { left: rc.right - 28, top: 6, right: rc.right - 6, bottom: 26 };
+                    DrawTextW(hdc, xtext.as_mut_ptr(), xtext.len() as i32, &mut x_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                } else {
+                    let bar_track = RECT { left: 12, top: rc.bottom - 8, right: rc.right - 12, bottom: rc.bottom - 5 };
+                    let track_brush = CreateSolidBrush(0x0044_36_2E);
+                    let _ = FillRect(hdc, &bar_track, track_brush);
+                    let _ = DeleteObject(track_brush as _);
+
+                    let fill_w = (((rc.right - 24) as f64) * frac.clamp(0.0, 1.0)).round() as i32;
+                    if fill_w > 0 {
+                        let bar_fill = RECT { left: 12, top: rc.bottom - 8, right: 12 + fill_w, bottom: rc.bottom - 5 };
+                        let fill_brush = CreateSolidBrush(0x00FF_98_38);
+                        let _ = FillRect(hdc, &bar_fill, fill_brush);
+                        let _ = DeleteObject(fill_brush as _);
+                    }
+                }
+                SelectObject(hdc, old_f2);
+                let _ = DeleteObject(sub_font as _);
+
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -1097,8 +1171,8 @@ unsafe fn create_hud_window(
         WS_POPUP,
         0,
         0,
-        240,
-        34,
+        SHELF_WIDTH,
+        SHELF_HEIGHT,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hmod,
@@ -1106,67 +1180,7 @@ unsafe fn create_hud_window(
     );
     if !hwnd.is_null() {
         SetWindowLongPtrW(hwnd, -21, ptr);
-        let _ = SetLayeredWindowAttributes(hwnd, 0, 235, LWA_ALPHA);
-    } else {
-        drop(Arc::from_raw(ptr as *const Mutex<RelayInner>));
-    }
-    hwnd
-}
-
-unsafe fn create_trigger_window(
-    hmod: windows_sys::Win32::Foundation::HMODULE,
-    mgr: Arc<DragRelayManager>,
-) -> HWND {
-    let cls_name: Vec<u16> = "MagicKVMDragSourceTriggerWnd\0".encode_utf16().collect();
-    let ptr = Arc::into_raw(mgr) as isize;
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_LBUTTONDOWN {
-            let user_ptr = GetWindowLongPtrW(hwnd, -21) as *const DragRelayManager;
-            if !user_ptr.is_null() {
-                (&*user_ptr).execute_ole_drag_on_sta(hwnd);
-            }
-            return 0;
-        }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
-
-    let wc = WNDCLASSW {
-        style: 0,
-        lpfnWndProc: Some(wnd_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: hmod,
-        hIcon: std::ptr::null_mut(),
-        hCursor: std::ptr::null_mut(),
-        hbrBackground: std::ptr::null_mut(),
-        lpszMenuName: std::ptr::null(),
-        lpszClassName: cls_name.as_ptr(),
-    };
-    RegisterClassW(&wc);
-
-    let hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-        cls_name.as_ptr(),
-        cls_name.as_ptr(),
-        WS_POPUP,
-        0,
-        0,
-        96,
-        96,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        hmod,
-        std::ptr::null(),
-    );
-    if !hwnd.is_null() {
-        SetWindowLongPtrW(hwnd, -21, ptr);
-        let _ = SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(hwnd, 0, 240, LWA_ALPHA);
     } else {
         drop(Arc::from_raw(ptr as *const DragRelayManager));
     }
@@ -1184,11 +1198,23 @@ fn format_title(names: &[String]) -> String {
     }
 }
 
-fn format_hud_text(title: &str, completed: u64, total: u64) -> String {
+fn format_receiving_subtitle(completed: u64, total: u64) -> String {
     if total > 0 {
         let pct = ((completed as f64 / total as f64) * 100.0).clamp(0.0, 100.0).round() as u32;
-        format!("接力传输: {title} · {pct}%")
+        format!("正在接收 · {pct}%")
     } else {
-        format!("正在接收: {title}…")
+        "正在接收文件…".to_string()
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }

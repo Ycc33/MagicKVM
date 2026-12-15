@@ -48,7 +48,6 @@ public final class InputInjector: @unchecked Sendable {
     private var _isReceivingRemoteControl: Bool = false
     private var _isScreenshotOverlayActive: Bool = false
     private var _isDragRelayReceiving: Bool = false
-    private var _isDragRelayNativeActive: Bool = false
     private var _isSeamlessDragRelayEnabled: Bool = true
     private var _seamlessRelayExitMask: UInt8 = 0
     private var _remoteDragHasFiles: Bool = false
@@ -175,7 +174,6 @@ public final class InputInjector: @unchecked Sendable {
         )
         stateLock.withLock {
             _isReceivingRemoteControl = true
-            _isDragRelayNativeActive = false
             _latestCursorPoint = entryStart
         }
 
@@ -235,7 +233,6 @@ public final class InputInjector: @unchecked Sendable {
             let prev = _isReceivingRemoteControl
             _isReceivingRemoteControl = false
             _isDragRelayReceiving = false
-            _isDragRelayNativeActive = false
             _remoteDragHasFiles = false
             return prev
         }
@@ -358,11 +355,10 @@ public final class InputInjector: @unchecked Sendable {
 
     private func applyMouseMoveOnQueue(dx: Double, dy: Double) {
         let candidate = CGPoint(x: cursorPoint.x + dx, y: cursorPoint.y + dy)
-        let (snipActive, dragRelayActive, dragRelayNativeActive, seamlessOn, relayExitMask, remoteHasFiles, currentEventNum) = stateLock.withLock {
+        let (snipActive, dragRelayActive, seamlessOn, relayExitMask, remoteHasFiles, currentEventNum) = stateLock.withLock {
             (
                 _isScreenshotOverlayActive,
                 _isDragRelayReceiving,
-                _isDragRelayNativeActive,
                 _isSeamlessDragRelayEnabled,
                 _seamlessRelayExitMask,
                 _remoteDragHasFiles,
@@ -427,8 +423,8 @@ public final class InputInjector: @unchecked Sendable {
             }
         }
 
-        // 从机按住左键拖拽本机文件撞击允许接力的边缘时，无缝接力反向拖回控制端（本机正在执行原生接力拖拽时禁止回弹）
-        if pressedButtons.contains(0) && !snipActive && !dragRelayActive && !dragRelayNativeActive && seamlessOn && remoteHasFiles {
+        // 从机按住左键拖拽本机文件撞击允许接力的边缘时，无缝接力反向拖回控制端
+        if pressedButtons.contains(0) && !snipActive && !dragRelayActive && seamlessOn && remoteHasFiles {
             let effectiveRelayMask = exitEdgesMask & relayExitMask
             if effectiveRelayMask != 0 {
                 var hitRelayEdge: ScreenEdge?
@@ -564,7 +560,7 @@ public final class InputInjector: @unchecked Sendable {
             DiagnosticLogger.shared.recordHIDInject(durationUs: elapsedUs)
         }
 
-        if pressedButtons.contains(0), !snipActive, !dragRelayActive, !dragRelayNativeActive {
+        if pressedButtons.contains(0), !snipActive, !dragRelayActive {
             let movedEnough = dragStartPoint.map {
                 hypot(cursorPoint.x - $0.x, cursorPoint.y - $0.y) >= 12.0
             } ?? true
@@ -624,30 +620,6 @@ public final class InputInjector: @unchecked Sendable {
         delegate?.inputInjector(self, didUpdateRemoteDragPoint: pt, exitEdgesMask: mask)
     }
 
-    /// 接力文件落盘就绪后激活被控端原生拖拽持键状态，并返回供 `NSEvent.mouseEvent` 使用的 eventNumber；若此时已退出受控则返回 nil
-    public func activateDragRelayNativeSession() -> Int? {
-        let evNum: Int64? = stateLock.withLock {
-            _isDragRelayReceiving = false
-            _remoteDragHasFiles = false
-            guard _isReceivingRemoteControl else { return nil }
-            _isDragRelayNativeActive = true
-            return bumpMouseEventNumberLocked()
-        }
-        guard let evNum else { return nil }
-        queue.async { [self] in
-            guard self.stateLock.withLock({ self._isReceivingRemoteControl }) else { return }
-            self.pressedButtons.insert(0)
-            self.dragStartPoint = self.cursorPoint
-            self.didInspectRemoteDragOnce = false
-        }
-        return Int(evNum)
-    }
-
-    /// 原生 `NSDraggingSession` 直接启动后补发一帧原地拖拽事件，使 CoreDrag 立即绑定当前光标位置
-    public func nudgeDragRelayNativeMoved() {
-        nudgeActiveDragAfterPanelShown()
-    }
-
     private func bumpMouseEventNumberLocked() -> Int64 {
         if _mouseEventNumber == 0 {
             let base =
@@ -701,7 +673,6 @@ public final class InputInjector: @unchecked Sendable {
             let wasRelayReceiving = stateLock.withLock { () -> Bool in
                 let prev = _isDragRelayReceiving
                 _isDragRelayReceiving = false
-                _isDragRelayNativeActive = false
                 _remoteDragHasFiles = false
                 return prev
             }
@@ -723,7 +694,10 @@ public final class InputInjector: @unchecked Sendable {
             didInspectRemoteDragOnce = false
             lastRemoteDragInspectPoint = cursorPoint
             lastFallbackEdgeNotifyPoint = CGPoint(x: -10000, y: -10000)
-            stateLock.withLock { _remoteDragHasFiles = false }
+            stateLock.withLock {
+                _isDragRelayReceiving = false
+                _remoteDragHasFiles = false
+            }
         }
         if isDown {
             pressedButtons.insert(button)

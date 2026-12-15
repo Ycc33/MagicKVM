@@ -295,24 +295,14 @@ impl InputInjectorObserver for BridgeAdapter {
 }
 
 impl DragRelayObserver for BridgeAdapter {
-    fn on_request_left_down_trigger(&self, is_local_physical_hold: bool, x: i32, y: i32) {
+    fn on_files_ready_for_clipboard(&self, paths: Vec<PathBuf>) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_drag_relay_files_ready(paths);
+        }
+    }
+    fn on_shelf_drag_started(&self) {
         if let Some(c) = self.coord.upgrade() {
             c.capture.set_dest_drag_relay_waiting(false);
-            if is_local_physical_hold {
-                c.injector.inject_local_left_down(x, y);
-            } else {
-                c.injector.inject_drag_relay_left_down();
-            }
-        }
-    }
-    fn on_request_cancel_ole_drag(&self) {
-        if let Some(c) = self.coord.upgrade() {
-            c.injector.inject_escape();
-        }
-    }
-    fn on_fallback_to_clipboard(&self, paths: Vec<PathBuf>) {
-        if let Some(c) = self.coord.upgrade() {
-            c.handle_drag_relay_fallback_to_clipboard(paths);
         }
     }
     fn on_native_drag_ended(&self, paths: Vec<PathBuf>) {
@@ -1275,7 +1265,7 @@ impl WinCoordinator {
         self.notify_ui();
     }
 
-    fn handle_drag_relay_fallback_to_clipboard(&self, paths: Vec<PathBuf>) {
+    fn handle_drag_relay_files_ready(&self, paths: Vec<PathBuf>) {
         self.capture.set_dest_drag_relay_waiting(false);
         self.injector.set_drag_relay_receiving(false);
         let clip_enabled = self.inner.lock().unwrap().clipboard_sync_enabled;
@@ -1287,7 +1277,7 @@ impl WinCoordinator {
             .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
             .collect();
         self.inner.lock().unwrap().last_notice = Some(format!(
-            "接力文件已保存至接收目录并写入剪贴板：{}",
+            "已接收跨屏文件（可拖走浮卡或直接 Ctrl+V 粘贴）：{}",
             names.join("、")
         ));
         self.notify_ui();
@@ -1300,7 +1290,7 @@ impl WinCoordinator {
             .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
             .collect();
         self.inner.lock().unwrap().last_notice = Some(format!(
-            "已完成跨屏接力拖拽（同时已保留副本至接收目录）：{}",
+            "已完成跨屏文件投递（同时已保留副本至接收目录）：{}",
             names.join("、")
         ));
         self.notify_ui();

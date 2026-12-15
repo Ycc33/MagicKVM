@@ -2517,7 +2517,7 @@ fn draw_tab_files(
     draw_toggle_row(
         canvas, texts, st, lx, cy, row_w, s,
         "跨屏无缝接力拖拽文件",
-        "拖着文件穿过边缘直接带入对端系统原生拖拽（同时保留副本到接收目录）",
+        "拖着文件穿过边缘自动传至对端，浮出随手拖拽卡片并写入剪贴板 Ctrl+V（同时保留副本）",
         snap.seamless_drag_relay_enabled, UiAction::ToggleSeamlessDragRelay,
     );
     cy += (44.0 * s) as i32;

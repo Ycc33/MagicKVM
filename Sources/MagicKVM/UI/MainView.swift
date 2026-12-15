@@ -536,7 +536,7 @@ public struct MainView: View {
                     )
                     ConsoleToggleRow(
                         "跨屏无缝接力拖拽文件",
-                        subtitle: "拖着文件穿过屏幕边缘直接带入对端系统原生拖拽（同时保留副本到接收目录）",
+                        subtitle: "拖着文件穿过边缘自动传至对端，浮出随手拖拽卡片并写入剪贴板 ⌘V（同时保留副本到接收目录）",
                         isOn: $coordinator.isSeamlessDragRelayEnabled
                     )
                     ConsoleToggleRow(
