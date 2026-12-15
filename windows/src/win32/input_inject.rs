@@ -30,6 +30,8 @@ pub trait InputInjectorObserver: Send + Sync {
     fn on_cross_exit_edge(&self, exit_edge: ScreenEdge, normalized_offset: f64, parked: Option<(i32, i32)>);
     fn on_remote_edge_drag_hover(&self, edge: ScreenEdge, cursor_x: i32, cursor_y: i32, near_edge: bool);
     fn on_remote_end_file_drag(&self);
+    fn on_remote_drag_relay_cursor_move(&self, x: i32, y: i32);
+    fn on_remote_drag_relay_released(&self);
 }
 
 struct InjectorState {
@@ -55,6 +57,8 @@ pub struct InputInjector {
     observer: Arc<dyn InputInjectorObserver>,
     agent_client: Arc<InputAgentClient>,
     edge_drop_enabled: AtomicBool,
+    seamless_drag_relay_active: AtomicBool,
+    drag_relay_receiving: AtomicBool,
     uipi_warn_logged: AtomicBool,
     state: Mutex<InjectorState>,
 }
@@ -70,6 +74,8 @@ impl InputInjector {
             observer,
             agent_client,
             edge_drop_enabled: AtomicBool::new(true),
+            seamless_drag_relay_active: AtomicBool::new(false),
+            drag_relay_receiving: AtomicBool::new(false),
             uipi_warn_logged: AtomicBool::new(false),
             state: Mutex::new(InjectorState {
                 is_receiving: false,
@@ -104,6 +110,48 @@ impl InputInjector {
                 self.observer.on_remote_end_file_drag();
             }
         }
+    }
+
+    pub fn set_seamless_drag_relay_active(&self, active: bool) {
+        self.seamless_drag_relay_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn set_drag_relay_receiving(&self, receiving: bool) {
+        self.drag_relay_receiving.store(receiving, Ordering::SeqCst);
+    }
+
+    pub fn current_cursor_pos(&self) -> (i32, i32) {
+        let st = self.state.lock().unwrap();
+        (st.cursor_x.round() as i32, st.cursor_y.round() as i32)
+    }
+
+    pub fn is_multi_protocol(&self) -> bool {
+        self.state.lock().unwrap().is_multi_protocol
+    }
+
+    pub fn inject_drag_relay_left_down(&self) {
+        self.drag_relay_receiving.store(false, Ordering::SeqCst);
+        let (cx, cy) = {
+            let mut st = self.state.lock().unwrap();
+            if !st.is_receiving {
+                return;
+            }
+            st.pressed_buttons.insert(0);
+            st.drag_origin = Some((st.cursor_x, st.cursor_y));
+            (st.cursor_x, st.cursor_y)
+        };
+        let (ax, ay) = self.display.to_virtual_desktop_abs(cx, cy);
+        self.send_mouse_abs(ax, ay, MOUSEEVENTF_LEFTDOWN);
+    }
+
+    pub fn inject_local_left_down(&self, x: i32, y: i32) {
+        let (ax, ay) = self.display.to_virtual_desktop_abs(x as f64, y as f64);
+        self.send_mouse_abs(ax, ay, MOUSEEVENTF_LEFTDOWN);
+    }
+
+    pub fn inject_escape(&self) {
+        self.send_vk(0x1B, false, true);
+        self.send_vk(0x1B, false, false);
     }
 
     pub fn set_remote_platform(&self, platform: PeerPlatform) {
@@ -189,6 +237,7 @@ impl InputInjector {
     }
 
     pub fn end_remote_session(&self) -> Option<(i32, i32)> {
+        self.drag_relay_receiving.store(false, Ordering::SeqCst);
         let (was_receiving, cx, cy, return_edge, exit_edges_mask, btns, vks, was_drop_showing) = {
             let mut st = self.state.lock().unwrap();
             let was = st.is_receiving;
@@ -264,6 +313,8 @@ impl InputInjector {
 
     fn handle_mouse_move(&self, dx: f64, dy: f64) {
         let edge_drop_on = self.edge_drop_enabled.load(Ordering::SeqCst);
+        let relay_receiving = self.drag_relay_receiving.load(Ordering::SeqCst);
+        let seamless_on = self.seamless_drag_relay_active.load(Ordering::SeqCst);
         let snip_active = crate::win32::snipaste::is_snip_overlay_active();
         let (next_x, next_y, crossed, drag_evt) = {
             let mut st = self.state.lock().unwrap();
@@ -273,7 +324,7 @@ impl InputInjector {
             let cand_x = st.cursor_x + dx;
             let cand_y = st.cursor_y + dy;
             let bounds = self.display.virtual_bounds();
-            if st.pressed_buttons.is_empty() && !snip_active {
+            if st.pressed_buttons.is_empty() && !snip_active && !relay_receiving {
                 let mut crossed_res: Option<(ScreenEdge, bool, f64)> = None;
                 for edge in [
                     ScreenEdge::Left,
@@ -304,16 +355,18 @@ impl InputInjector {
                 st.cursor_y = cy;
 
                 let mut evt: Option<(ScreenEdge, i32, i32, bool)> = None;
-                if edge_drop_on && !snip_active && st.pressed_buttons.contains(&0) {
+                if edge_drop_on && !snip_active && !relay_receiving && st.pressed_buttons.contains(&0) {
                     let moved_enough = st
                         .drag_origin
-                        .map(|(ox, oy)| (cx - ox).hypot(cy - oy) >= 16.0)
+                        .map(|(ox, oy)| (cx - ox).hypot(cy - oy) >= 12.0)
                         .unwrap_or(true);
+                    let show_thresh = if seamless_on { 48.0 } else { EDGE_SHOW_THRESHOLD };
+                    let hide_thresh = if seamless_on { 96.0 } else { EDGE_HIDE_THRESHOLD };
                     let mask = st.exit_edges_mask | st.return_edge.bit_mask();
                     if st.drop_panel_showing {
                         if let Some(active) = st.active_drop_edge {
                             if (mask & active.bit_mask()) == 0
-                                || !is_near_edge(cx, cy, bounds, active, EDGE_HIDE_THRESHOLD)
+                                || !is_near_edge(cx, cy, bounds, active, hide_thresh)
                             {
                                 st.drop_panel_showing = false;
                                 st.active_drop_edge = None;
@@ -323,12 +376,11 @@ impl InputInjector {
                             }
                         }
                     } else if moved_enough {
-                        let mut candidates = [st.return_edge, ScreenEdge::Left, ScreenEdge::Right, ScreenEdge::Top, ScreenEdge::Bottom];
-                        let _ = &mut candidates;
+                        let candidates = [st.return_edge, ScreenEdge::Left, ScreenEdge::Right, ScreenEdge::Top, ScreenEdge::Bottom];
                         let mut matched_edge: Option<ScreenEdge> = None;
                         for edge in candidates {
                             if (mask & edge.bit_mask()) != 0
-                                && is_near_edge(cx, cy, bounds, edge, EDGE_SHOW_THRESHOLD)
+                                && is_near_edge(cx, cy, bounds, edge, show_thresh)
                             {
                                 matched_edge = Some(edge);
                                 break;
@@ -363,12 +415,24 @@ impl InputInjector {
             crate::diagnostics::record_hid_inject_us(start.elapsed().as_micros() as u64);
         }
 
+        if relay_receiving {
+            self.observer
+                .on_remote_drag_relay_cursor_move(next_x.round() as i32, next_y.round() as i32);
+        }
         if let Some((edge, ix, iy, near_edge)) = drag_evt {
             self.observer.on_remote_edge_drag_hover(edge, ix, iy, near_edge);
         }
     }
 
     fn handle_mouse_button(&self, button: u8, is_down: bool) {
+        if button == 0 && !is_down && self.drag_relay_receiving.swap(false, Ordering::SeqCst) {
+            let mut st = self.state.lock().unwrap();
+            st.pressed_buttons.remove(&0);
+            st.drag_origin = None;
+            drop(st);
+            self.observer.on_remote_drag_relay_released();
+            return;
+        }
         let (cx, cy, notify_end_drag) = {
             let mut st = self.state.lock().unwrap();
             if !st.is_receiving {

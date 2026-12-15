@@ -1133,4 +1133,63 @@ final class MagicKVMCoreTests: XCTestCase {
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: stagingDir.path))
     }
+
+    func testDragRelayProtocolCodecAndPermanentDropRetention() throws {
+        // 1. 协议 v3 与 dragRelayStart / dragRelayCancel 编解码一致性
+        XCTAssertEqual(SessionCrypto.protocolVersion, 3)
+
+        let startMsg = WireMessage.dragRelayStart(
+            batchID: "RELAY-001",
+            topLevelNames: ["demo.txt", "Folder"],
+            totalBytes: 4096
+        )
+        let decodedStart = try WireMessageCodec.decode(try WireMessageCodec.encode(startMsg))
+        XCTAssertEqual(decodedStart, startMsg)
+        XCTAssertEqual(startMsg.channel, .control)
+
+        let cancelMsg = WireMessage.dragRelayCancel(batchID: "RELAY-001")
+        let decodedCancel = try WireMessageCodec.decode(try WireMessageCodec.encode(cancelMsg))
+        XCTAssertEqual(decodedCancel, cancelMsg)
+
+        // 2. .dragRelay 传输完成后，应在接收目录永久保留副本且支持防重名
+        let root = try makeTempDir()
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        let dropDir = root.appendingPathComponent("drop", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dropDir, withIntermediateDirectories: true)
+
+        let srcFile = srcDir.appendingPathComponent("note.txt")
+        let payload = Data("relay-copy".utf8)
+        try payload.write(to: srcFile)
+        // 预先在接收目录制造同名文件，验证防重名保留
+        try Data("existing".utf8).write(to: dropDir.appendingPathComponent("note.txt"))
+
+        let sender = FileTransferEngine(dropDirectoryURL: srcDir)
+        let receiver = FileTransferEngine(dropDirectoryURL: dropDir)
+        let exp = expectation(description: "dragRelay completed")
+        final class URLBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: [URL] = []
+            func set(_ urls: [URL]) { lock.withLock { value = urls } }
+            func get() -> [URL] { lock.withLock { value } }
+        }
+        let completedBox = URLBox()
+        receiver.onReceiveCompleted = { purpose, urls in
+            if purpose == .dragRelay {
+                completedBox.set(urls)
+                exp.fulfill()
+            }
+        }
+
+        _ = try sender.enqueueSend(urls: [srcFile], purpose: .dragRelay, batchID: "RELAY-BATCH-1")
+        while let msg = sender.nextOutgoingChunk(forPeer: "peer") {
+            receiver.handleIncomingMessage(msg)
+        }
+        wait(for: [exp], timeout: 3.0)
+
+        let completedURLs = completedBox.get()
+        XCTAssertEqual(completedURLs.count, 1)
+        XCTAssertNotEqual(completedURLs[0].lastPathComponent, "note.txt")
+        XCTAssertEqual(try Data(contentsOf: completedURLs[0]), payload)
+    }
 }

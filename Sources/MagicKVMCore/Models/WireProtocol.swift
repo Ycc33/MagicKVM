@@ -16,6 +16,8 @@ public enum TransferPurpose: String, Codable, Sendable {
     case dropZone
     /// 跨机 Cmd+C / Cmd+V 复制文件：保存至临时剪贴板缓存并写入对端剪贴板
     case clipboardSync
+    /// 跨屏无缝接力拖拽：永久保存至用户接收目录并立即触发目标端系统原生拖拽
+    case dragRelay
 }
 
 /// 文件/目录清单中的单个条目
@@ -81,12 +83,14 @@ public enum WireMessage: Sendable, Equatable {
     case clipboardImagePNG(Data)
     case sharedScreenshot(pngData: Data, autoPin: Bool)
 
-    // 文件流式传输
+    // 文件流式传输与跨屏无缝接力拖拽
     case transferManifest(TransferManifest)
     case transferChunk(batchID: String, itemIndex: Int, offset: UInt64, data: Data)
     case transferItemFinish(batchID: String, itemIndex: Int, sha256Hex: String)
     case transferBatchComplete(batchID: String)
     case transferError(batchID: String, message: String)
+    case dragRelayStart(batchID: String, topLevelNames: [String], totalBytes: UInt64)
+    case dragRelayCancel(batchID: String)
 
     public var channel: FrameChannel {
         switch self {
@@ -143,6 +147,8 @@ public enum WireMessageCodec {
         case transferItemFinish(batchID: String, itemIndex: Int, sha256Hex: String)
         case transferBatchComplete(batchID: String)
         case transferError(batchID: String, message: String)
+        case dragRelayStart(batchID: String, topLevelNames: [String], totalBytes: UInt64)
+        case dragRelayCancel(batchID: String)
 
         private enum CodingKeys: String, CodingKey {
             case type
@@ -157,6 +163,8 @@ public enum WireMessageCodec {
             case itemIndex
             case sha256Hex
             case message
+            case topLevelNames
+            case totalBytes
         }
 
         private enum MessageType: String, Codable {
@@ -170,6 +178,8 @@ public enum WireMessageCodec {
             case transferItemFinish
             case transferBatchComplete
             case transferError
+            case dragRelayStart
+            case dragRelayCancel
         }
 
         init(from decoder: Decoder) throws {
@@ -206,6 +216,14 @@ public enum WireMessageCodec {
                     batchID: try container.decode(String.self, forKey: .batchID),
                     message: try container.decode(String.self, forKey: .message)
                 )
+            case .dragRelayStart:
+                self = .dragRelayStart(
+                    batchID: try container.decode(String.self, forKey: .batchID),
+                    topLevelNames: try container.decode([String].self, forKey: .topLevelNames),
+                    totalBytes: try container.decode(UInt64.self, forKey: .totalBytes)
+                )
+            case .dragRelayCancel:
+                self = .dragRelayCancel(batchID: try container.decode(String.self, forKey: .batchID))
             }
         }
 
@@ -246,6 +264,14 @@ public enum WireMessageCodec {
                 try container.encode(MessageType.transferError, forKey: .type)
                 try container.encode(batchID, forKey: .batchID)
                 try container.encode(message, forKey: .message)
+            case .dragRelayStart(let batchID, let topLevelNames, let totalBytes):
+                try container.encode(MessageType.dragRelayStart, forKey: .type)
+                try container.encode(batchID, forKey: .batchID)
+                try container.encode(topLevelNames, forKey: .topLevelNames)
+                try container.encode(totalBytes, forKey: .totalBytes)
+            case .dragRelayCancel(let batchID):
+                try container.encode(MessageType.dragRelayCancel, forKey: .type)
+                try container.encode(batchID, forKey: .batchID)
             }
         }
     }
@@ -349,6 +375,10 @@ public enum WireMessageCodec {
             return try encodeJSON(.transferBatchComplete(batchID: batchID))
         case .transferError(let batchID, let message):
             return try encodeJSON(.transferError(batchID: batchID, message: message))
+        case .dragRelayStart(let batchID, let topLevelNames, let totalBytes):
+            return try encodeJSON(.dragRelayStart(batchID: batchID, topLevelNames: topLevelNames, totalBytes: totalBytes))
+        case .dragRelayCancel(let batchID):
+            return try encodeJSON(.dragRelayCancel(batchID: batchID))
         }
     }
 
@@ -374,6 +404,10 @@ public enum WireMessageCodec {
             case .transferItemFinish(let batchID, let idx, let sha): return .transferItemFinish(batchID: batchID, itemIndex: idx, sha256Hex: sha)
             case .transferBatchComplete(let batchID): return .transferBatchComplete(batchID: batchID)
             case .transferError(let batchID, let message): return .transferError(batchID: batchID, message: message)
+            case .dragRelayStart(let batchID, let names, let totalBytes):
+                return .dragRelayStart(batchID: batchID, topLevelNames: names, totalBytes: totalBytes)
+            case .dragRelayCancel(let batchID):
+                return .dragRelayCancel(batchID: batchID)
             }
 
         case .hidMouseMove:

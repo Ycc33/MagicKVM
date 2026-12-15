@@ -219,6 +219,7 @@ pub fn is_near_edge(x: f64, y: f64, bounds: ScreenBounds, edge: ScreenEdge, thre
 pub enum TransferPurpose {
     DropZone,
     ClipboardSync,
+    DragRelay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +319,14 @@ pub enum WireMessage {
         batch_id: String,
         message: String,
     },
+    DragRelayStart {
+        batch_id: String,
+        top_level_names: Vec<String>,
+        total_bytes: u64,
+    },
+    DragRelayCancel {
+        batch_id: String,
+    },
 }
 
 impl WireMessage {
@@ -377,6 +386,20 @@ enum JsonEnvelope {
         #[serde(rename = "batchID")]
         batch_id: String,
         message: String,
+    },
+    #[serde(rename = "dragRelayStart")]
+    DragRelayStart {
+        #[serde(rename = "batchID")]
+        batch_id: String,
+        #[serde(rename = "topLevelNames")]
+        top_level_names: Vec<String>,
+        #[serde(rename = "totalBytes")]
+        total_bytes: u64,
+    },
+    #[serde(rename = "dragRelayCancel")]
+    DragRelayCancel {
+        #[serde(rename = "batchID")]
+        batch_id: String,
     },
 }
 
@@ -555,6 +578,18 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, String> {
                 message: message.clone(),
             })
         }
+        WireMessage::DragRelayStart {
+            batch_id,
+            top_level_names,
+            total_bytes,
+        } => encode_json(&JsonEnvelope::DragRelayStart {
+            batch_id: batch_id.clone(),
+            top_level_names: top_level_names.clone(),
+            total_bytes: *total_bytes,
+        }),
+        WireMessage::DragRelayCancel { batch_id } => encode_json(&JsonEnvelope::DragRelayCancel {
+            batch_id: batch_id.clone(),
+        }),
     }
 }
 
@@ -609,6 +644,18 @@ pub fn decode_wire_message(data: &[u8]) -> Result<WireMessage, String> {
                 }
                 JsonEnvelope::TransferError { batch_id, message } => {
                     WireMessage::TransferError { batch_id, message }
+                }
+                JsonEnvelope::DragRelayStart {
+                    batch_id,
+                    top_level_names,
+                    total_bytes,
+                } => WireMessage::DragRelayStart {
+                    batch_id,
+                    top_level_names,
+                    total_bytes,
+                },
+                JsonEnvelope::DragRelayCancel { batch_id } => {
+                    WireMessage::DragRelayCancel { batch_id }
                 }
             })
         }
@@ -820,5 +867,30 @@ impl<'a> Reader<'a> {
 impl fmt::Display for ScreenEdge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.display_name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_relay_wire_roundtrip() {
+        let start = WireMessage::DragRelayStart {
+            batch_id: "RELAY-WIN-1".into(),
+            top_level_names: vec!["a.txt".into(), "dir".into()],
+            total_bytes: 12345,
+        };
+        assert_eq!(start.channel(), FrameChannel::Control);
+        let enc = encode_wire_message(&start).unwrap();
+        let dec = decode_wire_message(&enc).unwrap();
+        assert_eq!(dec, start);
+
+        let cancel = WireMessage::DragRelayCancel {
+            batch_id: "RELAY-WIN-1".into(),
+        };
+        let enc_c = encode_wire_message(&cancel).unwrap();
+        let dec_c = decode_wire_message(&enc_c).unwrap();
+        assert_eq!(dec_c, cancel);
     }
 }

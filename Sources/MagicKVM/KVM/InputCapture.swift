@@ -70,6 +70,11 @@ public protocol InputCaptureDelegate: AnyObject {
     func inputCapture(_ capture: InputCapture, didUpdateEdgeDragHover edge: ScreenEdge?, nearPoint: CGPoint, isNearEdge: Bool)
     func inputCaptureDidEndFileDrag(_ capture: InputCapture)
     func inputCaptureDidObserveLocalClipboardActivity()
+    func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double)
+    func inputCapture(_ capture: InputCapture, didHitEdgeWithPromisedFileDragOn edge: ScreenEdge, at point: CGPoint, normalizedOffset: Double)
+    func inputCapture(_ capture: InputCapture, didMoveLocalDestinationDragRelayTo point: CGPoint)
+    func inputCaptureDidReleaseLocalDestinationDragRelay(_ capture: InputCapture)
+    func inputCaptureDidCancelLocalDestinationDragRelay(_ capture: InputCapture)
 }
 
 /// 隐藏停靠光标的透明窗口视图（使用真实全零位图游标 + 非零极微底色防 WindowServer 穿透 + .activeAlways 跟踪区）
@@ -205,6 +210,21 @@ public final class InputCapture: @unchecked Sendable {
         set { stateLock.withLock { _isEdgeDropEnabled = newValue } }
     }
 
+    public var isSeamlessDragRelayEnabled: Bool {
+        get { stateLock.withLock { _isSeamlessDragRelayEnabled } }
+        set { stateLock.withLock { _isSeamlessDragRelayEnabled = newValue } }
+    }
+
+    public var seamlessRelayEdgesMask: UInt8 {
+        get { stateLock.withLock { _seamlessRelayEdgesMask } }
+        set { stateLock.withLock { _seamlessRelayEdgesMask = newValue } }
+    }
+
+    public var isDestinationDragRelayWaitingLocalRelease: Bool {
+        get { stateLock.withLock { _isDestinationDragRelayWaitingLocalRelease } }
+        set { stateLock.withLock { _isDestinationDragRelayWaitingLocalRelease = newValue } }
+    }
+
     public var isF1ScreenshotEnabled: Bool {
         get { stateLock.withLock { _isF1ScreenshotEnabled } }
         set { stateLock.withLock { _isF1ScreenshotEnabled = newValue } }
@@ -240,6 +260,16 @@ public final class InputCapture: @unchecked Sendable {
     private var _activeLocalEdgesMask: UInt8 = ScreenEdge.right.bitMask
     private var _edgeTolerance: CGFloat = 1.5
     private var _isEdgeDropEnabled: Bool = true
+    private var _isSeamlessDragRelayEnabled: Bool = true
+    private var _seamlessRelayEdgesMask: UInt8 = 0
+    private var _isDestinationDragRelayWaitingLocalRelease: Bool = false
+    private var _localDragHasFiles: Bool = false
+    private var _localDragNeedsCaptureDrop: Bool = false
+    private var _localDragInspectDone: Bool = false
+    private var _lastDragInspectPoint: CGPoint = .zero
+    private var _awaitingStealthCapture: Bool = false
+    private var _lastRelayTrackPoint: CGPoint = .zero
+    private var _hasLastRelayTrackPoint: Bool = false
     private var _isF1ScreenshotEnabled: Bool = false
     private var _isCmdShiftAScreenshotEnabled: Bool = false
     private var _isScreenshotOverlayActive: Bool = false
@@ -694,6 +724,44 @@ public final class InputCapture: @unchecked Sendable {
         }
     }
 
+    /// 隐形捕获（NSFilePromiseReceiver / 沙盒临时容器）完成后切入远端并保持左键按住状态，实现无缝接力
+    @MainActor
+    public func enterRemoteHoldingLeftButton(edge: ScreenEdge, normalizedOffset: Double) {
+        let mainBounds = displayGeometry.mainDisplayBounds
+        let parkPt = Self.computeParkPoint(in: mainBounds)
+        let entered = stateLock.withLock { () -> Bool in
+            guard _isConnected, !_isBeingControlledByRemote else { return false }
+            _awaitingStealthCapture = false
+            _localDragHasFiles = false
+            _localDragNeedsCaptureDrop = false
+            _localDragInspectDone = false
+            _isControllingRemote = true
+            _remoteButtonMask = 0x01
+            _parkPoint = parkPt
+            _lastCursorLocation = parkPt
+            _warpOrigin = parkPt
+            _expectWarpDelta = false
+            _isParkedAtCenter = true
+            _alreadyWarpedOnTap = true
+            _hasSlaveExitShield = false
+            _expectSlaveShieldWarp = false
+            return true
+        }
+        guard entered else { return }
+        resetDragState()
+        isUIParkedForRemote = true
+        slaveExitShieldPanel?.orderOut(nil)
+        performOnCaptureRunLoop { [weak self] in
+            guard let self else { return }
+            guard self.stateLock.withLock({ self._isControllingRemote }) else { return }
+            MacCursorController.hide()
+            DisplayGeometry.configureZeroEventSuppression()
+            CGWarpMouseCursorPosition(parkPt)
+            _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+        }
+        delegate?.inputCaptureDidCrossToRemote(edge: edge, normalizedOffset: normalizedOffset)
+    }
+
     public func emergencyRestoreCursorAssociation() {
         stateLock.withLock {
             _isControllingRemote = false
@@ -907,6 +975,13 @@ public final class InputCapture: @unchecked Sendable {
         if type == .keyDown {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
+            if keyCode == 53 && stateLock.withLock({ _isDestinationDragRelayWaitingLocalRelease }) {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.delegate?.inputCaptureDidCancelLocalDestinationDragRelay(self)
+                }
+                return nil
+            }
             if ScreenshotGeometry.isScreenshotHotkey(
                 keyCode: keyCode,
                 cgFlagsRaw: flags.rawValue,
@@ -975,65 +1050,207 @@ public final class InputCapture: @unchecked Sendable {
                 let loc = event.location
                 stateLock.withLock {
                     _localDragStartPoint = loc
+                    _lastDragInspectPoint = loc
+                    _lastRelayTrackPoint = loc
+                    _hasLastRelayTrackPoint = true
+                    _localDragHasFiles = false
+                    _localDragNeedsCaptureDrop = false
+                    _localDragInspectDone = false
+                    _awaitingStealthCapture = false
                 }
             }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseDragged:
+            let loc = event.location
+            let isDestRelayWaiting = stateLock.withLock { _isDestinationDragRelayWaitingLocalRelease }
+            if isDestRelayWaiting {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.delegate?.inputCapture(self, didMoveLocalDestinationDragRelayTo: loc)
+                }
+                return Unmanaged.passUnretained(event)
+            }
             if !snipActive && dropEnabled && edgesMask != 0 {
-                let loc = event.location
-                var nearAnyActiveEdge = false
-                for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
-                    let bounds = displayGeometry.edgeBounds(for: edge)
-                    if ScreenGeometry.isNearEdge(
-                        point: loc,
-                        bounds: bounds,
-                        edge: edge,
-                        threshold: Self.edgeHideThreshold
-                    ) {
-                        nearAnyActiveEdge = true
-                        break
+                let (seamlessOn, relayMask, awaitingStealth, prevPoint, hasPrev, dragStart, inspectDone, lastInspectPt, hasFiles, needsCapture) = stateLock.withLock {
+                    let prev = _lastRelayTrackPoint
+                    let hadPrev = _hasLastRelayTrackPoint
+                    _lastRelayTrackPoint = loc
+                    _hasLastRelayTrackPoint = true
+                    return (
+                        _isSeamlessDragRelayEnabled,
+                        _seamlessRelayEdgesMask,
+                        _awaitingStealthCapture,
+                        prev,
+                        hadPrev,
+                        _localDragStartPoint,
+                        _localDragInspectDone,
+                        _lastDragInspectPoint,
+                        _localDragHasFiles,
+                        _localDragNeedsCaptureDrop
+                    )
+                }
+                if awaitingStealth {
+                    return Unmanaged.passUnretained(event)
+                }
+
+                let movedEnough = dragStart.map { hypot(loc.x - $0.x, loc.y - $0.y) >= 12.0 } ?? true
+                let movedSinceInspect = hypot(loc.x - lastInspectPt.x, loc.y - lastInspectPt.y) >= 20.0
+                var nearAnyEdgeForInspect = false
+                if !hasFiles && movedEnough {
+                    for edge in ScreenEdge.allCases where (edgesMask & edge.bitMask) != 0 {
+                        let bounds = displayGeometry.edgeBounds(for: edge)
+                        if ScreenGeometry.isNearEdge(
+                            point: loc,
+                            bounds: bounds,
+                            edge: edge,
+                            threshold: Self.edgeHideThreshold
+                        ) {
+                            nearAnyEdgeForInspect = true
+                            break
+                        }
                     }
                 }
-                let shouldSchedule = stateLock.withLock { () -> Bool in
-                    let movedEnough = _localDragStartPoint.map { hypot(loc.x - $0.x, loc.y - $0.y) >= 16.0 } ?? true
-                    guard _hasActiveDropPanel || (nearAnyActiveEdge && movedEnough) else {
-                        return false
+
+                // 未检测到文件时，支持延迟写入 drag pasteboard 的应用（如微信/Electron）在移动 >= 20pt 或进入边缘区后重新探测
+                if movedEnough && !hasFiles && (!inspectDone || movedSinceInspect || nearAnyEdgeForInspect) {
+                    let shouldInspect = stateLock.withLock { () -> Bool in
+                        if _isDragInspectScheduled { return false }
+                        _pendingDragPoint = loc
+                        _lastDragInspectPoint = loc
+                        _isDragInspectScheduled = true
+                        return true
                     }
-                    _pendingDragPoint = loc
-                    _didTriggerDragInspect = true
-                    if _isDragInspectScheduled {
-                        return false
+                    if shouldInspect {
+                        Task { @MainActor [weak self] in
+                            self?.drainPendingFileDragInspection()
+                        }
                     }
-                    _isDragInspectScheduled = true
-                    return true
                 }
-                if shouldSchedule {
-                    Task { @MainActor [weak self] in
-                        self?.drainPendingFileDragInspection()
+
+                // 若当前有活跃的文件拖拽且开启了无缝接力，优先检测是否撞击支持 v3 接力的边缘（使用原始硬件位移防止贴边被钳位成 0）
+                if seamlessOn && relayMask != 0 && movedEnough && hasFiles {
+                    let rawDX = event.getDoubleValueField(.mouseEventDeltaX)
+                    let rawDY = event.getDoubleValueField(.mouseEventDeltaY)
+                    let dx = (rawDX != 0 || rawDY != 0) ? rawDX : (hasPrev ? (loc.x - prevPoint.x) : 0)
+                    let dy = (rawDX != 0 || rawDY != 0) ? rawDY : (hasPrev ? (loc.y - prevPoint.y) : 0)
+                    var hitRelayEdge: ScreenEdge?
+                    var hitNormalized: Double = 0.5
+                    for edge in ScreenEdge.allCases where (relayMask & edge.bitMask) != 0 {
+                        let bounds = displayGeometry.edgeBounds(for: edge)
+                        if let normalized = ScreenGeometry.checkEdgeCrossing(
+                            point: loc,
+                            delta: CGVector(dx: dx, dy: dy),
+                            bounds: bounds,
+                            activeEdge: edge,
+                            tolerance: max(tol, 3.0)
+                        ) {
+                            hitRelayEdge = edge
+                            hitNormalized = normalized
+                            break
+                        }
+                    }
+                    if let hitEdge = hitRelayEdge {
+                        if needsCapture {
+                            let shouldTriggerStealth = stateLock.withLock { () -> Bool in
+                                guard !_awaitingStealthCapture else { return false }
+                                _awaitingStealthCapture = true
+                                return true
+                            }
+                            if shouldTriggerStealth {
+                                let norm = hitNormalized
+                                Task { @MainActor [weak self] in
+                                    guard let self else { return }
+                                    self.delegate?.inputCapture(
+                                        self,
+                                        didHitEdgeWithPromisedFileDragOn: hitEdge,
+                                        at: loc,
+                                        normalizedOffset: norm
+                                    )
+                                }
+                            }
+                            return Unmanaged.passUnretained(event)
+                        }
+
+                        if crossToRemoteHoldingLeftButtonOnTap(edge: hitEdge, normalizedOffset: hitNormalized, loc: loc) {
+                            Self.postSyntheticDragCancelEscapeAndLeftUp(at: loc)
+                            let norm = hitNormalized
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self else { return }
+                                MainActor.assumeIsolated {
+                                    self.delegate?.inputCapture(self, didCrossToRemoteWithFileDragOn: hitEdge, normalizedOffset: norm)
+                                }
+                            }
+                            return nil
+                        }
+                    }
+                }
+
+                // 旧版边缘投送热区仅对不支持 v3 无缝接力的边缘启用
+                let fallbackMask = seamlessOn ? (edgesMask & ~relayMask) : edgesMask
+                if fallbackMask != 0 {
+                    var nearFallbackEdge = false
+                    for edge in ScreenEdge.allCases where (fallbackMask & edge.bitMask) != 0 {
+                        let bounds = displayGeometry.edgeBounds(for: edge)
+                        if ScreenGeometry.isNearEdge(
+                            point: loc,
+                            bounds: bounds,
+                            edge: edge,
+                            threshold: Self.edgeHideThreshold
+                        ) {
+                            nearFallbackEdge = true
+                            break
+                        }
+                    }
+                    let shouldSchedule = stateLock.withLock { () -> Bool in
+                        guard _hasActiveDropPanel || (nearFallbackEdge && movedEnough) else {
+                            return false
+                        }
+                        _pendingDragPoint = loc
+                        _didTriggerDragInspect = true
+                        if _isDragInspectScheduled {
+                            return false
+                        }
+                        _isDragInspectScheduled = true
+                        return true
+                    }
+                    if shouldSchedule {
+                        Task { @MainActor [weak self] in
+                            self?.drainPendingFileDragInspection()
+                        }
                     }
                 }
             }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp:
+            if stateLock.withLock({ _isDestinationDragRelayWaitingLocalRelease }) {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.delegate?.inputCaptureDidReleaseLocalDestinationDragRelay(self)
+                }
+            }
             if dropEnabled {
                 let needsReset = stateLock.withLock { () -> Bool in
                     _localDragStartPoint = nil
-                    guard _hasActiveDropPanel || _didTriggerDragInspect else {
-                        return false
-                    }
+                    _hasLastRelayTrackPoint = false
+                    _localDragHasFiles = false
+                    _localDragNeedsCaptureDrop = false
+                    _localDragInspectDone = false
+                    _awaitingStealthCapture = false
+                    let hadFlag = _hasActiveDropPanel || _didTriggerDragInspect
                     _didTriggerDragInspect = false
                     _isDragInspectScheduled = false
-                    return true
+                    return hadFlag
                 }
-                if needsReset {
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if self.isDraggingLocalFiles || self.activeDropEdge != nil {
-                            self.resetDragState(notifyHide: false)
-                            self.delegate?.inputCaptureDidEndFileDrag(self)
-                        }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lastDragChangeCount = NSPasteboard(name: .drag).changeCount
+                    if needsReset && (self.isDraggingLocalFiles || self.activeDropEdge != nil) {
+                        self.resetDragState(notifyHide: false)
+                        self.delegate?.inputCaptureDidEndFileDrag(self)
+                    } else {
+                        self.isDraggingLocalFiles = false
                     }
                 }
             }
@@ -1043,6 +1260,13 @@ public final class InputCapture: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved:
+            if stateLock.withLock({ _isDestinationDragRelayWaitingLocalRelease }) {
+                let loc = event.location
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.delegate?.inputCapture(self, didMoveLocalDestinationDragRelayTo: loc)
+                }
+            }
             guard edgesMask != 0 else { return Unmanaged.passUnretained(event) }
             let loc = event.location
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
@@ -1330,6 +1554,71 @@ public final class InputCapture: @unchecked Sendable {
         }
     }
 
+    private func crossToRemoteHoldingLeftButtonOnTap(
+        edge: ScreenEdge,
+        normalizedOffset: Double,
+        loc: CGPoint
+    ) -> Bool {
+        let (canEnter, directCross) = stateLock.withLock { () -> (Bool, (@Sendable (ScreenEdge, Double) -> Bool)?) in
+            guard !_isControllingRemote, !_isBeingControlledByRemote, _isConnected else {
+                return (false, nil)
+            }
+            return (true, _onDirectCrossToRemote)
+        }
+        guard canEnter else { return false }
+        if let directCross, !directCross(edge, normalizedOffset) {
+            return false
+        }
+
+        let mainBounds = displayGeometry.mainDisplayBounds
+        let parkPt = Self.computeParkPoint(in: mainBounds)
+        let entered = stateLock.withLock { () -> Bool in
+            guard !_isControllingRemote, !_isBeingControlledByRemote, _isConnected else {
+                return false
+            }
+            _isControllingRemote = true
+            _remoteButtonMask = 0x01
+            _parkPoint = parkPt
+            _lastCursorLocation = parkPt
+            _warpOrigin = loc
+            _expectWarpDelta = true
+            _isParkedAtCenter = false
+            _alreadyWarpedOnTap = true
+            _hasSlaveExitShield = false
+            _expectSlaveShieldWarp = false
+            return true
+        }
+        if entered {
+            MacCursorController.hide()
+            DisplayGeometry.configureZeroEventSuppression()
+            CGWarpMouseCursorPosition(parkPt)
+            _ = CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.delegate?.inputCaptureDidCrossToRemote(edge: edge, normalizedOffset: normalizedOffset)
+                }
+            }
+        }
+        return entered
+    }
+
+    /// 注入带魔数的合成 Esc 与左键松开事件，干净结束本机 CoreDrag 会话而不触发系统误投递
+    private static func postSyntheticDragCancelEscapeAndLeftUp(at point: CGPoint) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let escDown = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: true) {
+            escDown.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+            escDown.post(tap: .cghidEventTap)
+        }
+        if let escUp = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: false) {
+            escUp.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+            escUp.post(tap: .cghidEventTap)
+        }
+        if let leftUp = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+            leftUp.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+            leftUp.post(tap: .cghidEventTap)
+        }
+    }
+
     // MARK: - 拖拽文件检测与边缘热区触发（仅主线程调用）
 
     @MainActor
@@ -1355,15 +1644,32 @@ public final class InputCapture: @unchecked Sendable {
             let urls = dragPasteboard.readObjects(
                 forClasses: [NSURL.self],
                 options: [.urlReadingFileURLsOnly: true]
-            ) as? [URL]
+            ) as? [URL] ?? []
             let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
             let hasPromise = dragPasteboard.availableType(from: promiseTypes) != nil
-            isDraggingLocalFiles = !(urls?.isEmpty ?? true) || hasPromise
+            let hasFiles = !urls.isEmpty || hasPromise
+            let needsCapture = hasPromise || urls.contains(where: {
+                !FileManager.default.isReadableFile(atPath: $0.path)
+            })
+            isDraggingLocalFiles = hasFiles
+            stateLock.withLock {
+                _localDragHasFiles = hasFiles
+                _localDragNeedsCaptureDrop = needsCapture
+                _localDragInspectDone = true
+            }
+        } else if stateLock.withLock({ !_localDragInspectDone }) {
+            stateLock.withLock {
+                _localDragHasFiles = false
+                _localDragNeedsCaptureDrop = false
+                _localDragInspectDone = true
+            }
         }
 
         guard isDraggingLocalFiles else { return }
 
-        let edgesMask = activeLocalEdgesMask
+        let seamlessOn = isSeamlessDragRelayEnabled
+        let relayMask = seamlessRelayEdgesMask
+        let edgesMask = seamlessOn ? (activeLocalEdgesMask & ~relayMask) : activeLocalEdgesMask
         if let active = activeDropEdge {
             let bounds = displayGeometry.edgeBounds(for: active)
             if (edgesMask & active.bitMask) == 0 || !ScreenGeometry.isNearEdge(

@@ -219,7 +219,8 @@ public final class FileTransferEngine: @unchecked Sendable {
         urls: [URL],
         purpose: TransferPurpose,
         targetPeerID: String? = nil,
-        cleanupDirectory: URL? = nil
+        cleanupDirectory: URL? = nil,
+        batchID: String = UUID().uuidString
     ) throws -> TransferProgressRecord {
         let localURLs = urls.filter { $0.isFileURL }
         guard !localURLs.isEmpty else {
@@ -229,7 +230,6 @@ public final class FileTransferEngine: @unchecked Sendable {
             throw FileTransferError.emptySelection
         }
 
-        let batchID = UUID().uuidString
         let scan: (manifest: TransferManifest, sourceFiles: [Int: URL])
         do {
             scan = try Self.buildManifest(batchID: batchID, purpose: purpose, urls: localURLs)
@@ -448,7 +448,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         do {
             let rootDir: URL
             switch manifest.purpose {
-            case .dropZone:
+            case .dropZone, .dragRelay:
                 if let sub = senderSubfolder?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !sub.isEmpty {
                     let safe = sub
@@ -474,7 +474,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                     throw FileTransferError.unsafeRelativePath(name)
                 }
                 let uniqueURL: URL
-                if manifest.purpose == .dropZone {
+                if manifest.purpose == .dropZone || manifest.purpose == .dragRelay {
                     uniqueURL = Self.uniqueDestinationURL(in: rootDir, preferredName: name)
                 } else {
                     uniqueURL = rootDir.appendingPathComponent(name)

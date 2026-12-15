@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod display;
+pub mod drag_relay;
 pub mod drop_overlay;
 pub mod gui;
 pub mod input_hook;
@@ -34,6 +35,7 @@ use crate::transfer::{
 };
 use crate::win32::clipboard::{ClipboardBridge, ClipboardPayload};
 use crate::win32::display::DisplayGeometry;
+use crate::win32::drag_relay::{DragRelayManager, DragRelayObserver};
 use crate::win32::input_hook::{InputCapture, InputCaptureObserver};
 use crate::win32::input_inject::{InputInjector, InputInjectorObserver};
 use crate::win32::service::{InputAgentClient, ServiceInstallState};
@@ -58,6 +60,8 @@ pub enum KvmRole {
 struct AppSettings {
     edge_towards_peer: ScreenEdge,
     edge_drop_enabled: bool,
+    #[serde(default = "default_true")]
+    seamless_drag_relay_enabled: bool,
     clipboard_sync_enabled: bool,
     smart_modifier_mapping: bool,
     #[serde(default)]
@@ -91,6 +95,7 @@ pub struct UiSnapshot {
     pub kvm_role: KvmRole,
     pub edge_towards_peer: ScreenEdge,
     pub edge_drop_enabled: bool,
+    pub seamless_drag_relay_enabled: bool,
     pub clipboard_sync_enabled: bool,
     pub smart_modifier_mapping: bool,
     pub f1_screenshot_enabled: bool,
@@ -117,6 +122,8 @@ struct CoordinatorInner {
     connected_peer_name: String,
     edge_towards_peer: ScreenEdge,
     edge_drop_enabled: bool,
+    seamless_drag_relay_enabled: bool,
+    connected_protocol_version: i32,
     clipboard_sync_enabled: bool,
     smart_modifier_mapping: bool,
     f1_screenshot_enabled: bool,
@@ -152,6 +159,7 @@ pub struct WinCoordinator {
     transfer: Arc<FileTransferEngine>,
     capture: Arc<InputCapture>,
     injector: Arc<InputInjector>,
+    drag_relay: Arc<DragRelayManager>,
     agent_client: Arc<InputAgentClient>,
     mdns: Arc<MdnsService>,
     inner: Mutex<CoordinatorInner>,
@@ -230,6 +238,21 @@ impl InputCaptureObserver for BridgeAdapter {
             c.post_edge_overlay(false);
         }
     }
+    fn on_local_dest_drag_relay_move(&self, x: i32, y: i32) {
+        if let Some(c) = self.coord.upgrade() {
+            c.drag_relay.update_cursor(x, y);
+        }
+    }
+    fn on_local_dest_drag_relay_release(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.drag_relay.handle_button_released();
+        }
+    }
+    fn on_local_dest_drag_relay_cancel(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.drag_relay.cancel(None);
+        }
+    }
 }
 
 impl InputInjectorObserver for BridgeAdapter {
@@ -257,6 +280,44 @@ impl InputInjectorObserver for BridgeAdapter {
         if let Some(c) = self.coord.upgrade() {
             c.update_edge_drop_anchor(None);
             c.post_edge_overlay(false);
+        }
+    }
+    fn on_remote_drag_relay_cursor_move(&self, x: i32, y: i32) {
+        if let Some(c) = self.coord.upgrade() {
+            c.drag_relay.update_cursor(x, y);
+        }
+    }
+    fn on_remote_drag_relay_released(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.drag_relay.handle_button_released();
+        }
+    }
+}
+
+impl DragRelayObserver for BridgeAdapter {
+    fn on_request_left_down_trigger(&self, is_local_physical_hold: bool, x: i32, y: i32) {
+        if let Some(c) = self.coord.upgrade() {
+            c.capture.set_dest_drag_relay_waiting(false);
+            if is_local_physical_hold {
+                c.injector.inject_local_left_down(x, y);
+            } else {
+                c.injector.inject_drag_relay_left_down();
+            }
+        }
+    }
+    fn on_request_cancel_ole_drag(&self) {
+        if let Some(c) = self.coord.upgrade() {
+            c.injector.inject_escape();
+        }
+    }
+    fn on_fallback_to_clipboard(&self, paths: Vec<PathBuf>) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_drag_relay_fallback_to_clipboard(paths);
+        }
+    }
+    fn on_native_drag_ended(&self, paths: Vec<PathBuf>) {
+        if let Some(c) = self.coord.upgrade() {
+            c.handle_drag_relay_native_ended(paths);
         }
     }
 }
@@ -304,6 +365,7 @@ impl WinCoordinator {
             let sink_transfer: Arc<dyn TransferEventSink> = adapter.clone();
             let obs_capture: Arc<dyn InputCaptureObserver> = adapter.clone();
             let obs_injector: Arc<dyn InputInjectorObserver> = adapter.clone();
+            let obs_relay: Arc<dyn DragRelayObserver> = adapter.clone();
 
             let network = PeerNetworkManager::new(
                 identity.clone(),
@@ -350,6 +412,7 @@ impl WinCoordinator {
             ));
             injector.set_smart_modifier_mapping(settings.smart_modifier_mapping);
             injector.set_edge_drop_enabled(settings.edge_drop_enabled);
+            let drag_relay = DragRelayManager::start(obs_relay);
 
             let weak_mdns = weak.clone();
             let mdns = MdnsService::start(
@@ -396,6 +459,7 @@ impl WinCoordinator {
                 transfer,
                 capture,
                 injector,
+                drag_relay,
                 agent_client,
                 mdns,
                 inner: Mutex::new(CoordinatorInner {
@@ -406,6 +470,8 @@ impl WinCoordinator {
                     connected_peer_name: "对端设备".into(),
                     edge_towards_peer: settings.edge_towards_peer,
                     edge_drop_enabled: settings.edge_drop_enabled,
+                    seamless_drag_relay_enabled: settings.seamless_drag_relay_enabled,
+                    connected_protocol_version: 2,
                     clipboard_sync_enabled: settings.clipboard_sync_enabled,
                     smart_modifier_mapping: settings.smart_modifier_mapping,
                     f1_screenshot_enabled: settings.f1_screenshot_enabled,
@@ -451,14 +517,15 @@ impl WinCoordinator {
         self.clipboard.set_owner_hwnd(hwnd);
     }
 
-    pub fn edge_drop_context(&self) -> Option<(ScreenEdge, Option<(i32, i32)>, String)> {
+    pub fn edge_drop_context(&self) -> Option<(ScreenEdge, Option<(i32, i32)>, String, bool)> {
         let st = self.inner.lock().unwrap();
         if let NetworkSessionState::Connected { ref remote_name, .. } = st.session_state {
             let (edge, cursor_pos) = match st.edge_drop_anchor {
                 Some((e, x, y)) => (e, Some((x, y))),
                 None => (st.edge_towards_peer, None),
             };
-            Some((edge, cursor_pos, remote_name.clone()))
+            let use_seamless_relay = st.seamless_drag_relay_enabled && st.connected_protocol_version >= 3;
+            Some((edge, cursor_pos, remote_name.clone(), use_seamless_relay))
         } else {
             None
         }
@@ -489,6 +556,7 @@ impl WinCoordinator {
             logger.flush_sync();
         }
         snipaste::close_all_pinned_windows();
+        self.drag_relay.shutdown();
         self.capture.stop();
         self.injector.end_remote_session();
         let _ = self.clipboard_tx.lock().unwrap().take();
@@ -518,6 +586,7 @@ impl WinCoordinator {
             kvm_role: st.kvm_role.clone(),
             edge_towards_peer: st.edge_towards_peer,
             edge_drop_enabled: st.edge_drop_enabled,
+            seamless_drag_relay_enabled: st.seamless_drag_relay_enabled,
             clipboard_sync_enabled: st.clipboard_sync_enabled,
             smart_modifier_mapping: st.smart_modifier_mapping,
             f1_screenshot_enabled: st.f1_screenshot_enabled,
@@ -629,6 +698,20 @@ impl WinCoordinator {
             self.update_edge_drop_anchor(None);
             self.post_force_hide_edge_overlay();
         }
+        self.notify_ui();
+    }
+
+    pub fn set_seamless_drag_relay_enabled(&self, enabled: bool) {
+        let active = {
+            let mut st = self.inner.lock().unwrap();
+            st.seamless_drag_relay_enabled = enabled;
+            save_settings_locked(&self.config_dir, &st);
+            enabled && st.connected_protocol_version >= 3
+        };
+        self.capture.set_seamless_drag_relay_active(active);
+        self.injector.set_seamless_drag_relay_active(active);
+        self.update_edge_drop_anchor(None);
+        self.post_force_hide_edge_overlay();
         self.notify_ui();
     }
 
@@ -1103,6 +1186,122 @@ impl WinCoordinator {
         }
     }
 
+    pub fn handle_relay_drag_enter(&self, paths: Vec<PathBuf>, edge: ScreenEdge) {
+        if paths.is_empty() {
+            return;
+        }
+        self.update_edge_drop_anchor(None);
+        self.post_force_hide_edge_overlay();
+        // 注入 Esc 干净取消本机 OLE DoDragDrop 会话
+        self.injector.inject_escape();
+
+        let (is_connected, peer_name, prev_role) = {
+            let st = self.inner.lock().unwrap();
+            (
+                matches!(st.session_state, NetworkSessionState::Connected { .. }),
+                st.connected_peer_name.clone(),
+                st.kvm_role.clone(),
+            )
+        };
+        if !is_connected {
+            return;
+        }
+
+        let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        }
+        let b = self.display.virtual_bounds();
+        let norm = match edge {
+            ScreenEdge::Left | ScreenEdge::Right => ((pt.y as f64 - b.min_y()) / b.height.max(1.0)).clamp(0.0, 1.0),
+            ScreenEdge::Top | ScreenEdge::Bottom => ((pt.x as f64 - b.min_x()) / b.width.max(1.0)).clamp(0.0, 1.0),
+        };
+
+        match prev_role {
+            KvmRole::ControlledByPeer(_) => {
+                let is_multi = self.injector.is_multi_protocol();
+                let parked = self.injector.end_remote_session();
+                self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
+                if let Some((px, py)) = parked {
+                    self.capture.hide_slave_cursor_until_local_move(px, py);
+                }
+                if is_multi {
+                    self.network.send(WireMessage::LeaveRemoteEdge {
+                        exit_edge: edge,
+                        normalized_pos: norm,
+                    });
+                } else {
+                    self.network.send(WireMessage::LeaveRemote {
+                        normalized_pos: norm,
+                    });
+                }
+            }
+            _ => {
+                self.capture.enter_remote_holding_left_button();
+                self.inner.lock().unwrap().kvm_role = KvmRole::ControllingPeer(peer_name);
+                self.network.send(WireMessage::EnterRemote {
+                    return_edge: edge.opposite(),
+                    normalized_pos: norm,
+                });
+            }
+        }
+
+        let batch_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let top_level_names: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .collect();
+        let total_bytes: u64 = paths
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+
+        self.network.send(WireMessage::DragRelayStart {
+            batch_id: batch_id.clone(),
+            top_level_names,
+            total_bytes,
+        });
+        if let Err(e) = self
+            .transfer
+            .enqueue_send_with_id(&paths, TransferPurpose::DragRelay, Some(batch_id.clone()))
+        {
+            self.network.send(WireMessage::DragRelayCancel { batch_id });
+            self.inner.lock().unwrap().last_notice = Some(format!("接力拖拽失败: {e}"));
+        }
+        self.notify_ui();
+    }
+
+    fn handle_drag_relay_fallback_to_clipboard(&self, paths: Vec<PathBuf>) {
+        self.capture.set_dest_drag_relay_waiting(false);
+        self.injector.set_drag_relay_receiving(false);
+        let clip_enabled = self.inner.lock().unwrap().clipboard_sync_enabled;
+        if clip_enabled {
+            self.enqueue_remote_clipboard(ClipboardPayload::Files(paths.clone()));
+        }
+        let names: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .collect();
+        self.inner.lock().unwrap().last_notice = Some(format!(
+            "接力文件已保存至接收目录并写入剪贴板：{}",
+            names.join("、")
+        ));
+        self.notify_ui();
+    }
+
+    fn handle_drag_relay_native_ended(&self, paths: Vec<PathBuf>) {
+        self.capture.set_dest_drag_relay_waiting(false);
+        let names: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .collect();
+        self.inner.lock().unwrap().last_notice = Some(format!(
+            "已完成跨屏接力拖拽（同时已保留副本至接收目录）：{}",
+            names.join("、")
+        ));
+        self.notify_ui();
+    }
+
     pub fn sync_clipboard_now(&self) {
         let is_connected = matches!(
             self.inner.lock().unwrap().session_state,
@@ -1199,6 +1398,7 @@ impl WinCoordinator {
         let mut reset_reason: Option<String> = None;
         let mut connected_platform: Option<PeerPlatform> = None;
         let mut connected_flag = false;
+        let mut seamless_relay_active: Option<bool> = None;
 
         {
             let mut st = self.inner.lock().unwrap();
@@ -1207,12 +1407,15 @@ impl WinCoordinator {
                 NetworkSessionState::Connected {
                     remote_name,
                     remote_platform,
+                    remote_protocol_version,
                     ..
                 } => {
                     st.connected_peer_name = remote_name.clone();
+                    st.connected_protocol_version = *remote_protocol_version;
                     st.last_notice = None;
                     connected_platform = Some(*remote_platform);
                     connected_flag = true;
+                    seamless_relay_active = Some(st.seamless_drag_relay_enabled && *remote_protocol_version >= 3);
                     if st.did_initiate_conn {
                         send_edge = Some(st.edge_towards_peer);
                     }
@@ -1220,10 +1423,14 @@ impl WinCoordinator {
                 }
                 NetworkSessionState::Idle => {
                     st.did_initiate_conn = false;
+                    st.connected_protocol_version = 2;
+                    seamless_relay_active = Some(false);
                     reset_reason = Some("对端已断开连接".into());
                 }
                 NetworkSessionState::Error(msg) => {
                     st.did_initiate_conn = false;
+                    st.connected_protocol_version = 2;
+                    seamless_relay_active = Some(false);
                     reset_reason = Some(msg.clone());
                 }
                 _ => {}
@@ -1232,6 +1439,10 @@ impl WinCoordinator {
 
         if let Some(plat) = connected_platform {
             self.injector.set_remote_platform(plat);
+        }
+        if let Some(relay_on) = seamless_relay_active {
+            self.capture.set_seamless_drag_relay_active(relay_on);
+            self.injector.set_seamless_drag_relay_active(relay_on);
         }
         if connected_flag {
             self.capture.set_connected(true);
@@ -1445,6 +1656,38 @@ impl WinCoordinator {
             | WireMessage::TransferError { .. } => {
                 self.transfer.handle_incoming_message(msg);
             }
+            WireMessage::DragRelayStart {
+                batch_id,
+                top_level_names,
+                total_bytes,
+            } => {
+                let is_controlled = matches!(self.inner.lock().unwrap().kvm_role, KvmRole::ControlledByPeer(_));
+                let is_local_physical = !is_controlled;
+                let (cx, cy) = if is_controlled {
+                    self.injector.set_drag_relay_receiving(true);
+                    self.injector.current_cursor_pos()
+                } else {
+                    self.capture.set_dest_drag_relay_waiting(true);
+                    let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                    unsafe {
+                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                    }
+                    (pt.x, pt.y)
+                };
+                self.drag_relay.begin_receiving(
+                    batch_id,
+                    &top_level_names,
+                    total_bytes,
+                    cx,
+                    cy,
+                    is_local_physical,
+                );
+            }
+            WireMessage::DragRelayCancel { batch_id } => {
+                self.drag_relay.cancel(Some(&batch_id));
+                self.injector.set_drag_relay_receiving(false);
+                self.capture.set_dest_drag_relay_waiting(false);
+            }
             WireMessage::HandshakeHello(_) | WireMessage::PairingDecision { .. } => {}
         }
     }
@@ -1530,6 +1773,25 @@ impl WinCoordinator {
     }
 
     fn handle_transfer_progress(&self, rec: TransferProgressRecord) {
+        if rec.direction == crate::transfer::TransferDirection::Receiving
+            && rec.purpose == TransferPurpose::DragRelay
+        {
+            match &rec.status {
+                TransferStatus::InProgress => {
+                    self.drag_relay
+                        .update_progress(&rec.id, rec.completed_bytes, rec.total_bytes);
+                }
+                TransferStatus::Completed => {
+                    self.drag_relay
+                        .complete_transfer(&rec.id, rec.saved_paths.clone());
+                }
+                TransferStatus::Failed(_) => {
+                    self.drag_relay.fail_transfer(&rec.id);
+                    self.injector.set_drag_relay_receiving(false);
+                    self.capture.set_dest_drag_relay_waiting(false);
+                }
+            }
+        }
         let mut status_note: Option<(bool, String)> = None;
         {
             let mut st = self.inner.lock().unwrap();
@@ -1596,15 +1858,19 @@ impl WinCoordinator {
                 self.inner.lock().unwrap().last_notice =
                     Some("已同步剪贴板文件（可直接 Ctrl+V 粘贴）".into());
             }
+            TransferPurpose::DragRelay => {}
         }
         self.notify_ui();
     }
 
     fn reset_kvm_and_transfers(&self, reason: &str) {
         self.capture.set_connected(false);
+        self.capture.set_dest_drag_relay_waiting(false);
         self.capture.clear_slave_cursor_hide();
         self.capture.set_controlling_remote(false, None);
+        self.injector.set_drag_relay_receiving(false);
         let _ = self.injector.end_remote_session();
+        self.drag_relay.cancel(None);
         self.update_edge_drop_anchor(None);
         self.post_force_hide_edge_overlay();
         self.inner.lock().unwrap().kvm_role = KvmRole::Idle;
@@ -1678,6 +1944,7 @@ fn load_settings(dir: &PathBuf, default_downloads: &PathBuf, default_shots: &Pat
     AppSettings {
         edge_towards_peer: ScreenEdge::Left,
         edge_drop_enabled: true,
+        seamless_drag_relay_enabled: true,
         clipboard_sync_enabled: true,
         smart_modifier_mapping: true,
         f1_screenshot_enabled: false,
@@ -1695,6 +1962,7 @@ fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
     let settings = AppSettings {
         edge_towards_peer: st.edge_towards_peer,
         edge_drop_enabled: st.edge_drop_enabled,
+        seamless_drag_relay_enabled: st.seamless_drag_relay_enabled,
         clipboard_sync_enabled: st.clipboard_sync_enabled,
         smart_modifier_mapping: st.smart_modifier_mapping,
         f1_screenshot_enabled: st.f1_screenshot_enabled,

@@ -535,8 +535,13 @@ public struct MainView: View {
                         isOn: $coordinator.isSubfolderPerPeerEnabled
                     )
                     ConsoleToggleRow(
+                        "跨屏无缝接力拖拽文件",
+                        subtitle: "拖着文件穿过屏幕边缘直接带入对端系统原生拖拽（同时保留副本到接收目录）",
+                        isOn: $coordinator.isSeamlessDragRelayEnabled
+                    )
+                    ConsoleToggleRow(
                         "开启屏幕边缘拖拽热区浮窗投送",
-                        subtitle: "拖着文件或文件夹靠近已连接设备的屏幕边缘自动浮出投送窗口",
+                        subtitle: "关闭无缝接力或连接旧版设备时，拖着文件靠近边缘自动浮出投送窗口",
                         isOn: $coordinator.isEdgeDropEnabled
                     )
                 }

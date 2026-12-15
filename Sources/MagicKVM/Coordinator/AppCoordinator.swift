@@ -255,6 +255,16 @@ public final class AppCoordinator: ObservableObject {
             }
         }
     }
+    @Published public var isSeamlessDragRelayEnabled: Bool {
+        didSet {
+            defaults.set(isSeamlessDragRelayEnabled, forKey: Keys.seamlessDragRelayEnabled)
+            inputCapture.isSeamlessDragRelayEnabled = isSeamlessDragRelayEnabled
+            inputInjector.isSeamlessDragRelayEnabled = isSeamlessDragRelayEnabled
+            if !isSeamlessDragRelayEnabled {
+                edgeDropPanel.hideStealthCapture()
+            }
+        }
+    }
     @Published public var isClipboardSyncEnabled: Bool {
         didSet {
             defaults.set(isClipboardSyncEnabled, forKey: Keys.clipboardSyncEnabled)
@@ -328,6 +338,7 @@ public final class AppCoordinator: ObservableObject {
     private let inputInjector: InputInjector
     private let clipboardBridge = ClipboardBridge()
     private let edgeDropPanel = EdgeDropPanel()
+    private let dragRelayController: DragRelayController
     private let screenshotManager = ScreenshotManager()
     public var excludedCaptureWindowNumbersProvider: (() -> Set<Int>)?
 
@@ -351,6 +362,7 @@ public final class AppCoordinator: ObservableObject {
     private enum Keys {
         static let edgeTowardsPeer = "MagicKVM.edgeTowardsPeer"
         static let edgeDropEnabled = "MagicKVM.edgeDropEnabled"
+        static let seamlessDragRelayEnabled = "MagicKVM.seamlessDragRelayEnabled"
         static let clipboardSyncEnabled = "MagicKVM.clipboardSyncEnabled"
         static let smartModifierMappingEnabled = "MagicKVM.smartModifierMappingEnabled"
         static let autoReconnectEnabled = "MagicKVM.autoReconnectEnabled"
@@ -382,6 +394,7 @@ public final class AppCoordinator: ObservableObject {
 
         let initialEdge = ScreenEdge(rawValue: defaults.string(forKey: Keys.edgeTowardsPeer) ?? "") ?? .right
         let initialDropEnabled = defaults.object(forKey: Keys.edgeDropEnabled) as? Bool ?? true
+        let initialSeamlessDragRelay = defaults.object(forKey: Keys.seamlessDragRelayEnabled) as? Bool ?? true
         let initialClipboardEnabled = defaults.object(forKey: Keys.clipboardSyncEnabled) as? Bool ?? true
         let initialSmartModifier = defaults.object(forKey: Keys.smartModifierMappingEnabled) as? Bool ?? true
         let initialAutoReconnect = defaults.object(forKey: Keys.autoReconnectEnabled) as? Bool ?? true
@@ -423,6 +436,7 @@ public final class AppCoordinator: ObservableObject {
         self.layoutGrid = loadedGrid
         self.edgeTowardsPeer = initialEdge
         self.isEdgeDropEnabled = initialDropEnabled
+        self.isSeamlessDragRelayEnabled = initialSeamlessDragRelay
         self.isClipboardSyncEnabled = initialClipboardEnabled
         self.isSmartModifierMappingEnabled = initialSmartModifier
         self.isAutoReconnectEnabled = initialAutoReconnect
@@ -444,13 +458,16 @@ public final class AppCoordinator: ObservableObject {
         self.fileTransferEngine = FileTransferEngine(dropDirectoryURL: savedDropDir)
         self.inputCapture = InputCapture(displayGeometry: displayGeometry)
         self.inputInjector = InputInjector(displayGeometry: displayGeometry)
+        self.dragRelayController = DragRelayController(displayGeometry: displayGeometry)
 
         self.inputCapture.edgeTowardsPeer = initialEdge
         self.inputCapture.isEdgeDropEnabled = initialDropEnabled
+        self.inputCapture.isSeamlessDragRelayEnabled = initialSeamlessDragRelay
         self.inputCapture.isF1ScreenshotEnabled = initialF1Screenshot
         self.inputCapture.isCmdShiftAScreenshotEnabled = initialCmdShiftAScreenshot
         self.inputCapture.edgeTolerance = CGFloat(initialEdgeTol)
         self.inputInjector.isSmartModifierMappingEnabled = initialSmartModifier
+        self.inputInjector.isSeamlessDragRelayEnabled = initialSeamlessDragRelay
         self.inputInjector.isF1ScreenshotEnabled = initialF1Screenshot
         self.inputInjector.isCmdShiftAScreenshotEnabled = initialCmdShiftAScreenshot
 
@@ -461,6 +478,31 @@ public final class AppCoordinator: ObservableObject {
         self.inputCapture.delegate = self
         self.inputInjector.delegate = self
         self.edgeDropPanel.dropDelegate = self
+        self.dragRelayController.onRequestLeftDownTrigger = { [weak self] isLocalPhysicalHold, quartzPoint in
+            guard let self else { return }
+            if isLocalPhysicalHold {
+                self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+                Self.postInjectedLocalLeftMouseDown(at: quartzPoint)
+            } else {
+                self.inputInjector.injectDragRelayLeftDown()
+            }
+        }
+        self.dragRelayController.onFallbackToClipboard = { [weak self] urls in
+            guard let self else { return }
+            self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            self.inputInjector.isDragRelayReceiving = false
+            if self.isClipboardSyncEnabled {
+                self.clipboardBridge.applyRemoteFileURLs(urls)
+            }
+            let names = urls.map(\.lastPathComponent).joined(separator: "、")
+            self.lastStatusNotice = "接力文件已保存至接收目录并写入剪贴板：\(names)"
+        }
+        self.dragRelayController.onNativeDragEnded = { [weak self] urls, _ in
+            guard let self else { return }
+            self.inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            let names = urls.map(\.lastPathComponent).joined(separator: "、")
+            self.lastStatusNotice = "已完成跨屏接力拖拽（同时已保留副本至接收目录）：\(names)"
+        }
         self.screenshotManager.delegate = self
         self.screenshotManager.onOverlayActiveChanged = { [weak self] active in
             self?.inputCapture.isScreenshotOverlayActive = active
@@ -1115,9 +1157,13 @@ public final class AppCoordinator: ObservableObject {
         }
         inputCapture.activeLocalEdgesMask = mask
 
+        var relayMask: UInt8 = 0
         var edgeTargets: [ScreenEdge: FastPeerTarget] = [:]
         for edge in ScreenEdge.allCases where (mask & edge.bitMask) != 0 {
             if let peer = peerForEdge(edge) {
+                if peer.protocolVersion >= 3 {
+                    relayMask |= edge.bitMask
+                }
                 let targetMask = layoutGrid.exitEdgesMask(for: peer.deviceID, activeIDs: activeIDs)
                 edgeTargets[edge] = FastPeerTarget(
                     peerID: peer.deviceID,
@@ -1126,6 +1172,7 @@ public final class AppCoordinator: ObservableObject {
                 )
             }
         }
+        inputCapture.seamlessRelayEdgesMask = relayMask
         var peerPlatforms: [String: PeerPlatform] = [:]
         var relayNeighbors: [String: [ScreenEdge: FastPeerTarget]] = [:]
         for peer in connectedPeers {
@@ -1205,6 +1252,8 @@ public final class AppCoordinator: ObservableObject {
         case .clipboardSync:
             clipboardBridge.applyRemoteFileURLs(urls)
             lastStatusNotice = "已同步剪贴板文件（可直接 ⌘V 粘贴）"
+        case .dragRelay:
+            break
         }
     }
 
@@ -1218,6 +1267,22 @@ public final class AppCoordinator: ObservableObject {
         } else {
             transferRecords.insert(record, at: 0)
             logTransferStatusTransition(record)
+        }
+        if record.direction == .receiving && record.purpose == .dragRelay {
+            switch record.status {
+            case .inProgress:
+                dragRelayController.updateProgress(
+                    batchID: record.id,
+                    completedBytes: record.completedBytes,
+                    totalBytes: record.totalBytes
+                )
+            case .completed:
+                dragRelayController.completeTransfer(batchID: record.id, urls: record.savedURLs)
+            case .failed(let reason):
+                dragRelayController.failTransfer(batchID: record.id, reason: reason)
+                inputInjector.isDragRelayReceiving = false
+                inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+            }
         }
         syncRuntimeDiagSnapshot()
     }
@@ -1241,10 +1306,13 @@ public final class AppCoordinator: ObservableObject {
 
     private func resetKVMAndTransfers(reason: String) {
         inputCapture.isConnected = false
+        inputCapture.isDestinationDragRelayWaitingLocalRelease = false
         inputCapture.setControllingRemote(false)
         inputCapture.setBeingControlledByRemote(false)
+        inputInjector.isDragRelayReceiving = false
         inputInjector.endRemoteSession(parkCursor: false)
         edgeDropPanel.hidePanel()
+        dragRelayController.cancel(batchID: nil)
         activeControlledPeerID = nil
         activeControllerPeerID = nil
         activeIncomingReturnEdge = nil
@@ -1561,6 +1629,33 @@ extension AppCoordinator: NetworkManagerDelegate {
                 senderSubfolder: isSubfolderPerPeerEnabled ? senderName : nil
             )
 
+        case .dragRelayStart(let batchID, let topLevelNames, let totalBytes):
+            let isControlledNow = (kvmRole == .controlledByPeer(peerName: senderName) || activeControllerPeerID == peerID)
+            let isLocalPhysical = !isControlledNow
+            if isControlledNow {
+                inputInjector.isDragRelayReceiving = true
+            } else {
+                inputCapture.isDestinationDragRelayWaitingLocalRelease = true
+            }
+            let initialPoint: CGPoint
+            if isControlledNow {
+                initialPoint = inputInjector.currentCursorPoint
+            } else {
+                initialPoint = CGEvent(source: nil)?.location ?? displayGeometry.mainDisplayBounds.origin
+            }
+            dragRelayController.beginReceiving(
+                batchID: batchID,
+                topLevelNames: topLevelNames,
+                totalBytes: totalBytes,
+                atQuartzPoint: initialPoint,
+                isLocalPhysicalHold: isLocalPhysical
+            )
+
+        case .dragRelayCancel(let batchID):
+            dragRelayController.cancel(batchID: batchID)
+            inputInjector.isDragRelayReceiving = false
+            inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+
         case .handshakeHello, .pairingDecision:
             break
         }
@@ -1604,6 +1699,7 @@ extension AppCoordinator: NetworkManagerDelegate {
         setFastControllerPeerID(peerID)
         networkManager.setActiveHIDTargetPeerID(nil)
         inputCapture.setControllingRemote(false)
+        inputInjector.seamlessRelayExitMask = (senderPeer?.protocolVersion ?? 2) >= 3 ? returnEdge.bitMask : 0
         edgeDropPanel.hidePanel()
         resetRemoteDragState()
 
@@ -1745,6 +1841,109 @@ extension AppCoordinator: InputCaptureDelegate {
     public func inputCaptureDidObserveLocalClipboardActivity() {
         pushClipboardIfChanged()
     }
+
+    public func inputCapture(_ capture: InputCapture, didCrossToRemoteWithFileDragOn edge: ScreenEdge, normalizedOffset: Double) {
+        guard let target = peerForEdge(edge) else { return }
+        let pb = NSPasteboard(name: .drag)
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        guard !urls.isEmpty else { return }
+        let staged = EdgeDropPanel.stageFileURLsForOutgoing(urls)
+        startOutgoingDragRelay(urls: staged.urls, cleanupDirectory: staged.cleanupDir, toPeerID: target.deviceID)
+    }
+
+    public func inputCapture(_ capture: InputCapture, didHitEdgeWithPromisedFileDragOn edge: ScreenEdge, at point: CGPoint, normalizedOffset: Double) {
+        guard let target = peerForEdge(edge) else { return }
+        let targetPeerID = target.deviceID
+        edgeDropPanel.showStealthCapture(
+            on: edge,
+            atQuartzPoint: point,
+            displayGeometry: displayGeometry,
+            onEntered: {
+                Self.postInjectedLocalLeftMouseUp(at: point)
+            },
+            onCaptured: { [weak self] capturedURLs, cleanupDir in
+                guard let self else {
+                    if let cleanupDir {
+                        try? FileManager.default.removeItem(at: cleanupDir)
+                    }
+                    return
+                }
+                guard !capturedURLs.isEmpty else { return }
+                self.inputCapture.enterRemoteHoldingLeftButton(edge: edge, normalizedOffset: normalizedOffset)
+                self.startOutgoingDragRelay(urls: capturedURLs, cleanupDirectory: cleanupDir, toPeerID: targetPeerID)
+            }
+        )
+        Self.postInjectedLocalLeftMouseDraggedNudge(at: point)
+    }
+
+    public func inputCapture(_ capture: InputCapture, didMoveLocalDestinationDragRelayTo point: CGPoint) {
+        dragRelayController.updateCursor(quartzPoint: point)
+    }
+
+    public func inputCaptureDidReleaseLocalDestinationDragRelay(_ capture: InputCapture) {
+        inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+        dragRelayController.handleButtonReleased()
+    }
+
+    public func inputCaptureDidCancelLocalDestinationDragRelay(_ capture: InputCapture) {
+        inputCapture.isDestinationDragRelayWaitingLocalRelease = false
+        dragRelayController.cancel(batchID: nil)
+    }
+
+    private func startOutgoingDragRelay(urls: [URL], cleanupDirectory: URL?, toPeerID targetID: String) {
+        let batchID = UUID().uuidString
+        let topNames = urls.map { $0.lastPathComponent }
+        let estimatedBytes: UInt64 = urls.reduce(0) { sum, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + UInt64(max(0, size))
+        }
+        networkManager.send(
+            .dragRelayStart(batchID: batchID, topLevelNames: topNames, totalBytes: estimatedBytes),
+            to: targetID
+        )
+        do {
+            _ = try fileTransferEngine.enqueueSend(
+                urls: urls,
+                purpose: .dragRelay,
+                targetPeerID: targetID,
+                cleanupDirectory: cleanupDirectory,
+                batchID: batchID
+            )
+            lastStatusNotice = nil
+        } catch {
+            networkManager.send(.dragRelayCancel(batchID: batchID), to: targetID)
+            if let cleanupDirectory {
+                try? FileManager.default.removeItem(at: cleanupDirectory)
+            }
+            lastStatusNotice = "接力拖拽失败: \(error.localizedDescription)"
+        }
+    }
+
+    private static func postInjectedLocalLeftMouseDown(at point: CGPoint) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+            ev.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private static func postInjectedLocalLeftMouseDraggedNudge(at point: CGPoint) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: point, mouseButton: .left) {
+            ev.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+            ev.setDoubleValueField(.mouseEventDeltaX, value: 0)
+            ev.setDoubleValueField(.mouseEventDeltaY, value: 0)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private static func postInjectedLocalLeftMouseUp(at point: CGPoint) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let ev = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+            ev.setIntegerValueField(.eventSourceUserData, value: InputInjector.injectedEventMagic)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
 }
 
 // MARK: - InputInjectorDelegate
@@ -1800,8 +1999,17 @@ extension AppCoordinator: InputInjectorDelegate {
             let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
             let hasPromise = dragPasteboard.availableType(from: promiseTypes) != nil
             isRemoteDraggingFiles = !(urls?.isEmpty ?? true) || hasPromise
+            inputInjector.setRemoteDragHasFiles(isRemoteDraggingFiles)
         }
         guard isRemoteDraggingFiles else { return }
+
+        // 无缝接力启用的边缘不再弹出旧版 EdgeDropPanel 大条
+        if isSeamlessDragRelayEnabled {
+            let effectiveFallbackMask = (exitEdgesMask | (activeIncomingReturnEdge?.bitMask ?? 0)) & ~(activeIncomingReturnEdge?.bitMask ?? 0)
+            if effectiveFallbackMask == 0 {
+                return
+            }
+        }
 
         let effectiveMask = exitEdgesMask | (activeIncomingReturnEdge?.bitMask ?? 0)
         if let activeEdge = activeRemoteDropEdge {
@@ -1868,6 +2076,48 @@ extension AppCoordinator: InputInjectorDelegate {
             edgeDropTargetPeerID = nil
         }
         edgeDropPanel.hidePanelIfNotHovered()
+    }
+
+    public func inputInjector(_ injector: InputInjector, didUpdateDragRelayCursorPoint point: CGPoint) {
+        dragRelayController.updateCursor(quartzPoint: point)
+    }
+
+    public func inputInjectorDidReleaseDragRelayButton(_ injector: InputInjector) {
+        dragRelayController.handleButtonReleased()
+    }
+
+    public func inputInjector(
+        _ injector: InputInjector,
+        didCrossExitEdgeWithFileDrag edge: ScreenEdge,
+        isMultiProtocol: Bool,
+        normalizedOffset: Double,
+        previousCursorPoint: CGPoint,
+        parkedHidePoint: CGPoint
+    ) {
+        let controllerID = activeControllerPeerID ?? connectedPeers.first?.deviceID
+        let pb = NSPasteboard(name: .drag)
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+
+        activeControllerPeerID = nil
+        activeIncomingReturnEdge = nil
+        setFastControllerPeerID(nil)
+        resetRemoteDragState()
+        edgeDropPanel.hidePanel()
+        inputCapture.setBeingControlledByRemote(false)
+        inputCapture.showSlaveExitCursorShield(from: previousCursorPoint, at: parkedHidePoint)
+        kvmRole = .idle
+
+        if let controllerID {
+            if isMultiProtocol {
+                networkManager.send(.leaveRemoteEdge(exitEdge: edge, normalizedPos: normalizedOffset), to: controllerID)
+            } else {
+                networkManager.send(.leaveRemote(normalizedPos: normalizedOffset), to: controllerID)
+            }
+            if !urls.isEmpty {
+                let staged = EdgeDropPanel.stageFileURLsForOutgoing(urls)
+                startOutgoingDragRelay(urls: staged.urls, cleanupDirectory: staged.cleanupDir, toPeerID: controllerID)
+            }
+        }
     }
 }
 

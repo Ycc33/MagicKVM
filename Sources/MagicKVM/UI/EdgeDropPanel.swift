@@ -17,6 +17,8 @@ public final class EdgeDropPanel: NSPanel {
     private var targetDeviceName: String = "对端 Mac"
     private var pendingHideAfterDrag: Bool = false
     private var currentQuartzFrame: CGRect = .zero
+    private var stealthCaptureCallback: (([URL], URL?) -> Void)?
+    private var stealthEnteredCallback: (() -> Void)?
 
     public init() {
         super.init(
@@ -35,6 +37,10 @@ public final class EdgeDropPanel: NSPanel {
         dropView.onHoverChanged = { [weak self] hovering in
             guard let self else { return }
             self.isDragHovering = hovering
+            if hovering, let enteredCb = self.stealthEnteredCallback {
+                self.stealthEnteredCallback = nil
+                enteredCb()
+            }
             if !hovering && self.pendingHideAfterDrag {
                 self.hidePanel()
             }
@@ -44,8 +50,14 @@ public final class EdgeDropPanel: NSPanel {
         }
         dropView.onDropURLs = { [weak self] urls, cleanupDir in
             guard let self else { return }
+            let stealthCb = self.stealthCaptureCallback
+            self.stealthCaptureCallback = nil
             self.hidePanel()
-            self.dropDelegate?.edgeDropPanel(self, didReceiveDroppedURLs: urls, cleanupDirectory: cleanupDir)
+            if let stealthCb {
+                stealthCb(urls, cleanupDir)
+            } else {
+                self.dropDelegate?.edgeDropPanel(self, didReceiveDroppedURLs: urls, cleanupDirectory: cleanupDir)
+            }
         }
         contentView = dropView
     }
@@ -56,6 +68,11 @@ public final class EdgeDropPanel: NSPanel {
         displayGeometry: DisplayGeometry,
         targetDeviceName: String
     ) {
+        self.stealthCaptureCallback = nil
+        self.alphaValue = 1.0
+        self.hasShadow = true
+        self.level = .popUpMenu
+        self.dropView.isStealthMode = false
         self.pendingHideAfterDrag = false
         if isVisible && currentEdge == edge {
             if let cursorPoint {
@@ -139,6 +156,44 @@ public final class EdgeDropPanel: NSPanel {
         orderFrontRegardless()
     }
 
+    /// 无缝接力拖拽遇到文件承诺（NSFilePromiseReceiver）或不可直接读取的沙盒容器文件时，
+    /// 在光标下方弹出极微隐形捕获窗接住系统 `performDragOperation` 授权窗口完成同步暂存
+    public func showStealthCapture(
+        on edge: ScreenEdge,
+        atQuartzPoint cursorPoint: CGPoint,
+        displayGeometry: DisplayGeometry,
+        onEntered: (() -> Void)? = nil,
+        onCaptured: @escaping ([URL], URL?) -> Void
+    ) {
+        self.stealthEnteredCallback = onEntered
+        self.stealthCaptureCallback = onCaptured
+        self.currentEdge = edge
+        self.pendingHideAfterDrag = false
+        self.isDragHovering = false
+        self.dropView.isStealthMode = true
+        self.hasShadow = false
+        self.level = .screenSaver
+        self.alphaValue = 0.01
+
+        let size: CGFloat = 24
+        let quartzFrame = CGRect(
+            x: cursorPoint.x - size * 0.5,
+            y: cursorPoint.y - size * 0.5,
+            width: size,
+            height: size
+        )
+        self.currentQuartzFrame = quartzFrame
+        setFrame(displayGeometry.quartzToAppKitRect(quartzFrame), display: true)
+        orderFrontRegardless()
+    }
+
+    public func hideStealthCapture() {
+        guard stealthCaptureCallback != nil || stealthEnteredCallback != nil || dropView.isStealthMode else { return }
+        stealthCaptureCallback = nil
+        stealthEnteredCallback = nil
+        hidePanel()
+    }
+
     /// 松手瞬间若鼠标正悬停于投送条内，延迟到系统原生 CoreDrag 完成投递后再隐藏，避免抢先 orderOut 导致投递被取消
     public func hidePanelIfNotHovered() {
         if isDragHovering {
@@ -151,8 +206,19 @@ public final class EdgeDropPanel: NSPanel {
     public func hidePanel() {
         isDragHovering = false
         pendingHideAfterDrag = false
+        stealthCaptureCallback = nil
+        stealthEnteredCallback = nil
+        dropView.isStealthMode = false
+        alphaValue = 1.0
+        hasShadow = true
+        level = .popUpMenu
         dropView.configure(edge: currentEdge, targetDeviceName: targetDeviceName, isHovered: false)
         orderOut(nil)
+    }
+
+    /// 将来自沙盒临时目录（如 `.../drag/`）或小体积文件的拖放 URL 同步克隆/读取到应用缓存暂存目录
+    public static func stageFileURLsForOutgoing(_ urls: [URL]) -> (urls: [URL], cleanupDir: URL?) {
+        EdgeDropTargetView.stageDroppedURLsIfNeeded(urls)
     }
 }
 
@@ -160,6 +226,7 @@ private final class EdgeDropTargetView: NSView {
     var onDropURLs: (([URL], URL?) -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
     var onDragSessionEnded: (() -> Void)?
+    var isStealthMode: Bool = false
 
     private let promiseQueue: OperationQueue = {
         let q = OperationQueue()
@@ -267,7 +334,9 @@ private final class EdgeDropTargetView: NSView {
             onHoverChanged?(false)
             return []
         }
-        configure(edge: edge, targetDeviceName: targetName, isHovered: true)
+        if !isStealthMode {
+            configure(edge: edge, targetDeviceName: targetName, isHovered: true)
+        }
         onHoverChanged?(true)
         return .copy
     }
@@ -277,13 +346,17 @@ private final class EdgeDropTargetView: NSView {
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        if !isStealthMode {
+            configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        }
         onHoverChanged?(false)
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let pb = sender.draggingPasteboard
-        configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        if !isStealthMode {
+            configure(edge: edge, targetDeviceName: targetName, isHovered: false)
+        }
         onHoverChanged?(false)
 
         if let promises = pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
@@ -322,7 +395,7 @@ private final class EdgeDropTargetView: NSView {
 
         let urls = extractFileURLs(from: pb)
         guard !urls.isEmpty else { return false }
-        let staged = stageDroppedURLsIfNeeded(urls)
+        let staged = Self.stageDroppedURLsIfNeeded(urls)
         onDropURLs?(staged.urls, staged.cleanupDir)
         return true
     }
@@ -355,7 +428,7 @@ private final class EdgeDropTargetView: NSView {
 
     /// 在 performDragOperation 同步回调窗口内把沙盒临时拖拽文件（如微信 `.../drag/`）复制/克隆到应用缓存目录，
     /// 避免系统在拖拽会话结束后立即回收临时沙盒授权或清理临时文件导致后续读取报无权限错误。
-    private func stageDroppedURLsIfNeeded(_ urls: [URL]) -> (urls: [URL], cleanupDir: URL?) {
+    static func stageDroppedURLsIfNeeded(_ urls: [URL]) -> (urls: [URL], cleanupDir: URL?) {
         let stageDir = Self.makeStagingDirectory()
         let base = stageDir.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)

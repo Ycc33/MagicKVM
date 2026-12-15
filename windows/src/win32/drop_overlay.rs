@@ -74,6 +74,7 @@ struct DropTargetCom {
     hwnd: HWND,
     state: Arc<Mutex<DropVisualState>>,
     on_drop: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>,
+    on_relay_enter: Arc<dyn Fn(Vec<PathBuf>, ScreenEdge) + Send + Sync>,
 }
 
 struct DropVisualState {
@@ -81,6 +82,7 @@ struct DropVisualState {
     hovered: bool,
     pending_hide: bool,
     visible: bool,
+    relay_sensor_mode: bool,
     edge: ScreenEdge,
     last_rect: RECT,
 }
@@ -136,12 +138,29 @@ unsafe extern "system" fn dt_drag_enter(
 ) -> HRESULT {
     let paths = extract_hdrop_paths(data_obj);
     let has_files = !paths.is_empty();
+    let (is_sensor, edge) = {
+        let mut st = (*this).state.lock().unwrap();
+        if st.relay_sensor_mode && has_files {
+            st.hovered = false;
+            st.pending_hide = false;
+            st.visible = false;
+            st.relay_sensor_mode = false;
+            (true, st.edge)
+        } else {
+            st.hovered = has_files;
+            (false, st.edge)
+        }
+    };
+    if is_sensor {
+        if !effect.is_null() {
+            *effect = DROPEFFECT_NONE;
+        }
+        let _ = ShowWindow((*this).hwnd, SW_HIDE);
+        ((*this).on_relay_enter)(paths, edge);
+        return S_OK;
+    }
     if !effect.is_null() {
         *effect = if has_files { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
-    }
-    {
-        let mut st = (*this).state.lock().unwrap();
-        st.hovered = has_files;
     }
     let _ = InvalidateRect((*this).hwnd, std::ptr::null(), 1);
     S_OK
@@ -263,12 +282,16 @@ unsafe impl Sync for EdgeDropOverlay {}
 
 impl EdgeDropOverlay {
     /// 必须在主 UI 线程（已调用 OleInitialize）中创建
-    pub fn create(on_drop: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>) -> Self {
+    pub fn create(
+        on_drop: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>,
+        on_relay_enter: Arc<dyn Fn(Vec<PathBuf>, ScreenEdge) + Send + Sync>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(DropVisualState {
             target_name: "对端设备".into(),
             hovered: false,
             pending_hide: false,
             visible: false,
+            relay_sensor_mode: false,
             edge: ScreenEdge::Right,
             last_rect: RECT {
                 left: 0,
@@ -414,6 +437,7 @@ impl EdgeDropOverlay {
                     hwnd,
                     state: Arc::clone(&state),
                     on_drop,
+                    on_relay_enter,
                 });
                 drop_ptr = Box::into_raw(com_obj);
                 let _ = RegisterDragDrop(hwnd, drop_ptr as *mut _);
@@ -504,6 +528,7 @@ impl EdgeDropOverlay {
             st.hovered = false;
             st.pending_hide = false;
             st.visible = true;
+            st.relay_sensor_mode = false;
             st.edge = edge;
             st.last_rect = RECT {
                 left: x,
@@ -514,10 +539,77 @@ impl EdgeDropOverlay {
         }
 
         unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, 0, 232, LWA_ALPHA);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             let _ = InvalidateRect(self.hwnd, std::ptr::null(), 1);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             // 若用户左键仍在拖拽中，立即补发一帧当前位置 0 位移移动事件使 OLE DoDragDrop 触发 DragEnter
+            if (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 {
+                crate::win32::input_inject::nudge_cursor_for_ole_drag(display);
+            }
+        }
+    }
+
+    /// 无缝接力拖拽模式：在屏幕边缘放置极细（6px）全透明感应带，一旦 DragEnter 捕获到 CF_HDROP 文件列表即刻切屏接力
+    pub fn show_relay_sensor(
+        &self,
+        edge: ScreenEdge,
+        cursor_pos: Option<(i32, i32)>,
+        display: &DisplayGeometry,
+    ) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let b = display.virtual_bounds();
+        let thickness = 6i32;
+        let span_v = (b.height * 0.55).min(520.0).max(240.0) as i32;
+        let span_h = (b.width * 0.45).min(560.0).max(260.0) as i32;
+        let (x, y, w, h) = match edge {
+            ScreenEdge::Left => {
+                let anchor_y = cursor_pos.map(|p| p.1).unwrap_or_else(|| b.mid_y().round() as i32);
+                let min_y = b.min_y() as i32;
+                let max_y = (b.max_y() as i32 - span_v).max(min_y);
+                (b.min_x() as i32, (anchor_y - span_v / 2).clamp(min_y, max_y), thickness, span_v)
+            }
+            ScreenEdge::Right => {
+                let anchor_y = cursor_pos.map(|p| p.1).unwrap_or_else(|| b.mid_y().round() as i32);
+                let min_y = b.min_y() as i32;
+                let max_y = (b.max_y() as i32 - span_v).max(min_y);
+                (b.max_x() as i32 - thickness, (anchor_y - span_v / 2).clamp(min_y, max_y), thickness, span_v)
+            }
+            ScreenEdge::Top => {
+                let anchor_x = cursor_pos.map(|p| p.0).unwrap_or_else(|| b.mid_x().round() as i32);
+                let min_x = b.min_x() as i32;
+                let max_x = (b.max_x() as i32 - span_h).max(min_x);
+                ((anchor_x - span_h / 2).clamp(min_x, max_x), b.min_y() as i32, span_h, thickness)
+            }
+            ScreenEdge::Bottom => {
+                let anchor_x = cursor_pos.map(|p| p.0).unwrap_or_else(|| b.mid_x().round() as i32);
+                let min_x = b.min_x() as i32;
+                let max_x = (b.max_x() as i32 - span_h).max(min_x);
+                ((anchor_x - span_h / 2).clamp(min_x, max_x), b.max_y() as i32 - thickness, span_h, thickness)
+            }
+        };
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.hovered = false;
+            st.pending_hide = false;
+            st.visible = true;
+            st.relay_sensor_mode = true;
+            st.edge = edge;
+            st.last_rect = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+        }
+
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, 0, 1, LWA_ALPHA);
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             if (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 {
                 crate::win32::input_inject::nudge_cursor_for_ole_drag(display);
             }

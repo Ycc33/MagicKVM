@@ -27,6 +27,7 @@ pub enum NetworkSessionState {
         remote_name: String,
         remote_platform: PeerPlatform,
         remote_public_key: String,
+        remote_protocol_version: i32,
         pairing_code: String,
         local_accepted: bool,
         remote_accepted: bool,
@@ -36,6 +37,7 @@ pub enum NetworkSessionState {
         remote_name: String,
         remote_platform: PeerPlatform,
         remote_public_key: String,
+        remote_protocol_version: i32,
     },
     Error(String),
 }
@@ -695,6 +697,7 @@ impl PeerNetworkManager {
                 conn: Arc<PeerConnection>,
                 peer: TrustedPeer,
                 platform: PeerPlatform,
+                protocol_version: i32,
             },
         }
 
@@ -709,6 +712,7 @@ impl PeerNetworkManager {
                     remote_name,
                     remote_platform,
                     remote_public_key,
+                    remote_protocol_version,
                     pairing_code,
                     remote_accepted,
                     ..
@@ -732,6 +736,7 @@ impl PeerNetworkManager {
                                 last_seen_at: 0.0,
                             },
                             platform: remote_platform,
+                            protocol_version: remote_protocol_version,
                         }
                     } else {
                         let next_state = NetworkSessionState::AwaitingPairing {
@@ -739,6 +744,7 @@ impl PeerNetworkManager {
                             remote_name,
                             remote_platform,
                             remote_public_key,
+                            remote_protocol_version,
                             pairing_code,
                             local_accepted: true,
                             remote_accepted: false,
@@ -765,9 +771,9 @@ impl PeerNetworkManager {
                 conn.send(WireMessage::PairingDecision { accepted: true });
                 self.observer.on_session_state(next_state);
             }
-            Action::TrustAndConnect { conn, peer, platform } => {
+            Action::TrustAndConnect { conn, peer, platform, protocol_version } => {
                 conn.send(WireMessage::PairingDecision { accepted: true });
-                self.finalize_trust(peer, platform);
+                self.finalize_trust(peer, platform, protocol_version);
             }
         }
     }
@@ -921,6 +927,7 @@ impl PeerNetworkManager {
                     remote_name: hello.device_name,
                     remote_platform: hello.platform,
                     remote_public_key: hello.identity_public_key_base64,
+                    remote_protocol_version: hello.protocol_version,
                     pairing_code,
                     local_accepted: auto_trusted,
                     remote_accepted: false,
@@ -977,6 +984,7 @@ impl PeerNetworkManager {
                 remote_name: hello.device_name,
                 remote_platform: hello.platform,
                 remote_public_key: hello.identity_public_key_base64,
+                remote_protocol_version: hello.protocol_version,
                 pairing_code,
                 local_accepted: auto_trusted,
                 remote_accepted: false,
@@ -1018,7 +1026,7 @@ impl PeerNetworkManager {
             None,
             Rejected(Option<Arc<PeerConnection>>),
             State(NetworkSessionState),
-            Finalize(TrustedPeer, PeerPlatform),
+            Finalize(TrustedPeer, PeerPlatform, i32),
         }
 
         let outcome = {
@@ -1029,6 +1037,7 @@ impl PeerNetworkManager {
                     remote_name,
                     remote_platform,
                     remote_public_key,
+                    remote_protocol_version,
                     pairing_code,
                     local_accepted,
                     ..
@@ -1052,6 +1061,7 @@ impl PeerNetworkManager {
                                 last_seen_at: 0.0,
                             },
                             remote_platform,
+                            remote_protocol_version,
                         )
                     } else {
                         let next = NetworkSessionState::AwaitingPairing {
@@ -1059,6 +1069,7 @@ impl PeerNetworkManager {
                             remote_name,
                             remote_platform,
                             remote_public_key,
+                            remote_protocol_version,
                             pairing_code,
                             local_accepted: false,
                             remote_accepted: true,
@@ -1081,11 +1092,13 @@ impl PeerNetworkManager {
                     .on_session_state(NetworkSessionState::Error("对端拒绝了配对请求".into()));
             }
             Outcome::State(s) => self.observer.on_session_state(s),
-            Outcome::Finalize(peer, platform) => self.finalize_trust(peer, platform),
+            Outcome::Finalize(peer, platform, protocol_version) => {
+                self.finalize_trust(peer, platform, protocol_version)
+            }
         }
     }
 
-    fn finalize_trust(&self, peer: TrustedPeer, platform: PeerPlatform) {
+    fn finalize_trust(&self, peer: TrustedPeer, platform: PeerPlatform, protocol_version: i32) {
         match self.trusted_store.trust(peer.clone()) {
             Ok(()) => {
                 {
@@ -1099,13 +1112,14 @@ impl PeerNetworkManager {
                 let short_id: String = peer.device_id.chars().take(8).collect();
                 crate::diagnostics::info(
                     "net.peer",
-                    &format!("已连接设备: peer={}({short_id}) platform={}", peer.device_name, platform.display_name()),
+                    &format!("已连接设备: peer={}({short_id}) platform={} proto=v{protocol_version}", peer.device_name, platform.display_name()),
                 );
                 self.set_state(NetworkSessionState::Connected {
                     remote_device_id: peer.device_id,
                     remote_name: peer.device_name,
                     remote_platform: platform,
                     remote_public_key: peer.identity_public_key_base64,
+                    remote_protocol_version: protocol_version,
                 });
             }
             Err(e) => {

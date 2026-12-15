@@ -33,6 +33,8 @@ use crate::win32::input_inject::INJECTED_EVENT_MAGIC;
 
 const EDGE_SHOW_THRESHOLD: f64 = 96.0;
 const EDGE_HIDE_THRESHOLD: f64 = 160.0;
+const RELAY_SENSOR_SHOW_THRESHOLD: f64 = 48.0;
+const RELAY_SENSOR_HIDE_THRESHOLD: f64 = 96.0;
 const WM_APP_UPDATE_PARK: u32 = WM_APP + 51;
 
 pub trait InputCaptureObserver: Send + Sync {
@@ -41,6 +43,9 @@ pub trait InputCaptureObserver: Send + Sync {
     fn on_remote_hid(&self, msg: WireMessage);
     fn on_edge_drag_hover(&self, edge: ScreenEdge, cursor_x: i32, cursor_y: i32, near_edge: bool);
     fn on_end_file_drag(&self);
+    fn on_local_dest_drag_relay_move(&self, x: i32, y: i32);
+    fn on_local_dest_drag_relay_release(&self);
+    fn on_local_dest_drag_relay_cancel(&self);
 }
 
 struct ClickTracker {
@@ -88,6 +93,8 @@ pub struct InputCapture {
     is_connected: AtomicBool,
     is_controlling_remote: AtomicBool,
     is_edge_drop_enabled: AtomicBool,
+    is_seamless_drag_relay_active: AtomicBool,
+    dest_drag_relay_waiting: AtomicBool,
     edge_towards_peer: AtomicU8,
     park_x: AtomicI32,
     park_y: AtomicI32,
@@ -118,6 +125,8 @@ impl InputCapture {
             is_connected: AtomicBool::new(false),
             is_controlling_remote: AtomicBool::new(false),
             is_edge_drop_enabled: AtomicBool::new(true),
+            is_seamless_drag_relay_active: AtomicBool::new(false),
+            dest_drag_relay_waiting: AtomicBool::new(false),
             edge_towards_peer: AtomicU8::new(edge_to_u8(ScreenEdge::Right)),
             park_x: AtomicI32::new(0),
             park_y: AtomicI32::new(0),
@@ -161,6 +170,36 @@ impl InputCapture {
         self.is_edge_drop_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             self.reset_drag_state();
+        }
+    }
+
+    pub fn set_seamless_drag_relay_active(&self, active: bool) {
+        self.is_seamless_drag_relay_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn set_dest_drag_relay_waiting(&self, waiting: bool) {
+        self.dest_drag_relay_waiting.store(waiting, Ordering::SeqCst);
+    }
+
+    pub fn enter_remote_holding_left_button(&self) {
+        self.remote_button_mask.store(0x01, Ordering::SeqCst);
+        self.has_last_local.store(false, Ordering::SeqCst);
+        self.slave_cursor_hidden.store(false, Ordering::SeqCst);
+        self.reset_drag_state();
+        let primary = self.display.primary_bounds();
+        let px = primary.mid_x().round() as i32;
+        let py = primary.mid_y().round() as i32;
+        self.park_x.store(px, Ordering::SeqCst);
+        self.park_y.store(py, Ordering::SeqCst);
+        unsafe {
+            let _ = SetCursorPos(px, py);
+        }
+        self.is_controlling_remote.store(true, Ordering::SeqCst);
+        let tid = self.hook_thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_UPDATE_PARK, 1, 0);
+            }
         }
     }
 
@@ -426,6 +465,9 @@ impl InputCapture {
                 false
             }
             WM_LBUTTONUP => {
+                if self.dest_drag_relay_waiting.swap(false, Ordering::SeqCst) {
+                    self.observer.on_local_dest_drag_relay_release();
+                }
                 self.has_last_local.store(false, Ordering::SeqCst);
                 self.has_drag_start.store(false, Ordering::SeqCst);
                 if self.left_dragging_local.swap(false, Ordering::SeqCst)
@@ -437,6 +479,9 @@ impl InputCapture {
                 false
             }
             WM_MOUSEMOVE => {
+                if self.dest_drag_relay_waiting.load(Ordering::SeqCst) {
+                    self.observer.on_local_dest_drag_relay_move(info.pt.x, info.pt.y);
+                }
                 if crate::win32::snipaste::is_snip_overlay_active() {
                     self.has_last_local.store(false, Ordering::SeqCst);
                     return false;
@@ -452,24 +497,27 @@ impl InputCapture {
 
                 let is_lbutton_down = unsafe { (GetKeyState(0x01) as u16 & 0x8000) != 0 };
                 if is_lbutton_down {
-                    // 拖动靠近跨屏边缘时唤出 EdgeDropWindow
+                    // 拖动靠近跨屏边缘时唤出 EdgeDropWindow（或无缝接力隐形感应带）
                     if self.is_edge_drop_enabled.load(Ordering::SeqCst) {
                         let showing = self.drop_panel_showing.load(Ordering::SeqCst);
                         let moved_enough = if self.has_drag_start.load(Ordering::SeqCst) {
                             let sx = self.drag_start_x.load(Ordering::SeqCst) as f64;
                             let sy = self.drag_start_y.load(Ordering::SeqCst) as f64;
-                            ((x as f64 - sx).hypot(y as f64 - sy)) >= 16.0
+                            ((x as f64 - sx).hypot(y as f64 - sy)) >= 12.0
                         } else {
                             true
                         };
+                        let seamless = self.is_seamless_drag_relay_active.load(Ordering::SeqCst);
+                        let show_thresh = if seamless { RELAY_SENSOR_SHOW_THRESHOLD } else { EDGE_SHOW_THRESHOLD };
+                        let hide_thresh = if seamless { RELAY_SENSOR_HIDE_THRESHOLD } else { EDGE_HIDE_THRESHOLD };
                         if !showing {
                             if moved_enough
-                                && is_near_edge(x as f64, y as f64, bounds, active_edge, EDGE_SHOW_THRESHOLD)
+                                && is_near_edge(x as f64, y as f64, bounds, active_edge, show_thresh)
                             {
                                 self.drop_panel_showing.store(true, Ordering::SeqCst);
                                 self.observer.on_edge_drag_hover(active_edge, x, y, true);
                             }
-                        } else if !is_near_edge(x as f64, y as f64, bounds, active_edge, EDGE_HIDE_THRESHOLD) {
+                        } else if !is_near_edge(x as f64, y as f64, bounds, active_edge, hide_thresh) {
                             self.drop_panel_showing.store(false, Ordering::SeqCst);
                             self.observer.on_edge_drag_hover(active_edge, x, y, false);
                         } else {
@@ -523,6 +571,14 @@ impl InputCapture {
             return false;
         }
         if !self.is_controlling_remote.load(Ordering::SeqCst) {
+            if self.dest_drag_relay_waiting.load(Ordering::SeqCst) {
+                let msg_type = wparam as u32;
+                if (msg_type == WM_KEYDOWN || msg_type == WM_SYSKEYDOWN) && info.vkCode as u16 == VK_ESCAPE {
+                    self.dest_drag_relay_waiting.store(false, Ordering::SeqCst);
+                    self.observer.on_local_dest_drag_relay_cancel();
+                    return true;
+                }
+            }
             return false;
         }
 

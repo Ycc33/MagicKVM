@@ -155,10 +155,19 @@ impl FileTransferEngine {
     }
 
     pub fn enqueue_send(&self, paths: &[PathBuf], purpose: TransferPurpose) -> Result<TransferProgressRecord, String> {
+        self.enqueue_send_with_id(paths, purpose, None)
+    }
+
+    pub fn enqueue_send_with_id(
+        &self,
+        paths: &[PathBuf],
+        purpose: TransferPurpose,
+        custom_batch_id: Option<String>,
+    ) -> Result<TransferProgressRecord, String> {
         if paths.is_empty() {
             return Err("未选择任何可传输的文件或文件夹".into());
         }
-        let batch_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let batch_id = custom_batch_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string().to_uppercase());
         let (manifest, source_files) = build_manifest(&batch_id, purpose, paths)?;
         let initial = TransferProgressRecord {
             id: batch_id,
@@ -231,7 +240,7 @@ impl FileTransferEngine {
     fn handle_manifest(&self, manifest: TransferManifest) {
         let mut st = self.state.lock().unwrap();
         let root_dir = match manifest.purpose {
-            TransferPurpose::DropZone => st.drop_dir.clone(),
+            TransferPurpose::DropZone | TransferPurpose::DragRelay => st.drop_dir.clone(),
             TransferPurpose::ClipboardSync => st.clipboard_cache_root.join(&manifest.batch_id),
         };
 
@@ -244,7 +253,10 @@ impl FileTransferEngine {
                 if !is_safe_single_component(name) {
                     return Err(format!("拒绝不安全的相对路径: {name}"));
                 }
-                let unique = if manifest.purpose == TransferPurpose::DropZone {
+                let unique = if matches!(
+                    manifest.purpose,
+                    TransferPurpose::DropZone | TransferPurpose::DragRelay
+                ) {
                     unique_destination_path(&root_dir, name)
                 } else {
                     root_dir.join(name)
@@ -978,6 +990,50 @@ mod tests {
             .expect("expected completed outgoing progress record");
         assert_eq!(completed.saved_paths, vec![src]);
         assert_eq!(completed.saved_paths.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drag_relay_retains_permanent_copy_with_dedup_name() {
+        let dir = std::env::temp_dir().join(format!("magickvm-relay-test-{}", uuid::Uuid::new_v4()));
+        let src_dir = dir.join("src");
+        let drop_dir = dir.join("drop");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&drop_dir).unwrap();
+
+        let src = src_dir.join("hello.txt");
+        fs::write(&src, b"drag-relay-payload").unwrap();
+        fs::write(drop_dir.join("hello.txt"), b"existing").unwrap();
+
+        let sink_tx = Arc::new(TestSink {
+            records: Mutex::new(Vec::new()),
+        });
+        let sink_rx = Arc::new(TestSink {
+            records: Mutex::new(Vec::new()),
+        });
+        let sender = FileTransferEngine::new(src_dir.clone(), src_dir, sink_tx);
+        let receiver = FileTransferEngine::new(drop_dir.clone(), drop_dir, sink_rx.clone());
+
+        sender
+            .enqueue_send_with_id(&[src], TransferPurpose::DragRelay, Some("BATCH-RELAY".into()))
+            .unwrap();
+        while let Some(msg) = sender.next_outgoing_message() {
+            receiver.handle_incoming_message(msg);
+        }
+
+        let rx_records = sink_rx.records.lock().unwrap();
+        let completed = rx_records
+            .iter()
+            .find(|r| r.direction == TransferDirection::Receiving && r.status == TransferStatus::Completed)
+            .expect("expected completed DragRelay receive record");
+        assert_eq!(completed.purpose, TransferPurpose::DragRelay);
+        assert_eq!(completed.saved_paths.len(), 1);
+        assert_ne!(
+            completed.saved_paths[0].file_name().unwrap().to_string_lossy(),
+            "hello.txt"
+        );
+        assert_eq!(fs::read(&completed.saved_paths[0]).unwrap(), b"drag-relay-payload");
 
         let _ = fs::remove_dir_all(&dir);
     }

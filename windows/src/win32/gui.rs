@@ -142,6 +142,7 @@ enum UiAction {
     ToggleSmartKeys,
     ToggleAutoReconnect,
     ToggleEdgeDrop,
+    ToggleSeamlessDragRelay,
     ToggleDiagnosticLog,
     ExportLogs,
     OpenLogDir,
@@ -368,9 +369,15 @@ pub fn run_gui() {
     };
 
     let coord_drop = Arc::clone(&coord);
-    let overlay = EdgeDropOverlay::create(Arc::new(move |paths| {
-        coord_drop.send_files(paths);
-    }));
+    let coord_relay = Arc::clone(&coord);
+    let overlay = EdgeDropOverlay::create(
+        Arc::new(move |paths| {
+            coord_drop.send_files(paths);
+        }),
+        Arc::new(move |paths, edge| {
+            coord_relay.handle_relay_drag_enter(paths, edge);
+        }),
+    );
 
     let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
     let win_title = to_w("MagicKVM — 多设备跨屏控制 · 截图标注 · 文件直传");
@@ -550,8 +557,12 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_EDGE_DROP_SHOW => {
             if let Some(cell) = GUI_STATE.get() {
                 if let Some(st) = cell.lock().unwrap().as_ref() {
-                    if let Some((edge, cursor_pos, remote_name)) = st.coord.edge_drop_context() {
-                        st.overlay.show(edge, cursor_pos, &st.coord.display, &remote_name);
+                    if let Some((edge, cursor_pos, remote_name, use_seamless_relay)) = st.coord.edge_drop_context() {
+                        if use_seamless_relay {
+                            st.overlay.show_relay_sensor(edge, cursor_pos, &st.coord.display);
+                        } else {
+                            st.overlay.show(edge, cursor_pos, &st.coord.display, &remote_name);
+                        }
                     }
                 }
             }
@@ -1163,6 +1174,10 @@ unsafe fn execute_action(hwnd: HWND, action: UiAction) {
         UiAction::ToggleEdgeDrop => {
             let next = !coord.snapshot().edge_drop_enabled;
             coord.set_edge_drop_enabled(next);
+        }
+        UiAction::ToggleSeamlessDragRelay => {
+            let next = !coord.snapshot().seamless_drag_relay_enabled;
+            coord.set_seamless_drag_relay_enabled(next);
         }
         UiAction::ToggleDiagnosticLog => {
             let next = !coord.snapshot().diagnostic_logging_enabled;
@@ -2472,7 +2487,7 @@ fn draw_tab_files(
     let lx = x + (16.0 * s) as i32;
     let row_w = w - (32.0 * s) as i32;
 
-    let card1_h = (138.0 * s) as i32;
+    let card1_h = (182.0 * s) as i32;
     canvas.fill_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, BG_CARD, 1.0);
     canvas.stroke_rrect(x as f32, y as f32, w as f32, card1_h as f32, 14.0 * s, 0.9, 0xFFFFFF, 0.085);
 
@@ -2501,8 +2516,15 @@ fn draw_tab_files(
     cy += (44.0 * s) as i32;
     draw_toggle_row(
         canvas, texts, st, lx, cy, row_w, s,
+        "跨屏无缝接力拖拽文件",
+        "拖着文件穿过边缘直接带入对端系统原生拖拽（同时保留副本到接收目录）",
+        snap.seamless_drag_relay_enabled, UiAction::ToggleSeamlessDragRelay,
+    );
+    cy += (44.0 * s) as i32;
+    draw_toggle_row(
+        canvas, texts, st, lx, cy, row_w, s,
         "开启屏幕边缘拖拽热区浮窗投送",
-        "拖着文件或文件夹靠近跨屏边缘自动弹出投送条，松手即发",
+        "关闭无缝接力或连接旧版设备时，靠近边缘自动弹出投送条",
         snap.edge_drop_enabled, UiAction::ToggleEdgeDrop,
     );
 
