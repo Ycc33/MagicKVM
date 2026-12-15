@@ -1197,5 +1197,11 @@ final class MagicKVMCoreTests: XCTestCase {
         let params = PeerConnection.makeTCPParameters()
         XCTAssertFalse(params.includePeerToPeer)
         XCTAssertEqual(params.serviceClass, .responsiveData)
+        XCTAssertEqual(params.requiredInterfaceType, .other)
+
+        let wiredParams = PeerConnection.makeTCPParameters(preferWiredEthernet: true)
+        XCTAssertFalse(wiredParams.includePeerToPeer)
+        XCTAssertEqual(wiredParams.serviceClass, .responsiveData)
+        XCTAssertEqual(wiredParams.requiredInterfaceType, .wiredEthernet)
     }
 }

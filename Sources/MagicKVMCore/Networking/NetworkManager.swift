@@ -19,6 +19,23 @@ public struct DiscoveredPeer: Identifiable, Equatable, Sendable {
     public let deviceID: String?
     public let platform: PeerPlatform
     public let endpoint: NWEndpoint
+    public let prefersWiredEthernet: Bool
+
+    public init(
+        id: String,
+        deviceName: String,
+        deviceID: String?,
+        platform: PeerPlatform,
+        endpoint: NWEndpoint,
+        prefersWiredEthernet: Bool = false
+    ) {
+        self.id = id
+        self.deviceName = deviceName
+        self.deviceID = deviceID
+        self.platform = platform
+        self.endpoint = endpoint
+        self.prefersWiredEthernet = prefersWiredEthernet
+    }
 }
 
 public struct ConnectedPeerInfo: Identifiable, Equatable, Sendable {
@@ -97,12 +114,12 @@ public final class NetworkManager: @unchecked Sendable {
     }
 
     private enum OutgoingTarget: Sendable, Equatable {
-        case bonjour(deviceID: String?, endpoint: NWEndpoint, name: String)
+        case bonjour(deviceID: String?, endpoint: NWEndpoint, name: String, prefersWiredEthernet: Bool)
         case hostPort(deviceID: String?, host: String, port: UInt16, name: String)
 
         var key: String {
             switch self {
-            case .bonjour(let deviceID, let endpoint, _):
+            case .bonjour(let deviceID, let endpoint, _, _):
                 if let deviceID, !deviceID.isEmpty {
                     return "dev:\(deviceID)"
                 }
@@ -117,22 +134,22 @@ public final class NetworkManager: @unchecked Sendable {
 
         var deviceID: String? {
             switch self {
-            case .bonjour(let deviceID, _, _): return deviceID
+            case .bonjour(let deviceID, _, _, _): return deviceID
             case .hostPort(let deviceID, _, _, _): return deviceID
             }
         }
 
         var displayName: String {
             switch self {
-            case .bonjour(_, _, let name): return name
+            case .bonjour(_, _, let name, _): return name
             case .hostPort(_, _, _, let name): return name
             }
         }
 
         func withDeviceID(_ newID: String, name: String? = nil) -> OutgoingTarget {
             switch self {
-            case .bonjour(_, let endpoint, let oldName):
-                return .bonjour(deviceID: newID, endpoint: endpoint, name: name ?? oldName)
+            case .bonjour(_, let endpoint, let oldName, let wired):
+                return .bonjour(deviceID: newID, endpoint: endpoint, name: name ?? oldName, prefersWiredEthernet: wired)
             case .hostPort(_, let host, let port, let oldName):
                 return .hostPort(deviceID: newID, host: host, port: port, name: name ?? oldName)
             }
@@ -148,7 +165,7 @@ public final class NetworkManager: @unchecked Sendable {
             switch (self, other) {
             case (.hostPort(_, let h1, let p1, _), .hostPort(_, let h2, let p2, _)):
                 return h1 == h2 && p1 == p2
-            case (.bonjour(_, let e1, _), .bonjour(_, let e2, _)):
+            case (.bonjour(_, let e1, _, _), .bonjour(_, let e2, _, _)):
                 return e1 == e2
             default:
                 return false
@@ -278,9 +295,17 @@ public final class NetworkManager: @unchecked Sendable {
     public func connect(to peer: DiscoveredPeer) {
         queue.async {
             self.lastNonConnectedError = nil
-            let target = OutgoingTarget.bonjour(deviceID: peer.deviceID, endpoint: peer.endpoint, name: peer.deviceName)
+            let target = OutgoingTarget.bonjour(
+                deviceID: peer.deviceID,
+                endpoint: peer.endpoint,
+                name: peer.deviceName,
+                prefersWiredEthernet: peer.prefersWiredEthernet
+            )
             self.cancelMatchingReconnectLocked(target: target)
-            let conn = NWConnection(to: peer.endpoint, using: PeerConnection.makeTCPParameters())
+            let conn = NWConnection(
+                to: peer.endpoint,
+                using: PeerConnection.makeTCPParameters(preferWiredEthernet: peer.prefersWiredEthernet)
+            )
             self.establishConnection(conn, isOutgoing: true, targetName: peer.deviceName, outgoingTarget: target)
         }
     }
@@ -627,12 +652,14 @@ public final class NetworkManager: @unchecked Sendable {
                     name = result.endpoint.debugDescription
                 }
                 let id = peerDeviceID ?? result.endpoint.debugDescription
+                let prefersWired = result.interfaces.contains { $0.type == .wiredEthernet }
                 peers.append(DiscoveredPeer(
                     id: id,
                     deviceName: name,
                     deviceID: peerDeviceID,
                     platform: peerPlatform,
-                    endpoint: result.endpoint
+                    endpoint: result.endpoint,
+                    prefersWiredEthernet: prefersWired
                 ))
             }
             peers.sort { $0.deviceName.localizedCaseInsensitiveCompare($1.deviceName) == .orderedAscending }
@@ -1053,7 +1080,12 @@ public final class NetworkManager: @unchecked Sendable {
                 continue
             }
             if case .bonjour = pending.target {
-                pending.target = .bonjour(deviceID: did, endpoint: peer.endpoint, name: peer.deviceName)
+                pending.target = .bonjour(
+                    deviceID: did,
+                    endpoint: peer.endpoint,
+                    name: peer.deviceName,
+                    prefersWiredEthernet: peer.prefersWiredEthernet
+                )
             }
             fireReconnectLocked(key: pending.key, resetAttempt: true)
         }
@@ -1068,11 +1100,21 @@ public final class NetworkManager: @unchecked Sendable {
            let did = droppedPeerID,
            let discovered = discoveredByDeviceID[did],
            let trusted = trustedStore.allPeers().first(where: { $0.deviceID == did }) {
-            resolvedTarget = .bonjour(deviceID: did, endpoint: discovered.endpoint, name: trusted.deviceName)
+            resolvedTarget = .bonjour(
+                deviceID: did,
+                endpoint: discovered.endpoint,
+                name: trusted.deviceName,
+                prefersWiredEthernet: discovered.prefersWiredEthernet
+            )
         } else if let did = resolvedTarget?.deviceID ?? droppedPeerID,
                   let discovered = discoveredByDeviceID[did],
                   case .bonjour = resolvedTarget {
-            resolvedTarget = .bonjour(deviceID: did, endpoint: discovered.endpoint, name: discovered.deviceName)
+            resolvedTarget = .bonjour(
+                deviceID: did,
+                endpoint: discovered.endpoint,
+                name: discovered.deviceName,
+                prefersWiredEthernet: discovered.prefersWiredEthernet
+            )
         }
 
         guard let finalTarget = resolvedTarget else { return false }
@@ -1119,13 +1161,20 @@ public final class NetworkManager: @unchecked Sendable {
         if let did = target.deviceID,
            let discovered = discoveredByDeviceID[did],
            case .bonjour = target {
-            target = .bonjour(deviceID: did, endpoint: discovered.endpoint, name: discovered.deviceName)
+            target = .bonjour(
+                deviceID: did,
+                endpoint: discovered.endpoint,
+                name: discovered.deviceName,
+                prefersWiredEthernet: discovered.prefersWiredEthernet
+            )
         }
 
         let nwConn: NWConnection
         switch target {
-        case .bonjour(_, let endpoint, _):
-            nwConn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters())
+        case .bonjour(_, let endpoint, _, let prefersWired):
+            // 首次重连尝试优先锁千兆有线；若连续重连失败（attempt >= 1）自动放宽允许 Wi-Fi 回退
+            let useWiredOnly = prefersWired && currentAttempt == 0
+            nwConn = NWConnection(to: endpoint, using: PeerConnection.makeTCPParameters(preferWiredEthernet: useWiredOnly))
         case .hostPort(_, let host, let port, _):
             guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)

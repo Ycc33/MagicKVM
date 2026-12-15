@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import MagicKVMCore
 
@@ -153,8 +154,13 @@ public final class DragRelayController {
             return
         }
 
-        let stillPhysicallyHeld = !isLocal || (NSEvent.pressedMouseButtons & 1) != 0
+        let hidLeftDown = CGEventSource.buttonState(.hidSystemState, button: .left)
+        let stillPhysicallyHeld = !isLocal || hidLeftDown
         if releasedEarly || !stillPhysicallyHeld {
+            DiagnosticLogger.shared.info(
+                "drag.relay",
+                "接力转剪贴板回退: id=\(batchID.prefix(8)) localHold=\(isLocal) releasedEarly=\(releasedEarly) hidLeft=\(hidLeftDown)"
+            )
             phase = .idle
             onFallbackToClipboard?(urls)
             return

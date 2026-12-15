@@ -46,7 +46,7 @@ public final class PeerConnection: @unchecked Sendable {
         self.trustedStore = trustedStore
     }
 
-    public static func makeTCPParameters() -> NWParameters {
+    public static func makeTCPParameters(preferWiredEthernet: Bool = false) -> NWParameters {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
         tcpOptions.enableKeepalive = true
@@ -56,6 +56,9 @@ public final class PeerConnection: @unchecked Sendable {
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = false
         params.serviceClass = .responsiveData
+        if preferWiredEthernet {
+            params.requiredInterfaceType = .wiredEthernet
+        }
         return params
     }
 
