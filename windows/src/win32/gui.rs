@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, GdiFlush, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+    EndPaint, GdiFlush, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
     UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DIB_RGB_COLORS,
     HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
@@ -1409,6 +1409,9 @@ unsafe fn paint_main_window(hwnd: HWND) {
 
         SetBkMode(mem_dc, TRANSPARENT as i32);
         for cmd in &texts {
+            if cmd.text.is_empty() {
+                continue;
+            }
             let font = match cmd.font_kind {
                 FontKind::Title => st.fonts.title,
                 FontKind::Section => st.fonts.section,
@@ -1421,9 +1424,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
             };
             let old_f = SelectObject(mem_dc, font as HGDIOBJ);
             SetTextColor(mem_dc, rgb_to_colorref(cmd.color_rgb));
-            let mut wtxt: Vec<u16> = cmd.text.encode_utf16().collect();
             let mut r = cmd.rect;
-            DrawTextW(mem_dc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut r, cmd.flags);
+            crate::win32::draw_text_w_safe(mem_dc, &cmd.text, &mut r, cmd.flags);
             SelectObject(mem_dc, old_f);
         }
 

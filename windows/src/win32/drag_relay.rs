@@ -11,7 +11,7 @@ use windows_sys::Win32::Foundation::{
     LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint,
     FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RoundRect, SelectObject,
     SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_SINGLELINE, DT_VCENTER, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID,
@@ -1089,13 +1089,18 @@ unsafe fn create_shelf_window(
                 let old_f0 = SelectObject(hdc, badge_font as _);
                 SetBkMode(hdc, TRANSPARENT as i32);
                 SetTextColor(hdc, 0x00FF_FF_FF);
-                let mut badge_label: Vec<u16> = if count > 1 {
-                    format!("{count}").encode_utf16().collect()
+                let badge_str = if count > 1 {
+                    format!("{count}")
                 } else {
-                    "FILE".encode_utf16().collect()
+                    "FILE".to_string()
                 };
                 let mut badge_rc = RECT { left: 12, top: 14, right: 48, bottom: 50 };
-                DrawTextW(hdc, badge_label.as_mut_ptr(), badge_label.len() as i32, &mut badge_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                crate::win32::draw_text_w_safe(
+                    hdc,
+                    &badge_str,
+                    &mut badge_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
                 SelectObject(hdc, old_f0);
                 let _ = DeleteObject(badge_font as _);
 
@@ -1105,9 +1110,13 @@ unsafe fn create_shelf_window(
                 );
                 let old_f1 = SelectObject(hdc, title_font as _);
                 SetTextColor(hdc, 0x00FF_FF_FF);
-                let mut wtitle: Vec<u16> = title.encode_utf16().collect();
                 let mut title_rc = RECT { left: 58, top: 12, right: rc.right - 34, bottom: 32 };
-                DrawTextW(hdc, wtitle.as_mut_ptr(), wtitle.len() as i32, &mut title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                crate::win32::draw_text_w_safe(
+                    hdc,
+                    &title,
+                    &mut title_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
                 SelectObject(hdc, old_f1);
                 let _ = DeleteObject(title_font as _);
 
@@ -1116,15 +1125,23 @@ unsafe fn create_shelf_window(
                 );
                 let old_f2 = SelectObject(hdc, sub_font as _);
                 SetTextColor(hdc, 0x00C8_B8_B0);
-                let mut wsub: Vec<u16> = subtitle.encode_utf16().collect();
                 let mut sub_rc = RECT { left: 58, top: 34, right: rc.right - 14, bottom: 52 };
-                DrawTextW(hdc, wsub.as_mut_ptr(), wsub.len() as i32, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                crate::win32::draw_text_w_safe(
+                    hdc,
+                    &subtitle,
+                    &mut sub_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
 
                 if is_ready {
                     SetTextColor(hdc, 0x00B8_A8_A0);
-                    let mut xtext: Vec<u16> = "×".encode_utf16().collect();
                     let mut x_rc = RECT { left: rc.right - 28, top: 6, right: rc.right - 6, bottom: 26 };
-                    DrawTextW(hdc, xtext.as_mut_ptr(), xtext.len() as i32, &mut x_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    crate::win32::draw_text_w_safe(
+                        hdc,
+                        "×",
+                        &mut x_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
                 } else {
                     let bar_track = RECT { left: 12, top: rc.bottom - 8, right: rc.right - 12, bottom: rc.bottom - 5 };
                     let track_brush = CreateSolidBrush(0x0044_36_2E);

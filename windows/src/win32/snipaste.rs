@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GdiFlush,
+    CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, GdiFlush,
     GetDC, InvalidateRect, LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RoundRect, SelectObject,
     SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, CLEARTYPE_QUALITY, DIB_RGB_COLORS, HALFTONE, HDC,
@@ -1763,20 +1763,22 @@ unsafe fn draw_annotation_gdi(
             }
         }
         WinAnnotation::Text { x, y, text, color, font_px } => {
+            if text.is_empty() {
+                return;
+            }
             let font = create_font(-*font_px, 600);
             let of = SelectObject(hdc, font as _);
             SetBkMode(hdc, TRANSPARENT as i32);
-            let mut wtxt: Vec<u16> = text.encode_utf16().collect();
             let mut shadow_rc = RECT {
                 left: x - ox + 1, top: y - oy + 1, right: x - ox + 1000, bottom: y - oy + 300,
             };
             SetTextColor(hdc, 0x0000_0000);
-            DrawTextW(hdc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut shadow_rc, 0);
+            crate::win32::draw_text_w_safe(hdc, text, &mut shadow_rc, 0);
             let mut rc = RECT {
                 left: x - ox, top: y - oy, right: x - ox + 1000, bottom: y - oy + 300,
             };
             SetTextColor(hdc, *color);
-            DrawTextW(hdc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut rc, 0);
+            crate::win32::draw_text_w_safe(hdc, text, &mut rc, 0);
             SelectObject(hdc, of);
             let _ = DeleteObject(font as _);
         }
@@ -2400,12 +2402,19 @@ unsafe fn create_font(height: i32, weight: i32) -> windows_sys::Win32::Graphics:
 }
 
 unsafe fn draw_ui_text(hdc: HDC, text: &str, mut rc: RECT, color: u32, height: i32) {
+    if text.is_empty() {
+        return;
+    }
     let font = create_font(height, 600);
     let of = SelectObject(hdc, font as _);
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, color);
-    let mut wtxt: Vec<u16> = text.encode_utf16().collect();
-    DrawTextW(hdc, wtxt.as_mut_ptr(), wtxt.len() as i32, &mut rc, 0x0001 | 0x0004 | 0x0020 /* DT_CENTER | DT_VCENTER | DT_SINGLELINE */);
+    crate::win32::draw_text_w_safe(
+        hdc,
+        text,
+        &mut rc,
+        0x0001 | 0x0004 | 0x0020, /* DT_CENTER | DT_VCENTER | DT_SINGLELINE */
+    );
     SelectObject(hdc, of);
     let _ = DeleteObject(font as _);
 }

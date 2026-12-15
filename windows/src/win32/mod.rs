@@ -2103,9 +2103,29 @@ fn is_remote_screenshot_hotkey(key_code: u16, flags: u64, f1_enabled: bool) -> b
     false
 }
 
+/// 安全调用 Win32 `DrawTextW`：
+/// - 文本为空时直接跳过，避免 Rust 空 `Vec<u16>` 的悬垂指针（`0x2`）在 `cchText == 0` 时被 `USER32.dll!DrawTextW` 解引用导致 `0xC0000005` 崩溃；
+/// - 末尾补 `\0` 终止符并传入不含 `\0` 的 UTF-16 长度。
+pub(crate) unsafe fn draw_text_w_safe(
+    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    text: &str,
+    rect: &mut windows_sys::Win32::Foundation::RECT,
+    format: u32,
+) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let len = (wide.len() - 1) as i32;
+    if len == 0 {
+        return 0;
+    }
+    windows_sys::Win32::Graphics::Gdi::DrawTextW(hdc, wide.as_mut_ptr(), len, rect, format)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::filter_and_rank_local_ipv4;
+    use super::{draw_text_w_safe, filter_and_rank_local_ipv4};
     use std::net::Ipv4Addr;
 
     #[test]
@@ -2126,5 +2146,38 @@ mod tests {
                 Ipv4Addr::new(100, 64, 0, 5),
             ]
         );
+    }
+
+    #[test]
+    fn draw_text_w_safe_handles_empty_and_non_empty_text() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+            DT_VCENTER,
+        };
+
+        unsafe {
+            let hdc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!hdc.is_null());
+
+            let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+            let mut empty_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 32,
+            };
+            assert_eq!(draw_text_w_safe(hdc, "", &mut empty_rc, flags), 0);
+
+            let mut text_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 32,
+            };
+            assert!(draw_text_w_safe(hdc, "MagicKVM 测试", &mut text_rc, flags) > 0);
+
+            let _ = DeleteDC(hdc);
+        }
     }
 }

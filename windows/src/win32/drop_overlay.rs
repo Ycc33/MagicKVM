@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::{
     E_NOINTERFACE, E_POINTER, HGLOBAL, HWND, LPARAM, LRESULT, POINTL, RECT, S_OK, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint,
     FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
     CLEARTYPE_QUALITY, DT_CENTER, DT_VCENTER, DT_WORDBREAK, PAINTSTRUCT, PS_DASH, TRANSPARENT,
 };
@@ -371,17 +371,15 @@ impl EdgeDropOverlay {
                     } else {
                         "拖至此处\n极速发送".to_string()
                     };
-                    let mut wlabel: Vec<u16> = label.encode_utf16().collect();
                     let mut text_rc = RECT {
                         left: 10,
                         top: (rc.bottom - rc.top) / 2 - 26,
                         right: rc.right - 10,
                         bottom: rc.bottom - 10,
                     };
-                    DrawTextW(
+                    crate::win32::draw_text_w_safe(
                         hdc,
-                        wlabel.as_mut_ptr(),
-                        wlabel.len() as i32,
+                        &label,
                         &mut text_rc,
                         DT_CENTER | DT_VCENTER | DT_WORDBREAK,
                     );
