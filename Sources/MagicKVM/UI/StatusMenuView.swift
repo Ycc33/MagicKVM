@@ -105,9 +105,14 @@ public struct StatusMenuView: View {
             .frame(width: 34, height: 34)
 
             VStack(alignment: .leading, spacing: 1.5) {
-                Text("MagicKVM")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("MagicKVM")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(AppVersionInfo.shortVersionTag)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
                 Text(endpointSubtitle)
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(.secondary)

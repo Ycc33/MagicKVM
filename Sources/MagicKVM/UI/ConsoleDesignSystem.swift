@@ -457,3 +457,14 @@ struct ConsoleToggleRow: View {
         .padding(.vertical, 2)
     }
 }
+
+enum AppVersionInfo {
+    static var shortVersionTag: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, !raw.isEmpty {
+            return raw.hasPrefix("v") ? raw : "v\(raw)"
+        }
+        return "dev"
+    }
+}

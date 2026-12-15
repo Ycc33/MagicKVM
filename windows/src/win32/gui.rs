@@ -63,6 +63,7 @@ use crate::win32::{
 
 const MAIN_WINDOW_CLASS: &str = "MagicKVMStudioConsoleClass";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\MagicKVM_SingleInstance_Mutex";
+const APP_VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 const WM_TRAY_ICON: u32 = WM_APP + 200;
 const TRAY_ICON_ID: u32 = 1001;
@@ -1466,23 +1467,7 @@ fn draw_header_banner(
         flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     });
 
-    // 状态胶囊
-    let pill_x = text_x + (110.0 * s) as i32;
-    let pill_y = y + (13.0 * s) as i32;
-    let pill_w = ((status_title.chars().count() as f32 * 11.5 + 28.0) * s).clamp(76.0 * s, 260.0 * s) as i32;
-    let pill_h = (22.0 * s) as i32;
-    canvas.fill_rrect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, status_rgb, 0.16);
-    canvas.stroke_rrect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, 0.9, status_rgb, 0.35);
-    canvas.fill_circle(pill_x as f32 + 10.0 * s, pill_y as f32 + pill_h as f32 * 0.5, 3.3 * s, status_rgb, 1.0);
-    texts.push(TextCmd {
-        text: status_title,
-        rect: make_rect(pill_x + (18.0 * s) as i32, pill_y, pill_w - (24.0 * s) as i32, pill_h),
-        color_rgb: status_rgb,
-        font_kind: FontKind::Small,
-        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-    });
-
-    // 右侧操作按钮从右向左排布
+    // 右侧操作按钮从右向左排布（先计算右侧左边界，避免窄窗口下状态胶囊越界重叠）
     let mut rx = x + w - (14.0 * s) as i32;
     let btn_h = (32.0 * s) as i32;
     let btn_y = y + (h - btn_h) / 2;
@@ -1518,6 +1503,40 @@ fn draw_header_banner(
     rx -= snip_w;
     let snip_r = make_rect(rx, btn_y, snip_w, btn_h);
     draw_pill_button(canvas, texts, st, snip_r, "立即截图 Ctrl+Alt+A", PillTone::Accent, s, UiAction::Snip);
+
+    // 版本号小胶囊
+    let ver_x = text_x + (108.0 * s) as i32;
+    let ver_y = y + (13.0 * s) as i32;
+    let ver_h = (22.0 * s) as i32;
+    let ver_w = ((APP_VERSION_TAG.chars().count() as f32 * 7.4 + 16.0) * s).clamp(54.0 * s, 96.0 * s) as i32;
+    canvas.fill_rrect(ver_x as f32, ver_y as f32, ver_w as f32, ver_h as f32, ver_h as f32 * 0.5, 0xFFFFFF, 0.065);
+    canvas.stroke_rrect(ver_x as f32, ver_y as f32, ver_w as f32, ver_h as f32, ver_h as f32 * 0.5, 0.8, 0xFFFFFF, 0.12);
+    texts.push(TextCmd {
+        text: APP_VERSION_TAG.into(),
+        rect: make_rect(ver_x, ver_y, ver_w, ver_h),
+        color_rgb: TEXT_SECONDARY,
+        font_kind: FontKind::Small,
+        flags: DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    });
+
+    // 状态胶囊
+    let pill_x = ver_x + ver_w + (8.0 * s) as i32;
+    let pill_y = y + (13.0 * s) as i32;
+    let max_pill_w = (rx - pill_x - (12.0 * s) as i32).max((72.0 * s) as i32);
+    let pill_w = ((status_title.chars().count() as f32 * 11.5 + 28.0) * s)
+        .clamp(76.0 * s, 260.0 * s)
+        .min(max_pill_w as f32) as i32;
+    let pill_h = (22.0 * s) as i32;
+    canvas.fill_rrect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, status_rgb, 0.16);
+    canvas.stroke_rrect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, 0.9, status_rgb, 0.35);
+    canvas.fill_circle(pill_x as f32 + 10.0 * s, pill_y as f32 + pill_h as f32 * 0.5, 3.3 * s, status_rgb, 1.0);
+    texts.push(TextCmd {
+        text: status_title,
+        rect: make_rect(pill_x + (18.0 * s) as i32, pill_y, pill_w - (24.0 * s) as i32, pill_h),
+        color_rgb: status_rgb,
+        font_kind: FontKind::Small,
+        flags: DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    });
 
     let sub_w = (rx - text_x - (12.0 * s) as i32).max(120);
     texts.push(TextCmd {
@@ -3461,9 +3480,10 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = load_app_icon(hmod);
-    let tip = to_w("MagicKVM — 多设备跨屏控制 · 截图标注 · 文件直传");
-    let len = tip.len().min(nid.szTip.len());
+    let tip = to_w(&format!("MagicKVM {APP_VERSION_TAG} — 多设备跨屏控制 · 截图标注 · 文件直传"));
+    let len = tip.len().min(nid.szTip.len().saturating_sub(1));
     nid.szTip[..len].copy_from_slice(&tip[..len]);
+    nid.szTip[len] = 0;
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 

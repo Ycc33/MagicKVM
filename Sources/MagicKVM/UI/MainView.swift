@@ -140,6 +140,17 @@ public struct MainView: View {
                         .font(.system(size: 19, weight: .bold))
                         .foregroundStyle(.primary)
 
+                    Text(AppVersionInfo.shortVersionTag)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.primary.opacity(0.065), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.5)
+                        )
+
                     HStack(spacing: 5) {
                         Circle()
                             .fill(statusColor)
