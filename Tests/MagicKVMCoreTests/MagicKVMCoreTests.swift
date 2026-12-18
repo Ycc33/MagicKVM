@@ -1205,4 +1205,30 @@ final class MagicKVMCoreTests: XCTestCase {
         XCTAssertFalse(NetworkManager.isSameIPv4Subnet(ipA: "192.168.5.34", ipB: "192.168.2.21", mask: "255.255.255.0"))
         XCTAssertFalse(NetworkManager.isSameIPv4Subnet(ipA: "invalid", ipB: "192.168.2.21", mask: "255.255.255.0"))
     }
+
+    func testDragRelayShelfListLayoutAndItemRemoval() {
+        // 接收中与单文件保持紧凑单卡尺寸
+        XCTAssertEqual(DragRelayShelfLayout.panelSize(isReady: false, itemCount: 5), CGSize(width: 288, height: 68))
+        XCTAssertEqual(DragRelayShelfLayout.panelSize(isReady: true, itemCount: 1), CGSize(width: 288, height: 68))
+
+        // 多文件展开为列表，最多同屏 6 行
+        XCTAssertEqual(DragRelayShelfLayout.panelSize(isReady: true, itemCount: 2), CGSize(width: 296, height: 132))
+        XCTAssertEqual(DragRelayShelfLayout.panelSize(isReady: true, itemCount: 6), CGSize(width: 296, height: 292))
+        XCTAssertEqual(DragRelayShelfLayout.panelSize(isReady: true, itemCount: 10), CGSize(width: 296, height: 292))
+
+        // 逐项拖走或移除并回退单卡/清空
+        let u1 = URL(fileURLWithPath: "/tmp/a.txt")
+        let u2 = URL(fileURLWithPath: "/tmp/b.png")
+        let u3 = URL(fileURLWithPath: "/tmp/c.pdf")
+        let afterFirst = DragRelayShelfLayout.removing([u2], from: [u1, u2, u3])
+        XCTAssertEqual(afterFirst, [u1, u3])
+        let afterSecond = DragRelayShelfLayout.removing([u1], from: afterFirst)
+        XCTAssertEqual(afterSecond, [u3])
+        XCTAssertEqual(DragRelayShelfLayout.panelSize(isReady: true, itemCount: afterSecond.count), CGSize(width: 288, height: 68))
+        let afterAll = DragRelayShelfLayout.removing(afterSecond, from: afterSecond)
+        XCTAssertTrue(afterAll.isEmpty)
+
+        XCTAssertEqual(DragRelayShelfLayout.formatTitle(for: ["a.txt"]), "a.txt")
+        XCTAssertEqual(DragRelayShelfLayout.formatTitle(for: ["a.txt", "b.png", "c.pdf"]), "已收到 3 个文件")
+    }
 }

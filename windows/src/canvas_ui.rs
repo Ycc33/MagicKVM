@@ -461,4 +461,330 @@ impl PixelCanvas {
         let knob_cy = y + h * 0.5;
         self.fill_circle(knob_cx, knob_cy, knob_r, 0xFFFFFF, 0.98);
     }
+
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, stroke_w: f32, rgb: u32, alpha: f32) {
+        if radius <= 0.1 || stroke_w <= 0.05 || alpha <= 0.002 {
+            return;
+        }
+        let pad = stroke_w * 0.5 + 1.5;
+        let x0 = ((cx - radius - pad).floor() as i32).max(0);
+        let y0 = ((cy - radius - pad).floor() as i32).max(0);
+        let x1 = ((cx + radius + pad).ceil() as i32).min(self.width - 1);
+        let y1 = ((cy + radius + pad).ceil() as i32).min(self.height - 1);
+        let r = ((rgb >> 16) & 0xFF) as u8;
+        let g = ((rgb >> 8) & 0xFF) as u8;
+        let b = (rgb & 0xFF) as u8;
+        let half = stroke_w * 0.5;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let d = ((px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - radius).abs() - half;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_pixel(px, py, r, g, b, cov * alpha);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_rad: f32,
+        end_rad: f32,
+        stroke_w: f32,
+        rgb: u32,
+        alpha: f32,
+    ) {
+        if radius <= 0.1 || stroke_w <= 0.05 || alpha <= 0.002 {
+            return;
+        }
+        let span = (end_rad - start_rad).abs();
+        let steps = ((span / (std::f32::consts::PI / 18.0)).ceil() as usize).clamp(4, 48);
+        let mut prev_x = cx + radius * start_rad.cos();
+        let mut prev_y = cy + radius * start_rad.sin();
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let ang = start_rad + (end_rad - start_rad) * t;
+            let nx = cx + radius * ang.cos();
+            let ny = cy + radius * ang.sin();
+            self.draw_line_aa(prev_x, prev_y, nx, ny, stroke_w, rgb, alpha);
+            prev_x = nx;
+            prev_y = ny;
+        }
+    }
+
+    pub fn from_subrect_bgra(src_bgra: &[u8], src_w: i32, src_h: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> Self {
+        let mut canvas = Self::new(rw, rh);
+        if src_w <= 0 || src_h <= 0 || rw <= 0 || rh <= 0 {
+            return canvas;
+        }
+        let src_stride = (src_w as usize) * 4;
+        let dst_stride = (canvas.width as usize) * 4;
+        for row in 0..canvas.height {
+            let sy = ry + row;
+            if sy < 0 || sy >= src_h {
+                continue;
+            }
+            for col in 0..canvas.width {
+                let sx = rx + col;
+                if sx < 0 || sx >= src_w {
+                    continue;
+                }
+                let s_off = (sy as usize) * src_stride + (sx as usize) * 4;
+                let d_off = (row as usize) * dst_stride + (col as usize) * 4;
+                if s_off + 4 <= src_bgra.len() && d_off + 4 <= canvas.bgra.len() {
+                    canvas.bgra[d_off..d_off + 4].copy_from_slice(&src_bgra[s_off..s_off + 4]);
+                }
+            }
+        }
+        canvas
+    }
+
+    pub fn blit_to_bgra(&self, dst_bgra: &mut [u8], dst_w: i32, dst_h: i32, rx: i32, ry: i32) {
+        if dst_w <= 0 || dst_h <= 0 || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let src_stride = (self.width as usize) * 4;
+        let dst_stride = (dst_w as usize) * 4;
+        for row in 0..self.height {
+            let dy = ry + row;
+            if dy < 0 || dy >= dst_h {
+                continue;
+            }
+            let x_start = (-rx).max(0);
+            let x_end = (dst_w - rx).min(self.width);
+            if x_end <= x_start {
+                continue;
+            }
+            let count = ((x_end - x_start) as usize) * 4;
+            let s_off = (row as usize) * src_stride + (x_start as usize) * 4;
+            let d_off = (dy as usize) * dst_stride + ((rx + x_start) as usize) * 4;
+            if s_off + count <= self.bgra.len() && d_off + count <= dst_bgra.len() {
+                dst_bgra[d_off..d_off + count].copy_from_slice(&self.bgra[s_off..s_off + count]);
+            }
+        }
+    }
+
+    /// 绘制与 macOS Apple SF Symbols 风格一致的抗锯齿线性矢量图标
+    pub fn draw_snip_icon(&mut self, icon: SnipIcon, cx: f32, cy: f32, size: f32, rgb: u32, alpha: f32) {
+        if size <= 2.0 || alpha <= 0.002 {
+            return;
+        }
+        let u = size;
+        let lw = (u * 0.092).max(1.35);
+        let pi = std::f32::consts::PI;
+
+        match icon {
+            SnipIcon::Rect => {
+                self.stroke_rrect(cx - 0.39 * u, cy - 0.29 * u, 0.78 * u, 0.58 * u, 0.11 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Ellipse => {
+                self.stroke_circle(cx, cy, 0.33 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Arrow => {
+                let x0 = cx - 0.26 * u;
+                let y0 = cy + 0.26 * u;
+                let x1 = cx + 0.26 * u;
+                let y1 = cy - 0.26 * u;
+                self.draw_line_aa(x0, y0, x1, y1, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.01 * u, y1, x1, y1, lw, rgb, alpha);
+                self.draw_line_aa(x1, y1, x1, cy + 0.01 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Line => {
+                self.draw_line_aa(cx - 0.28 * u, cy + 0.28 * u, cx + 0.28 * u, cy - 0.28 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Pen => {
+                // 45° 斜放铅笔：笔尾右上 -> 笔尖左下
+                let d = 0.70710677_f32;
+                let hw = 0.092 * u;
+                let tail_x = cx + 0.20 * u;
+                let tail_y = cy - 0.20 * u;
+                let col_x = cx - 0.12 * u;
+                let col_y = cy + 0.12 * u;
+                let tip_x = cx - 0.33 * u;
+                let tip_y = cy + 0.33 * u;
+                let nx = -d * hw;
+                let ny = -d * hw;
+
+                // 笔尾封口 & 笔领横线 & 笔身双边
+                self.draw_line_aa(tail_x + nx, tail_y + ny, tail_x - nx, tail_y - ny, lw, rgb, alpha);
+                self.draw_line_aa(col_x + nx, col_y + ny, col_x - nx, col_y - ny, lw * 0.9, rgb, alpha);
+                self.draw_line_aa(tail_x + nx, tail_y + ny, col_x + nx, col_y + ny, lw, rgb, alpha);
+                self.draw_line_aa(tail_x - nx, tail_y - ny, col_x - nx, col_y - ny, lw, rgb, alpha);
+                // 笔尖收拢
+                self.draw_line_aa(col_x + nx, col_y + ny, tip_x, tip_y, lw, rgb, alpha);
+                self.draw_line_aa(col_x - nx, col_y - ny, tip_x, tip_y, lw, rgb, alpha);
+            }
+            SnipIcon::Highlighter => {
+                // 45° 宽身荧光马克笔 + 底部荧光短线
+                let d = 0.70710677_f32;
+                let hw = 0.122 * u;
+                let tail_x = cx + 0.20 * u;
+                let tail_y = cy - 0.20 * u;
+                let col_x = cx - 0.06 * u;
+                let col_y = cy + 0.06 * u;
+                let nx = -d * hw;
+                let ny = -d * hw;
+
+                self.draw_line_aa(tail_x + nx, tail_y + ny, tail_x - nx, tail_y - ny, lw, rgb, alpha);
+                self.draw_line_aa(col_x + nx, col_y + ny, col_x - nx, col_y - ny, lw * 0.9, rgb, alpha);
+                self.draw_line_aa(tail_x + nx, tail_y + ny, col_x + nx, col_y + ny, lw, rgb, alpha);
+                self.draw_line_aa(tail_x - nx, tail_y - ny, col_x - nx, col_y - ny, lw, rgb, alpha);
+
+                // 斜切平头笔尖
+                let tip_ax = cx - 0.27 * u;
+                let tip_ay = cy + 0.18 * u;
+                let tip_bx = cx - 0.17 * u;
+                let tip_by = cy + 0.29 * u;
+                self.draw_line_aa(col_x + nx, col_y + ny, tip_ax, tip_ay, lw * 0.92, rgb, alpha);
+                self.draw_line_aa(col_x - nx, col_y - ny, tip_bx, tip_by, lw * 0.92, rgb, alpha);
+                self.draw_line_aa(tip_ax, tip_ay, tip_bx, tip_by, lw * 0.92, rgb, alpha);
+
+                // 底部荧光标线
+                self.draw_line_aa(cx - 0.34 * u, cy + 0.35 * u, cx + 0.02 * u, cy + 0.35 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Mosaic => {
+                let outer_lw = (lw * 0.85).max(1.2);
+                self.stroke_rrect(cx - 0.37 * u, cy - 0.33 * u, 0.74 * u, 0.66 * u, 0.09 * u, outer_lw, rgb, alpha);
+                let gx = cx - 0.27 * u;
+                let gy = cy - 0.23 * u;
+                let cw = 0.18 * u;
+                let ch = 0.155 * u;
+                for row in 0..3 {
+                    for col in 0..3 {
+                        if (row + col) % 2 == 0 {
+                            self.fill_rrect(
+                                gx + col as f32 * cw,
+                                gy + row as f32 * ch,
+                                cw,
+                                ch,
+                                0.0,
+                                rgb,
+                                alpha * 0.92,
+                            );
+                        }
+                    }
+                }
+            }
+            SnipIcon::Text => {
+                // 简洁现代衬线 T
+                self.draw_line_aa(cx - 0.28 * u, cy - 0.28 * u, cx + 0.28 * u, cy - 0.28 * u, lw * 1.05, rgb, alpha);
+                self.draw_line_aa(cx - 0.28 * u, cy - 0.28 * u, cx - 0.28 * u, cy - 0.17 * u, lw * 0.95, rgb, alpha);
+                self.draw_line_aa(cx + 0.28 * u, cy - 0.28 * u, cx + 0.28 * u, cy - 0.17 * u, lw * 0.95, rgb, alpha);
+                self.draw_line_aa(cx, cy - 0.28 * u, cx, cy + 0.30 * u, lw * 1.05, rgb, alpha);
+                self.draw_line_aa(cx - 0.14 * u, cy + 0.30 * u, cx + 0.14 * u, cy + 0.30 * u, lw * 0.95, rgb, alpha);
+            }
+            SnipIcon::Eraser => {
+                let d = 0.70710677_f32;
+                let hw = 0.145 * u;
+                let nx = -d * hw;
+                let ny = -d * hw;
+                let p0x = cx + 0.18 * u;
+                let p0y = cy - 0.21 * u;
+                let p1x = cx - 0.18 * u;
+                let p1y = cy + 0.15 * u;
+                let mx = (p0x + p1x) * 0.5;
+                let my = (p0y + p1y) * 0.5;
+
+                self.draw_line_aa(p0x + nx, p0y + ny, p0x - nx, p0y - ny, lw, rgb, alpha);
+                self.draw_line_aa(p1x + nx, p1y + ny, p1x - nx, p1y - ny, lw, rgb, alpha);
+                self.draw_line_aa(p0x + nx, p0y + ny, p1x + nx, p1y + ny, lw, rgb, alpha);
+                self.draw_line_aa(p0x - nx, p0y - ny, p1x - nx, p1y - ny, lw, rgb, alpha);
+                self.draw_line_aa(mx + nx, my + ny, mx - nx, my - ny, lw * 0.88, rgb, alpha);
+                // 底部擦除基线
+                self.draw_line_aa(cx - 0.10 * u, cy + 0.32 * u, cx + 0.29 * u, cy + 0.32 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Undo => {
+                let r = 0.21 * u;
+                let arc_cx = cx + 0.10 * u;
+                let arc_cy = cy + 0.06 * u;
+                self.stroke_arc(arc_cx, arc_cy, r, -pi * 0.5, pi * 0.5, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.26 * u, arc_cy - r, arc_cx, arc_cy - r, lw, rgb, alpha);
+                self.draw_line_aa(arc_cx, arc_cy + r, cx - 0.12 * u, arc_cy + r, lw, rgb, alpha);
+                // 向左 V 型箭头
+                self.draw_line_aa(cx - 0.13 * u, arc_cy - r - 0.14 * u, cx - 0.28 * u, arc_cy - r, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.28 * u, arc_cy - r, cx - 0.13 * u, arc_cy - r + 0.14 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Redo => {
+                let r = 0.21 * u;
+                let arc_cx = cx - 0.10 * u;
+                let arc_cy = cy + 0.06 * u;
+                self.stroke_arc(arc_cx, arc_cy, r, pi * 0.5, pi * 1.5, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.26 * u, arc_cy - r, arc_cx, arc_cy - r, lw, rgb, alpha);
+                self.draw_line_aa(arc_cx, arc_cy + r, cx + 0.12 * u, arc_cy + r, lw, rgb, alpha);
+                // 向右 V 型箭头
+                self.draw_line_aa(cx + 0.13 * u, arc_cy - r - 0.14 * u, cx + 0.28 * u, arc_cy - r, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.28 * u, arc_cy - r, cx + 0.13 * u, arc_cy - r + 0.14 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Cancel => {
+                self.draw_line_aa(cx - 0.25 * u, cy - 0.25 * u, cx + 0.25 * u, cy + 0.25 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.25 * u, cy - 0.25 * u, cx - 0.25 * u, cy + 0.25 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Pin => {
+                // 45° 斜放图钉
+                self.draw_line_aa(cx + 0.07 * u, cy - 0.33 * u, cx + 0.33 * u, cy - 0.07 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.13 * u, cy - 0.27 * u, cx - 0.02 * u, cy - 0.08 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.27 * u, cy - 0.13 * u, cx + 0.08 * u, cy + 0.02 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.18 * u, cy - 0.14 * u, cx + 0.14 * u, cy + 0.18 * u, lw * 1.05, rgb, alpha);
+                self.draw_line_aa(cx - 0.02 * u, cy + 0.02 * u, cx - 0.32 * u, cy + 0.32 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Share => {
+                // 纸飞机 paperplane
+                let nose_x = cx + 0.33 * u;
+                let nose_y = cy - 0.33 * u;
+                let left_x = cx - 0.34 * u;
+                let left_y = cy - 0.05 * u;
+                let right_x = cx + 0.05 * u;
+                let right_y = cy + 0.34 * u;
+                let fold_x = cx - 0.04 * u;
+                let fold_y = cy + 0.04 * u;
+                self.draw_line_aa(left_x, left_y, nose_x, nose_y, lw, rgb, alpha);
+                self.draw_line_aa(right_x, right_y, nose_x, nose_y, lw, rgb, alpha);
+                self.draw_line_aa(left_x, left_y, fold_x, fold_y, lw, rgb, alpha);
+                self.draw_line_aa(fold_x, fold_y, right_x, right_y, lw, rgb, alpha);
+                self.draw_line_aa(fold_x, fold_y, nose_x, nose_y, lw * 0.85, rgb, alpha);
+            }
+            SnipIcon::Save => {
+                // 底部 U 型托盘 + 中央向下箭头
+                self.draw_line_aa(cx - 0.31 * u, cy + 0.05 * u, cx - 0.31 * u, cy + 0.31 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.31 * u, cy + 0.31 * u, cx + 0.31 * u, cy + 0.31 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.31 * u, cy + 0.31 * u, cx + 0.31 * u, cy + 0.05 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx, cy - 0.33 * u, cx, cy + 0.12 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.16 * u, cy - 0.04 * u, cx, cy + 0.13 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.16 * u, cy - 0.04 * u, cx, cy + 0.13 * u, lw, rgb, alpha);
+            }
+            SnipIcon::Copy => {
+                // 前景文档 + 背景左上错位文档 (doc.on.doc)
+                self.stroke_rrect(cx - 0.11 * u, cy - 0.12 * u, 0.43 * u, 0.47 * u, 0.08 * u, lw, rgb, alpha);
+                let cr = 0.08 * u;
+                self.stroke_arc(cx - 0.24 * u, cy - 0.25 * u, cr, pi, pi * 1.5, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.24 * u, cy - 0.33 * u, cx + 0.09 * u, cy - 0.33 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx + 0.09 * u, cy - 0.33 * u, cx + 0.09 * u, cy - 0.20 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.32 * u, cy - 0.25 * u, cx - 0.32 * u, cy + 0.14 * u, lw, rgb, alpha);
+                self.draw_line_aa(cx - 0.32 * u, cy + 0.14 * u, cx - 0.20 * u, cy + 0.14 * u, lw, rgb, alpha);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnipIcon {
+    Rect,
+    Ellipse,
+    Arrow,
+    Line,
+    Pen,
+    Highlighter,
+    Mosaic,
+    Text,
+    Eraser,
+    Undo,
+    Redo,
+    Cancel,
+    Pin,
+    Share,
+    Save,
+    Copy,
 }

@@ -26,8 +26,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_BORDER, WS_CHILD,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, HTCAPTION,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus};
 
+use crate::canvas_ui::{PixelCanvas, SnipIcon};
 use crate::protocol::ScreenBounds;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +91,9 @@ enum DragMode {
 #[derive(Clone)]
 struct ToolbarButtonRect {
     rect: RECT,
+    icon: Option<SnipIcon>,
     label: String,
+    tip: &'static str,
     action: ToolbarAction,
 }
 
@@ -136,8 +140,10 @@ struct SnipOverlayState {
     draft_y0: i32,
     draft_pts: Vec<(i32, i32)>,
     toolbar_items: Vec<ToolbarButtonRect>,
+    toolbar_separators: Vec<(i32, i32, i32)>,
     toolbar_rect: RECT,
     secondary_rect: Option<RECT>,
+    dpi_scale: f32,
     text_edit_hwnd: HWND,
     text_edit_font: HGDIOBJ,
     text_anchor_x: i32,
@@ -191,6 +197,9 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
     let detected_windows = unsafe { enumerate_visible_windows(vx, vy, w, h) };
     let hovered_window = hit_detected_window(&detected_windows, w, h, init_hx, init_hy);
 
+    let dpi = unsafe { GetDpiForSystem() };
+    let dpi_scale = ((dpi as f32) / 96.0).clamp(1.0, 2.5);
+
     let state = Box::new(SnipOverlayState {
         bounds,
         w,
@@ -218,8 +227,10 @@ pub fn start_snip_overlay(bounds: ScreenBounds, callbacks: SnipCallbacks) {
         draft_y0: 0,
         draft_pts: Vec::new(),
         toolbar_items: Vec::new(),
+        toolbar_separators: Vec::new(),
         toolbar_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         secondary_rect: None,
+        dpi_scale,
         text_edit_hwnd: std::ptr::null_mut(),
         text_edit_font: std::ptr::null_mut(),
         text_anchor_x: 0,
@@ -1070,9 +1081,10 @@ unsafe fn paint_snip_overlay(hwnd: HWND) {
             // 5. 尺寸角标
             draw_badge(mem_dc, sel, st.w, st.h);
 
-            // 6. 工具条（未拖拽调整时展示）
+            // 6. 工具条（未拖拽调整时展示；先 GdiFlush 确保 dst_slice 同步，再混合抗锯齿工具栏）
             if st.drag_mode == DragMode::None && !st.toolbar_items.is_empty() {
-                draw_toolbar(mem_dc, st);
+                let _ = GdiFlush();
+                draw_toolbar(mem_dc, dst_slice, st);
             }
         }
     } else {
@@ -1225,206 +1237,382 @@ unsafe fn draw_badge(hdc: HDC, sel: RECT, _w: i32, _h: i32) {
 
 fn rebuild_toolbar_layout(st: &mut SnipOverlayState, sel: RECT) {
     st.toolbar_items.clear();
+    st.toolbar_separators.clear();
     st.secondary_rect = None;
 
-    let main_w = 508;
-    let main_h = 36;
+    let s = st.dpi_scale.clamp(1.0, 2.5);
+    let btn_sz = (28.0 * s).round() as i32;
+    let gap = (3.0 * s).round() as i32;
+    let pad_x = (7.0 * s).round() as i32;
+    let pad_y = (5.0 * s).round() as i32;
+    let sep_slot = (11.0 * s).round() as i32;
+
+    // 15 个主工具栏按钮 + 2 条分组分隔线（与 macOS SnipOverlayWindow 完全一致）
+    let main_w = pad_x * 2 + 15 * btn_sz + 12 * gap + 2 * sep_slot;
+    let main_h = pad_y * 2 + btn_sz;
+
     let tx = (sel.right - main_w).clamp(6, (st.w - main_w - 6).max(6));
-    let mut ty = sel.bottom + 8;
+    let mut ty = sel.bottom + (8.0 * s).round() as i32;
     let mut above = false;
     if ty + main_h > st.h - 6 {
-        ty = sel.top - main_h - 8;
+        ty = sel.top - main_h - (8.0 * s).round() as i32;
         above = true;
     }
     if ty < 6 {
-        ty = (sel.bottom - main_h - 8).max(6);
+        ty = (sel.bottom - main_h - (8.0 * s).round() as i32).max(6);
         above = false;
     }
     st.toolbar_rect = RECT { left: tx, top: ty, right: tx + main_w, bottom: ty + main_h };
 
-    let mut cur_x = tx + 8;
-    let top = ty + 5;
-    let bottom = ty + 31;
+    let mut cur_x = tx + pad_x;
+    let top = ty + pad_y;
+    let bottom = top + btn_sz;
+    let sep_pad = (5.0 * s).round() as i32;
 
-    let arrow_lbl = if st.arrow_has_head { "↗" } else { "╱" };
+    let (arrow_icon, arrow_tip) = if st.arrow_has_head {
+        (SnipIcon::Arrow, "箭头 / 直线（按住 Shift 锁定方向）")
+    } else {
+        (SnipIcon::Line, "直线 / 箭头（按住 Shift 锁定方向）")
+    };
     let tools = [
-        (WinTool::Rect, "框"),
-        (WinTool::Ellipse, "圆"),
-        (WinTool::Arrow, arrow_lbl),
-        (WinTool::Pen, "✎"),
-        (WinTool::Highlighter, "荧光"),
-        (WinTool::Mosaic, "▒"),
-        (WinTool::Text, "文字"),
-        (WinTool::Eraser, "擦"),
+        (WinTool::Rect, SnipIcon::Rect, "矩形"),
+        (WinTool::Ellipse, SnipIcon::Ellipse, "椭圆"),
+        (WinTool::Arrow, arrow_icon, arrow_tip),
+        (WinTool::Pen, SnipIcon::Pen, "画笔"),
+        (WinTool::Highlighter, SnipIcon::Highlighter, "荧光笔"),
+        (WinTool::Mosaic, SnipIcon::Mosaic, "马赛克"),
+        (WinTool::Text, SnipIcon::Text, "文字"),
+        (WinTool::Eraser, SnipIcon::Eraser, "橡皮擦"),
     ];
-    for (tool, lbl) in tools {
-        let bw = if lbl.chars().count() > 1 { 34 } else { 28 };
+    for (idx, (tool, icon, tip)) in tools.iter().enumerate() {
         st.toolbar_items.push(ToolbarButtonRect {
-            rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
-            label: lbl.into(),
-            action: ToolbarAction::Tool(tool),
+            rect: RECT { left: cur_x, top, right: cur_x + btn_sz, bottom },
+            icon: Some(*icon),
+            label: String::new(),
+            tip,
+            action: ToolbarAction::Tool(*tool),
         });
-        cur_x += bw + 3;
+        cur_x += btn_sz;
+        if idx + 1 < tools.len() {
+            cur_x += gap;
+        }
     }
-    cur_x += 7;
+
+    // 分隔线 1
+    st.toolbar_separators.push((cur_x + sep_slot / 2, top + sep_pad, bottom - sep_pad));
+    cur_x += sep_slot;
 
     let history_btns = [
-        (ToolbarAction::Undo, "↶", 28),
-        (ToolbarAction::Redo, "↷", 28),
+        (ToolbarAction::Undo, SnipIcon::Undo, "撤销 (Ctrl+Z)"),
+        (ToolbarAction::Redo, SnipIcon::Redo, "重做 (Ctrl+Y)"),
     ];
-    for (act, lbl, bw) in history_btns {
+    for (idx, (act, icon, tip)) in history_btns.iter().enumerate() {
         st.toolbar_items.push(ToolbarButtonRect {
-            rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
-            label: lbl.into(),
-            action: act,
+            rect: RECT { left: cur_x, top, right: cur_x + btn_sz, bottom },
+            icon: Some(*icon),
+            label: String::new(),
+            tip,
+            action: *act,
         });
-        cur_x += bw + 3;
+        cur_x += btn_sz;
+        if idx + 1 < history_btns.len() {
+            cur_x += gap;
+        }
     }
-    cur_x += 7;
+
+    // 分隔线 2
+    st.toolbar_separators.push((cur_x + sep_slot / 2, top + sep_pad, bottom - sep_pad));
+    cur_x += sep_slot;
 
     let actions = [
-        (ToolbarAction::Cancel, "✕", 28),
-        (ToolbarAction::Pin, "钉", 28),
-        (ToolbarAction::Share, "享", 28),
-        (ToolbarAction::Save, "存", 28),
-        (ToolbarAction::Copy, "✓", 32),
+        (ToolbarAction::Cancel, SnipIcon::Cancel, "取消截图 (Esc)"),
+        (ToolbarAction::Pin, SnipIcon::Pin, "贴到桌面置顶 (T / F3)"),
+        (ToolbarAction::Share, SnipIcon::Share, "发送到对端 (Ctrl+Enter)"),
+        (ToolbarAction::Save, SnipIcon::Save, "保存为 PNG (Ctrl+S)"),
+        (ToolbarAction::Copy, SnipIcon::Copy, "复制到剪贴板并完成 (Enter)"),
     ];
-    for (act, lbl, bw) in actions {
+    for (idx, (act, icon, tip)) in actions.iter().enumerate() {
         st.toolbar_items.push(ToolbarButtonRect {
-            rect: RECT { left: cur_x, top, right: cur_x + bw, bottom },
-            label: lbl.into(),
-            action: act,
+            rect: RECT { left: cur_x, top, right: cur_x + btn_sz, bottom },
+            icon: Some(*icon),
+            label: String::new(),
+            tip,
+            action: *act,
         });
-        cur_x += bw + 3;
+        cur_x += btn_sz;
+        if idx + 1 < actions.len() {
+            cur_x += gap;
+        }
     }
 
-    // 二级属性悬浮条（选中标注工具时紧贴主栏展开；箭头工具前置「箭头 / 直线」，文字工具前置字号指示）
+    // 二级属性悬浮条（选中标注工具时紧贴主栏展开）
     if !matches!(st.active_tool, WinTool::Select | WinTool::Eraser) {
         let is_arrow = st.active_tool == WinTool::Arrow;
         let is_text = st.active_tool == WinTool::Text;
-        let sec_w = if is_arrow {
-            386
+
+        let sec_btn = (24.0 * s).round() as i32;
+        let sec_h = pad_y * 2 + sec_btn;
+        let swatch_sz = (18.0 * s).round() as i32;
+        let swatch_gap = (5.0 * s).round() as i32;
+        let badge_w = (46.0 * s).round() as i32;
+
+        let prefix_w = if is_arrow {
+            sec_btn * 2 + gap + sep_slot
         } else if is_text {
-            336
+            badge_w + sep_slot
         } else {
-            278
+            0
         };
-        let sec_h = 34;
+        let widths_w = 3 * sec_btn + 2 * gap;
+        let colors_w = COLOR_PRESETS.len() as i32 * swatch_sz + (COLOR_PRESETS.len() as i32 - 1) * swatch_gap;
+        let sec_w = pad_x * 2 + prefix_w + widths_w + sep_slot + colors_w;
+
         let sx = tx.clamp(6, (st.w - sec_w - 6).max(6));
-        let mut sy = if above { ty - sec_h - 5 } else { ty + main_h + 5 };
+        let gap_y = (5.0 * s).round() as i32;
+        let mut sy = if above { ty - sec_h - gap_y } else { ty + main_h + gap_y };
         if sy + sec_h > st.h - 6 {
-            sy = ty - sec_h - 5;
+            sy = ty - sec_h - gap_y;
         }
         if sy < 6 {
-            sy = ty + main_h + 5;
+            sy = ty + main_h + gap_y;
         }
         st.secondary_rect = Some(RECT { left: sx, top: sy, right: sx + sec_w, bottom: sy + sec_h });
 
-        let mut scx = sx + 8;
+        let mut scx = sx + pad_x;
+        let s_top = sy + pad_y;
+        let s_bot = s_top + sec_btn;
+        let s_sep_pad = (4.0 * s).round() as i32;
+
         if is_arrow {
-            for (has_head, lbl) in [(true, "↗箭头"), (false, "╱直线")] {
-                let bw = 48;
+            for (idx, (has_head, icon, tip)) in [
+                (true, SnipIcon::Arrow, "箭头"),
+                (false, SnipIcon::Line, "直线"),
+            ]
+            .iter()
+            .enumerate()
+            {
                 st.toolbar_items.push(ToolbarButtonRect {
-                    rect: RECT { left: scx, top: sy + 5, right: scx + bw, bottom: sy + 29 },
-                    label: lbl.into(),
-                    action: ToolbarAction::ArrowHead(has_head),
+                    rect: RECT { left: scx, top: s_top, right: scx + sec_btn, bottom: s_bot },
+                    icon: Some(*icon),
+                    label: String::new(),
+                    tip,
+                    action: ToolbarAction::ArrowHead(*has_head),
                 });
-                scx += bw + 3;
+                scx += sec_btn;
+                if idx == 0 {
+                    scx += gap;
+                }
             }
-            scx += 6;
+            st.toolbar_separators.push((scx + sep_slot / 2, s_top + s_sep_pad, s_bot - s_sep_pad));
+            scx += sep_slot;
         } else if is_text {
-            let bw = 50;
             st.toolbar_items.push(ToolbarButtonRect {
-                rect: RECT { left: scx, top: sy + 5, right: scx + bw, bottom: sy + 29 },
+                rect: RECT { left: scx, top: s_top, right: scx + badge_w, bottom: s_bot },
+                icon: None,
                 label: format!("{}px", st.text_font_px),
+                tip: "滚轮调节文字大小",
                 action: ToolbarAction::TextSizeBadge,
             });
-            scx += bw + 8;
+            scx += badge_w;
+            st.toolbar_separators.push((scx + sep_slot / 2, s_top + s_sep_pad, s_bot - s_sep_pad));
+            scx += sep_slot;
         }
-        for (idx, (_, lbl)) in WIDTH_PRESETS.iter().enumerate() {
-            let bw = 24;
+
+        let width_tips = ["细线宽", "中线宽", "粗线宽"];
+        for idx in 0..WIDTH_PRESETS.len() {
             st.toolbar_items.push(ToolbarButtonRect {
-                rect: RECT { left: scx, top: sy + 5, right: scx + bw, bottom: sy + 29 },
-                label: (*lbl).into(),
+                rect: RECT { left: scx, top: s_top, right: scx + sec_btn, bottom: s_bot },
+                icon: None,
+                label: String::new(),
+                tip: width_tips.get(idx).copied().unwrap_or("线宽"),
                 action: ToolbarAction::Width(idx),
             });
-            scx += bw + 3;
+            scx += sec_btn;
+            if idx + 1 < WIDTH_PRESETS.len() {
+                scx += gap;
+            }
         }
-        scx += 8;
+
+        st.toolbar_separators.push((scx + sep_slot / 2, s_top + s_sep_pad, s_bot - s_sep_pad));
+        scx += sep_slot;
+
+        let sw_top = sy + (sec_h - swatch_sz) / 2;
+        let sw_bot = sw_top + swatch_sz;
         for idx in 0..COLOR_PRESETS.len() {
-            let bw = 18;
             st.toolbar_items.push(ToolbarButtonRect {
-                rect: RECT { left: scx, top: sy + 8, right: scx + bw, bottom: sy + 26 },
+                rect: RECT { left: scx, top: sw_top, right: scx + swatch_sz, bottom: sw_bot },
+                icon: None,
                 label: String::new(),
+                tip: "",
                 action: ToolbarAction::Color(idx),
             });
-            scx += bw + 5;
+            scx += swatch_sz + swatch_gap;
         }
     }
 }
 
-unsafe fn draw_toolbar(hdc: HDC, st: &SnipOverlayState) {
-    let tr = st.toolbar_rect;
-    let bg = CreateSolidBrush(0x0026_25_25);
-    let pen = CreatePen(PS_SOLID as i32, 1, 0x004A_48_46);
-    let ob = SelectObject(hdc, bg as _);
-    let op = SelectObject(hdc, pen as _);
-    RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, 8, 8);
+#[inline]
+fn colorref_to_rgb(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+unsafe fn draw_toolbar(hdc: HDC, dst_slice: &mut [u8], st: &SnipOverlayState) {
+    let s = st.dpi_scale.clamp(1.0, 2.5);
+
+    // 计算主栏 + 二级栏的联合外包框，一次性做背景混合与写出
+    let mut box_r = st.toolbar_rect;
     if let Some(sr) = st.secondary_rect {
-        RoundRect(hdc, sr.left, sr.top, sr.right, sr.bottom, 8, 8);
+        box_r.left = box_r.left.min(sr.left);
+        box_r.top = box_r.top.min(sr.top);
+        box_r.right = box_r.right.max(sr.right);
+        box_r.bottom = box_r.bottom.max(sr.bottom);
     }
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    let _ = DeleteObject(bg as _);
-    let _ = DeleteObject(pen as _);
+    // 给外描边留 2px 余量
+    let ox = (box_r.left - 2).max(0);
+    let oy = (box_r.top - 2).max(0);
+    let ow = ((box_r.right + 2).min(st.w) - ox).max(1);
+    let oh = ((box_r.bottom + 2).min(st.h) - oy).max(1);
+
+    let mut canvas = PixelCanvas::from_subrect_bgra(dst_slice, st.w, st.h, ox, oy, ow, oh);
+    let draw_bar_bg = |c: &mut PixelCanvas, r: RECT| {
+        let lx = (r.left - ox) as f32;
+        let ly = (r.top - oy) as f32;
+        let lw = (r.right - r.left) as f32;
+        let lh = (r.bottom - r.top) as f32;
+        c.fill_rrect(lx, ly, lw, lh, 8.0 * s, 0x26292F, 0.96);
+        c.stroke_rrect(lx, ly, lw, lh, 8.0 * s, (1.0 * s).max(1.0), 0xFFFFFF, 0.24);
+    };
+    draw_bar_bg(&mut canvas, st.toolbar_rect);
+    if let Some(sr) = st.secondary_rect {
+        draw_bar_bg(&mut canvas, sr);
+    }
+
+    for &(sx, sy0, sy1) in &st.toolbar_separators {
+        canvas.draw_line_aa(
+            (sx - ox) as f32,
+            (sy0 - oy) as f32,
+            (sx - ox) as f32,
+            (sy1 - oy) as f32,
+            (1.0 * s).max(1.0),
+            0xFFFFFF,
+            0.22,
+        );
+    }
 
     let can_share = (st.callbacks.can_share)();
+    let mut text_badges: Vec<(RECT, String)> = Vec::new();
+    let mut hovered_tip: Option<(RECT, &'static str)> = None;
+
     for item in &st.toolbar_items {
+        let is_hovered = point_in_rect(&item.rect, st.hover_x, st.hover_y);
+        if is_hovered && !item.tip.is_empty() {
+            hovered_tip = Some((item.rect, item.tip));
+        }
+
+        let lx = (item.rect.left - ox) as f32;
+        let ly = (item.rect.top - oy) as f32;
+        let bw = (item.rect.right - item.rect.left) as f32;
+        let bh = (item.rect.bottom - item.rect.top) as f32;
+        let cx = lx + bw * 0.5;
+        let cy = ly + bh * 0.5;
+
         match item.action {
             ToolbarAction::Color(idx) => {
-                let (col, _) = COLOR_PRESETS[idx];
-                let br = CreateSolidBrush(col);
-                let border = if idx == st.color_idx { 0x00FF_FF_FF } else { 0x0010_10_10 };
-                let p = CreatePen(PS_SOLID as i32, if idx == st.color_idx { 2 } else { 1 }, border);
-                let ob2 = SelectObject(hdc, br as _);
-                let op2 = SelectObject(hdc, p as _);
-                Ellipse(hdc, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom);
-                SelectObject(hdc, ob2);
-                SelectObject(hdc, op2);
-                let _ = DeleteObject(br as _);
-                let _ = DeleteObject(p as _);
+                let rgb = colorref_to_rgb(COLOR_PRESETS[idx].0);
+                let radius = (bw.min(bh) * 0.5 - 1.5 * s).max(4.0);
+                canvas.fill_circle(cx, cy, radius, rgb, 1.0);
+                if idx == st.color_idx {
+                    canvas.stroke_circle(cx, cy, radius, (1.8 * s).max(1.5), 0xFFFFFF, 0.98);
+                } else {
+                    canvas.stroke_circle(cx, cy, radius, (1.0 * s).max(1.0), 0xFFFFFF, 0.32);
+                }
+            }
+            ToolbarAction::TextSizeBadge => {
+                canvas.fill_rrect(lx, ly, bw, bh, 5.5 * s, 0xFFFFFF, 0.12);
+                text_badges.push((item.rect, item.label.clone()));
+            }
+            ToolbarAction::Width(idx) => {
+                let is_active = st.width_idx == idx;
+                if is_active {
+                    canvas.fill_rrect(lx, ly, bw, bh, 6.0 * s, 0x0F6BE0, 0.95);
+                } else if is_hovered {
+                    canvas.fill_rrect(lx, ly, bw, bh, 6.0 * s, 0xFFFFFF, 0.16);
+                }
+                let dot_r = match idx {
+                    0 => 1.8 * s,
+                    1 => 2.8 * s,
+                    _ => 4.0 * s,
+                };
+                let dot_rgb = if is_active || is_hovered { 0xFFFFFF } else { 0xF5F7FC };
+                canvas.fill_circle(cx, cy, dot_r, dot_rgb, 1.0);
             }
             _ => {
                 let is_active = match item.action {
                     ToolbarAction::Tool(t) => st.active_tool == t,
                     ToolbarAction::ArrowHead(h) => st.arrow_has_head == h,
-                    ToolbarAction::Width(i) => st.width_idx == i,
                     _ => false,
                 };
                 let is_disabled = (item.action == ToolbarAction::Share && !can_share)
                     || (item.action == ToolbarAction::Undo && st.undo_history.is_empty())
                     || (item.action == ToolbarAction::Redo && st.redo_history.is_empty());
-                let fill = if item.action == ToolbarAction::Copy {
-                    0x00F7_8020
-                } else if is_active {
-                    0x00F7_8020
-                } else {
-                    0x0033_32_31
-                };
-                let br = CreateSolidBrush(fill);
-                let p = CreatePen(PS_SOLID as i32, 1, if is_active { 0x00FF_FF_FF } else { 0x0048_46_44 });
-                let ob2 = SelectObject(hdc, br as _);
-                let op2 = SelectObject(hdc, p as _);
-                RoundRect(hdc, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, 6, 6);
-                SelectObject(hdc, ob2);
-                SelectObject(hdc, op2);
-                let _ = DeleteObject(br as _);
-                let _ = DeleteObject(p as _);
+                let is_primary = item.action == ToolbarAction::Copy;
 
-                let text_color = if is_disabled { 0x0076_76_76 } else { 0x00FF_FF_FF };
-                draw_ui_text(hdc, &item.label, item.rect, text_color, -12);
+                let (bg_opt, icon_rgb, icon_alpha) = if is_active {
+                    (Some((0x0F6BE0_u32, 0.95_f32)), 0xFFFFFF_u32, 1.0_f32)
+                } else if is_primary && !is_disabled {
+                    let bg_a = if is_hovered { 0.38 } else { 0.24 };
+                    (Some((0x2080F7, bg_a)), 0x5CBDFF, 1.0)
+                } else if is_disabled {
+                    (None, 0x9EA6B3, 0.45)
+                } else if is_hovered {
+                    (Some((0xFFFFFF, 0.16)), 0xFFFFFF, 1.0)
+                } else {
+                    (None, 0xF5F7FC, 1.0)
+                };
+
+                if let Some((bg_rgb, bg_a)) = bg_opt {
+                    canvas.fill_rrect(lx, ly, bw, bh, 6.0 * s, bg_rgb, bg_a);
+                }
+                if let Some(icon) = item.icon {
+                    let icon_sz = (bw.min(bh) * 0.59).max(12.0);
+                    canvas.draw_snip_icon(icon, cx, cy, icon_sz, icon_rgb, icon_alpha);
+                }
             }
         }
+    }
+
+    canvas.blit_to_bgra(dst_slice, st.w, st.h, ox, oy);
+
+    for (rc, lbl) in text_badges {
+        draw_ui_text(hdc, &lbl, rc, 0x00F2_F5FA, -(11.5 * s).round() as i32);
+    }
+
+    // 悬停提示胶囊（Tooltip）
+    if let Some((btn_rc, tip)) = hovered_tip {
+        let char_w = (10.5 * s).round() as i32;
+        let tip_w = (tip.chars().count() as i32 * char_w + (18.0 * s).round() as i32)
+            .clamp((54.0 * s).round() as i32, (280.0 * s).round() as i32);
+        let tip_h = (24.0 * s).round() as i32;
+        let tip_x = (((btn_rc.left + btn_rc.right) / 2) - tip_w / 2).clamp(6, (st.w - tip_w - 6).max(6));
+        let mut tip_y = st.toolbar_rect.top - tip_h - (6.0 * s).round() as i32;
+        if let Some(sr) = st.secondary_rect {
+            if sr.top < st.toolbar_rect.top {
+                tip_y = sr.top - tip_h - (6.0 * s).round() as i32;
+            }
+        }
+        if tip_y < 6 {
+            let bottom_anchor = st
+                .secondary_rect
+                .map(|sr| sr.bottom.max(st.toolbar_rect.bottom))
+                .unwrap_or(st.toolbar_rect.bottom);
+            tip_y = bottom_anchor + (6.0 * s).round() as i32;
+        }
+        let mut tip_canvas = PixelCanvas::from_subrect_bgra(dst_slice, st.w, st.h, tip_x, tip_y, tip_w, tip_h);
+        tip_canvas.fill_rrect(0.0, 0.0, tip_w as f32, tip_h as f32, 6.0 * s, 0x16181D, 0.94);
+        tip_canvas.stroke_rrect(0.0, 0.0, tip_w as f32, tip_h as f32, 6.0 * s, 1.0, 0xFFFFFF, 0.18);
+        tip_canvas.blit_to_bgra(dst_slice, st.w, st.h, tip_x, tip_y);
+        let tip_rc = RECT { left: tip_x, top: tip_y, right: tip_x + tip_w, bottom: tip_y + tip_h };
+        draw_ui_text(hdc, tip, tip_rc, 0x00F2_F5FA, -(11.5 * s).round() as i32);
     }
 }
 

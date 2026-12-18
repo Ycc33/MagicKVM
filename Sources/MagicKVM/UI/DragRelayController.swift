@@ -4,8 +4,10 @@ import MagicKVMCore
 
 /// 跨屏随手拖拽浮卡控制器（@MainActor）：
 /// 1. 收到远端 `dragRelayStart` 后，在光标旁显示轻量化传输进度卡片（鼠标穿透、不抢焦点）；
-/// 2. 传输落盘完成后，自动写入剪贴板（可直接 ⌘V）并将浮卡切换为可点击/拖出的原生文件卡片；
-/// 3. 用户可直接从浮卡按住拖出（100% 真实硬件 mouseDown 驱动原生 CoreDrag，绝不卡界面），投递成功后自动收起。
+/// 2. 传输落盘完成后，自动写入剪贴板（可直接 ⌘V）：
+///    - 单文件：展示紧凑原生文件卡片，按住即可拖走；
+///    - 多文件（≥2）：自动展开为独立列表货架，既可按住顶栏一次全拖，也可按住任意单行单独拖出或移除；
+/// 3. 100% 真实硬件 mouseDown 驱动原生 CoreDrag，绝不卡界面；投递成功后自动逐项移除或收起。
 @MainActor
 public final class DragRelayController {
     public enum Phase: Equatable {
@@ -66,12 +68,15 @@ public final class DragRelayController {
         shelfPanel.onDragStarted = { [weak self] in
             self?.onShelfDragStarted?()
         }
-        shelfPanel.onDragEnded = { [weak self] urls, op in
+        shelfPanel.onDragEnded = { [weak self] draggedURLs, op in
             guard let self else { return }
             if op != [] {
-                self.phase = .idle
+                self.removeURLsFromReadyPhase(draggedURLs, hideIfEmpty: true)
             }
-            self.onShelfDragEnded?(urls, op)
+            self.onShelfDragEnded?(draggedURLs, op)
+        }
+        shelfPanel.onRemoveItemRequested = { [weak self] url in
+            self?.removeURLsFromReadyPhase([url], hideIfEmpty: true)
         }
         shelfPanel.onCloseRequested = { [weak self] in
             guard let self else { return }
@@ -89,7 +94,7 @@ public final class DragRelayController {
     ) {
         cancel(batchID: nil)
         lastQuartzPoint = point
-        let title = Self.formatTitle(topLevelNames)
+        let title = DragRelayShelfLayout.formatTitle(for: topLevelNames)
         phase = .receiving(
             batchID: batchID,
             title: title,
@@ -142,7 +147,7 @@ public final class DragRelayController {
     }
 
     public func completeTransfer(batchID: String, urls: [URL]) {
-        guard case .receiving(let currentID, let title, let prevTotal, _, _) = phase,
+        guard case .receiving(let currentID, _, let prevTotal, _, _) = phase,
               currentID == batchID else {
             return
         }
@@ -152,12 +157,8 @@ public final class DragRelayController {
             return
         }
 
-        let actualBytes: UInt64 = urls.reduce(0) { sum, url in
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return sum + UInt64(max(0, size))
-        }
-        let displayBytes = actualBytes > 0 ? actualBytes : prevTotal
-        let finalTitle = urls.count == 1 ? urls[0].lastPathComponent : title
+        let displayBytes = Self.computeTotalBytes(for: urls, fallback: prevTotal)
+        let finalTitle = DragRelayShelfLayout.formatTitle(for: urls.map(\.lastPathComponent))
 
         phase = .ready(
             batchID: batchID,
@@ -208,30 +209,64 @@ public final class DragRelayController {
         phase = .idle
     }
 
-    private static func formatTitle(_ names: [String]) -> String {
-        guard let first = names.first else { return "接力文件" }
-        if names.count == 1 {
-            return first
+    private func removeURLsFromReadyPhase(_ urlsToRemove: [URL], hideIfEmpty: Bool) {
+        guard case .ready(let batchID, let currentURLs, _, _) = phase else { return }
+        let remaining = DragRelayShelfLayout.removing(urlsToRemove, from: currentURLs)
+        if remaining.isEmpty {
+            if hideIfEmpty {
+                shelfPanel.orderOut(nil)
+                phase = .idle
+            }
+            return
         }
-        return "\(first) 等 \(names.count) 项"
+        let nextBytes = Self.computeTotalBytes(for: remaining, fallback: 0)
+        let nextTitle = DragRelayShelfLayout.formatTitle(for: remaining.map(\.lastPathComponent))
+        phase = .ready(
+            batchID: batchID,
+            urls: remaining,
+            title: nextTitle,
+            totalBytes: nextBytes
+        )
+        shelfPanel.updateReadyKeepingTopLeft(urls: remaining, title: nextTitle, totalBytes: nextBytes)
+    }
+
+    private static func computeTotalBytes(for urls: [URL], fallback: UInt64) -> UInt64 {
+        let actual: UInt64 = urls.reduce(0) { sum, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + UInt64(max(0, size))
+        }
+        return actual > 0 ? actual : fallback
     }
 }
 
-// MARK: - 随手拖拽浮卡（传输中鼠标穿透，就绪后支持真实硬件左键直接拖出）
+// MARK: - 随手拖拽浮卡（传输中鼠标穿透；单文件紧凑卡片，多文件自动展开为可单拖/全拖列表货架）
 
 @MainActor
 private final class DragRelayShelfPanel: NSPanel {
     var onDragStarted: (() -> Void)?
     var onDragEnded: (([URL], NSDragOperation) -> Void)?
+    var onRemoveItemRequested: ((URL) -> Void)?
     var onCloseRequested: (() -> Void)?
 
-    private let shelfView = DragRelayShelfView(frame: NSRect(x: 0, y: 0, width: 272, height: 68))
+    private let shelfView = DragRelayShelfView(
+        frame: NSRect(
+            x: 0,
+            y: 0,
+            width: DragRelayShelfLayout.compactWidth,
+            height: DragRelayShelfLayout.compactHeight
+        )
+    )
     private var lastShownKey: String = ""
     private var lastShownPoint: CGPoint = CGPoint(x: -10000, y: -10000)
 
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 272, height: 68),
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: DragRelayShelfLayout.compactWidth,
+                height: DragRelayShelfLayout.compactHeight
+            ),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -249,10 +284,10 @@ private final class DragRelayShelfPanel: NSPanel {
             self?.onDragStarted?()
         }
         shelfView.onDragEnded = { [weak self] urls, op in
-            if op != [] {
-                self?.orderOut(nil)
-            }
             self?.onDragEnded?(urls, op)
+        }
+        shelfView.onRemoveItemRequested = { [weak self] url in
+            self?.onRemoveItemRequested?(url)
         }
         shelfView.onCloseRequested = { [weak self] in
             self?.onCloseRequested?()
@@ -279,8 +314,9 @@ private final class DragRelayShelfPanel: NSPanel {
         lastShownPoint = point
 
         ignoresMouseEvents = true
-        shelfView.configureReceiving(title: title, subtitle: subtitle, fraction: fraction)
-        positionPanel(nearQuartzPoint: point, displayGeometry: displayGeometry, offset: 18)
+        let size = DragRelayShelfLayout.panelSize(isReady: false, itemCount: 1)
+        shelfView.configureReceiving(title: title, subtitle: subtitle, fraction: fraction, size: size)
+        positionPanel(size: size, nearQuartzPoint: point, displayGeometry: displayGeometry, offset: 18)
         orderFrontRegardless()
     }
 
@@ -295,57 +331,76 @@ private final class DragRelayShelfPanel: NSPanel {
         lastShownPoint = point
 
         ignoresMouseEvents = false
-        shelfView.configureReady(urls: urls, title: title, totalBytes: totalBytes)
-        positionPanel(nearQuartzPoint: point, displayGeometry: displayGeometry, offset: 14)
+        let size = DragRelayShelfLayout.panelSize(isReady: true, itemCount: urls.count)
+        shelfView.configureReady(urls: urls, title: title, totalBytes: totalBytes, size: size)
+        positionPanel(size: size, nearQuartzPoint: point, displayGeometry: displayGeometry, offset: 14)
+        orderFrontRegardless()
+    }
+
+    func updateReadyKeepingTopLeft(urls: [URL], title: String, totalBytes: UInt64) {
+        lastShownKey = "ready:\(urls.count):\(title)"
+        ignoresMouseEvents = false
+        let newSize = DragRelayShelfLayout.panelSize(isReady: true, itemCount: urls.count)
+        let currentFrame = frame
+        let topLeftY = currentFrame.maxY
+        var nextFrame = NSRect(
+            x: currentFrame.minX,
+            y: topLeftY - newSize.height,
+            width: newSize.width,
+            height: newSize.height
+        )
+        nextFrame = clampToScreenVisibleFrame(nextFrame)
+        shelfView.configureReady(urls: urls, title: title, totalBytes: totalBytes, size: newSize)
+        setFrame(nextFrame, display: true)
         orderFrontRegardless()
     }
 
     private func positionPanel(
+        size: NSSize,
         nearQuartzPoint point: CGPoint,
         displayGeometry: DisplayGeometry,
         offset: CGFloat
     ) {
-        let size = NSSize(width: 272, height: 68)
         let rawQuartz = CGRect(x: point.x + offset, y: point.y + offset, width: size.width, height: size.height)
-        var appKitRect = displayGeometry.quartzToAppKitRect(rawQuartz)
+        let appKitRect = clampToScreenVisibleFrame(displayGeometry.quartzToAppKitRect(rawQuartz))
+        setFrame(appKitRect, display: true)
+    }
 
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(appKitRect.origin) })
+    private func clampToScreenVisibleFrame(_ rect: NSRect) -> NSRect {
+        var clamped = rect
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(clamped.origin) })
             ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
             ?? NSScreen.main
         if let visible = screen?.visibleFrame {
             let margin: CGFloat = 16
             let minX = visible.minX + margin
-            let maxX = max(minX, visible.maxX - size.width - margin)
+            let maxX = max(minX, visible.maxX - clamped.width - margin)
             let minY = visible.minY + margin
-            let maxY = max(minY, visible.maxY - size.height - margin)
-            appKitRect.origin.x = min(max(appKitRect.origin.x, minX), maxX)
-            appKitRect.origin.y = min(max(appKitRect.origin.y, minY), maxY)
+            let maxY = max(minY, visible.maxY - clamped.height - margin)
+            clamped.origin.x = min(max(clamped.origin.x, minX), maxX)
+            clamped.origin.y = min(max(clamped.origin.y, minY), maxY)
         }
-        setFrame(appKitRect, display: true)
+        return clamped
     }
 }
 
+// MARK: - 主视图容器（在紧凑单卡与多文件滚动列表之间切换）
+
 @MainActor
-private final class DragRelayShelfView: NSView, NSDraggingSource {
+private final class DragRelayShelfView: NSView {
     var onDragStarted: (() -> Void)?
     var onDragEnded: (([URL], NSDragOperation) -> Void)?
+    var onRemoveItemRequested: ((URL) -> Void)?
     var onCloseRequested: (() -> Void)?
 
     private let effectView = NSVisualEffectView()
-    private let iconView = NSImageView()
-    private let countBadge = NSTextField(labelWithString: "")
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let subtitleLabel = NSTextField(labelWithString: "")
-    private let progressTrack = NSView()
-    private let progressFill = NSView()
-    private let revealButton = NSButton()
-    private let closeButton = NSButton()
-
-    private var readyURLs: [URL] = []
-    private var isReadyMode: Bool = false
-    private var pendingMouseDownEvent: NSEvent?
-    private var dragStartInWindow: NSPoint = .zero
-    private var didBeginDragForCurrentDown: Bool = false
+    private let compactCardView = DragRelayCompactCardView()
+    private let listContainerView = NSView()
+    private let listHeaderView = DragRelayListHeaderView()
+    private let listDivider = NSView()
+    private let scrollView = NSScrollView()
+    private let documentView = FlippedStackDocumentView()
+    private var rowViews: [DragRelayFileRowView] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -361,20 +416,151 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
         effectView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(effectView)
 
+        compactCardView.translatesAutoresizingMaskIntoConstraints = false
+        compactCardView.onDragStarted = { [weak self] in self?.onDragStarted?() }
+        compactCardView.onDragEnded = { [weak self] urls, op in self?.onDragEnded?(urls, op) }
+        compactCardView.onCloseRequested = { [weak self] in self?.onCloseRequested?() }
+        addSubview(compactCardView)
+
+        listContainerView.translatesAutoresizingMaskIntoConstraints = false
+        listContainerView.isHidden = true
+        addSubview(listContainerView)
+
+        listHeaderView.translatesAutoresizingMaskIntoConstraints = false
+        listHeaderView.onDragStarted = { [weak self] in self?.onDragStarted?() }
+        listHeaderView.onDragEnded = { [weak self] urls, op in self?.onDragEnded?(urls, op) }
+        listHeaderView.onCloseRequested = { [weak self] in self?.onCloseRequested?() }
+        listContainerView.addSubview(listHeaderView)
+
+        listDivider.wantsLayer = true
+        listDivider.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
+        listDivider.translatesAutoresizingMaskIntoConstraints = false
+        listContainerView.addSubview(listDivider)
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.documentView = documentView
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        listContainerView.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            compactCardView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            compactCardView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            compactCardView.topAnchor.constraint(equalTo: topAnchor),
+            compactCardView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            listContainerView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            listContainerView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            listContainerView.topAnchor.constraint(equalTo: topAnchor),
+            listContainerView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            listHeaderView.leadingAnchor.constraint(equalTo: listContainerView.leadingAnchor),
+            listHeaderView.trailingAnchor.constraint(equalTo: listContainerView.trailingAnchor),
+            listHeaderView.topAnchor.constraint(equalTo: listContainerView.topAnchor),
+            listHeaderView.heightAnchor.constraint(equalToConstant: DragRelayShelfLayout.listHeaderHeight),
+
+            listDivider.leadingAnchor.constraint(equalTo: listContainerView.leadingAnchor, constant: 10),
+            listDivider.trailingAnchor.constraint(equalTo: listContainerView.trailingAnchor, constant: -10),
+            listDivider.topAnchor.constraint(equalTo: listHeaderView.bottomAnchor),
+            listDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            scrollView.leadingAnchor.constraint(equalTo: listContainerView.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: listContainerView.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: listDivider.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: listContainerView.bottomAnchor, constant: -DragRelayShelfLayout.listBottomPadding + 2),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configureReceiving(title: String, subtitle: String, fraction: Double, size: NSSize) {
+        frame.size = size
+        compactCardView.isHidden = false
+        listContainerView.isHidden = true
+        compactCardView.configureReceiving(title: title, subtitle: subtitle, fraction: fraction, width: size.width)
+    }
+
+    func configureReady(urls: [URL], title: String, totalBytes: UInt64, size: NSSize) {
+        frame.size = size
+        if urls.count <= 1 {
+            compactCardView.isHidden = false
+            listContainerView.isHidden = true
+            compactCardView.configureReady(urls: urls, title: title, totalBytes: totalBytes)
+        } else {
+            compactCardView.isHidden = true
+            listContainerView.isHidden = false
+            listHeaderView.configure(urls: urls, totalBytes: totalBytes)
+            rebuildRows(urls: urls, width: size.width)
+        }
+    }
+
+    private func rebuildRows(urls: [URL], width: CGFloat) {
+        for v in rowViews {
+            v.removeFromSuperview()
+        }
+        rowViews.removeAll()
+
+        let rowH = DragRelayShelfLayout.listRowHeight
+        let totalH = CGFloat(urls.count) * rowH
+        documentView.frame = NSRect(x: 0, y: 0, width: width, height: totalH)
+
+        for (idx, url) in urls.enumerated() {
+            let row = DragRelayFileRowView(frame: NSRect(x: 0, y: CGFloat(idx) * rowH, width: width, height: rowH))
+            row.configure(url: url)
+            row.onDragStarted = { [weak self] in self?.onDragStarted?() }
+            row.onDragEnded = { [weak self] draggedURLs, op in self?.onDragEnded?(draggedURLs, op) }
+            row.onRemoveRequested = { [weak self] removedURL in self?.onRemoveItemRequested?(removedURL) }
+            documentView.addSubview(row)
+            rowViews.append(row)
+        }
+        scrollView.hasVerticalScroller = urls.count > DragRelayShelfLayout.maxVisibleRows
+        documentView.scroll(NSPoint(x: 0, y: 0))
+    }
+}
+
+private final class FlippedStackDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+// MARK: - 紧凑单卡视图（接收中 & 单文件）
+
+@MainActor
+private final class DragRelayCompactCardView: NSView, NSDraggingSource {
+    var onDragStarted: (() -> Void)?
+    var onDragEnded: (([URL], NSDragOperation) -> Void)?
+    var onCloseRequested: (() -> Void)?
+
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let progressTrack = NSView()
+    private let progressFill = NSView()
+    private let revealButton = NSButton()
+    private let closeButton = NSButton()
+
+    private var readyURLs: [URL] = []
+    private var isReadyMode: Bool = false
+    private var pendingMouseDownEvent: NSEvent?
+    private var dragStartInWindow: NSPoint = .zero
+    private var didBeginDragForCurrentDown: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(iconView)
-
-        countBadge.font = .systemFont(ofSize: 10, weight: .bold)
-        countBadge.textColor = .white
-        countBadge.alignment = .center
-        countBadge.wantsLayer = true
-        countBadge.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-        countBadge.layer?.cornerRadius = 8
-        countBadge.layer?.masksToBounds = true
-        countBadge.isHidden = true
-        countBadge.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(countBadge)
 
         titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         titleLabel.textColor = .labelColor
@@ -401,26 +587,16 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
         progressFill.layer?.cornerRadius = 1.5
         progressTrack.addSubview(progressFill)
 
-        configureIconButton(revealButton, symbolName: "folder", tooltip: "在访达中显示", action: #selector(handleRevealClicked))
-        configureIconButton(closeButton, symbolName: "xmark", tooltip: "关闭浮卡", action: #selector(handleCloseClicked))
+        configureToolbarIconButton(revealButton, symbolName: "folder", tooltip: "在访达中显示", target: self, action: #selector(handleRevealClicked))
+        configureToolbarIconButton(closeButton, symbolName: "xmark", tooltip: "关闭浮卡", target: self, action: #selector(handleCloseClicked))
         addSubview(revealButton)
         addSubview(closeButton)
 
         NSLayoutConstraint.activate([
-            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            effectView.topAnchor.constraint(equalTo: topAnchor),
-            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
-
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 38),
             iconView.heightAnchor.constraint(equalToConstant: 38),
-
-            countBadge.trailingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4),
-            countBadge.topAnchor.constraint(equalTo: iconView.topAnchor, constant: -3),
-            countBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 16),
-            countBadge.heightAnchor.constraint(equalToConstant: 16),
 
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -451,31 +627,17 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func configureIconButton(_ btn: NSButton, symbolName: String, tooltip: String, action: Selector) {
-        btn.isBordered = false
-        btn.bezelStyle = .regularSquare
-        btn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
-        btn.imagePosition = .imageOnly
-        btn.contentTintColor = .secondaryLabelColor
-        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
-        btn.toolTip = tooltip
-        btn.target = self
-        btn.action = action
-        btn.translatesAutoresizingMaskIntoConstraints = false
-    }
-
-    func configureReceiving(title: String, subtitle: String, fraction: Double) {
+    func configureReceiving(title: String, subtitle: String, fraction: Double, width: CGFloat) {
         isReadyMode = false
         readyURLs = []
         iconView.image = NSImage(systemSymbolName: "arrow.down.doc.fill", accessibilityDescription: nil)
         iconView.contentTintColor = .controlAccentColor
-        countBadge.isHidden = true
         titleLabel.stringValue = title
         subtitleLabel.stringValue = subtitle
         revealButton.isHidden = true
         closeButton.isHidden = true
         progressTrack.isHidden = false
-        let trackWidth = max(0, bounds.width - 24)
+        let trackWidth = max(0, width - 24)
         progressFill.frame = NSRect(x: 0, y: 0, width: trackWidth * min(1, max(0, fraction)), height: 3)
     }
 
@@ -488,12 +650,6 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
             iconView.image = fileIcon
             iconView.contentTintColor = nil
         }
-        if urls.count > 1 {
-            countBadge.stringValue = " \(urls.count) "
-            countBadge.isHidden = false
-        } else {
-            countBadge.isHidden = true
-        }
         titleLabel.stringValue = title
         let sizeText = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
         subtitleLabel.stringValue = "\(sizeText) · 拖走使用 · 已复制 ⌘V"
@@ -502,13 +658,8 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
         progressTrack.isHidden = true
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool {
-        true
-    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         guard isReadyMode, !readyURLs.isEmpty else {
@@ -521,9 +672,7 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isReadyMode, !readyURLs.isEmpty, !didBeginDragForCurrentDown else {
-            return
-        }
+        guard isReadyMode, !readyURLs.isEmpty, !didBeginDragForCurrentDown else { return }
         let dist = hypot(event.locationInWindow.x - dragStartInWindow.x, event.locationInWindow.y - dragStartInWindow.y)
         guard dist >= 3.0 else { return }
 
@@ -532,28 +681,8 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
         pendingMouseDownEvent = nil
 
         let iconCenter = NSPoint(x: iconView.frame.midX, y: iconView.frame.midY)
-        var items: [NSDraggingItem] = []
-        items.reserveCapacity(readyURLs.count)
-
-        for (index, url) in readyURLs.enumerated() {
-            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let icon = NSWorkspace.shared.icon(forFile: url.path)
-            icon.size = NSSize(width: 44, height: 44)
-            let offset = CGFloat(min(index, 4)) * 3.0
-            let frame = NSRect(
-                x: iconCenter.x - 22 + offset,
-                y: iconCenter.y - 22 - offset,
-                width: 44,
-                height: 44
-            )
-            item.setDraggingFrame(frame, contents: icon)
-            items.append(item)
-        }
-
-        let session = beginDraggingSession(with: items, event: downEvent, source: self)
-        session.animatesToStartingPositionsOnCancelOrFail = true
+        startNativeFileDrag(urls: readyURLs, anchorCenter: iconCenter, downEvent: downEvent, view: self, source: self)
         onDragStarted?()
-        DiagnosticLogger.shared.info("drag.relay", "从随手浮卡启动原生拖拽: count=\(items.count)")
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -570,19 +699,375 @@ private final class DragRelayShelfView: NSView, NSDraggingSource {
         onCloseRequested?()
     }
 
-    func draggingSession(
-        _ session: NSDraggingSession,
-        sourceOperationMaskFor context: NSDraggingContext
-    ) -> NSDragOperation {
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
     }
 
-    func draggingSession(
-        _ session: NSDraggingSession,
-        endedAt screenPoint: NSPoint,
-        operation: NSDragOperation
-    ) {
-        DiagnosticLogger.shared.info("drag.relay", "浮卡原生拖拽结束: op=\(operation.rawValue)")
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        DiagnosticLogger.shared.info("drag.relay", "单卡原生拖拽结束: op=\(operation.rawValue)")
         onDragEnded?(readyURLs, operation)
     }
+}
+
+// MARK: - 多文件列表顶部汇总栏（按住拖动一次全选拖走全部文件）
+
+@MainActor
+private final class DragRelayListHeaderView: NSView, NSDraggingSource {
+    var onDragStarted: (() -> Void)?
+    var onDragEnded: (([URL], NSDragOperation) -> Void)?
+    var onCloseRequested: (() -> Void)?
+
+    private let countBadge = NSTextField(labelWithString: "")
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let revealButton = NSButton()
+    private let closeButton = NSButton()
+
+    private var allURLs: [URL] = []
+    private var pendingMouseDownEvent: NSEvent?
+    private var dragStartInWindow: NSPoint = .zero
+    private var didBeginDragForCurrentDown: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+
+        countBadge.font = .systemFont(ofSize: 11, weight: .bold)
+        countBadge.textColor = .white
+        countBadge.alignment = .center
+        countBadge.wantsLayer = true
+        countBadge.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        countBadge.layer?.cornerRadius = 10
+        countBadge.layer?.masksToBounds = true
+        countBadge.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(countBadge)
+
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        subtitleLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.maximumNumberOfLines = 1
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(subtitleLabel)
+
+        configureToolbarIconButton(revealButton, symbolName: "folder", tooltip: "在访达中显示全部", target: self, action: #selector(handleRevealClicked))
+        configureToolbarIconButton(closeButton, symbolName: "xmark", tooltip: "关闭列表", target: self, action: #selector(handleCloseClicked))
+        addSubview(revealButton)
+        addSubview(closeButton)
+
+        NSLayoutConstraint.activate([
+            countBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            countBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            countBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 22),
+            countBadge.heightAnchor.constraint(equalToConstant: 20),
+
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 22),
+            closeButton.heightAnchor.constraint(equalToConstant: 22),
+
+            revealButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            revealButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            revealButton.widthAnchor.constraint(equalToConstant: 22),
+            revealButton.heightAnchor.constraint(equalToConstant: 22),
+
+            titleLabel.leadingAnchor.constraint(equalTo: countBadge.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: revealButton.leadingAnchor, constant: -6),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 7),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subtitleLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1.5),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(urls: [URL], totalBytes: UInt64) {
+        allURLs = urls
+        countBadge.stringValue = " \(urls.count) "
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
+        titleLabel.stringValue = "已收到 \(urls.count) 项 · \(sizeText)"
+        subtitleLabel.stringValue = "拖此处全选 · 按行单拖 · ⌘V"
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !allURLs.isEmpty else {
+            super.mouseDown(with: event)
+            return
+        }
+        pendingMouseDownEvent = event
+        dragStartInWindow = event.locationInWindow
+        didBeginDragForCurrentDown = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !allURLs.isEmpty, !didBeginDragForCurrentDown else { return }
+        let dist = hypot(event.locationInWindow.x - dragStartInWindow.x, event.locationInWindow.y - dragStartInWindow.y)
+        guard dist >= 3.0 else { return }
+
+        didBeginDragForCurrentDown = true
+        let downEvent = pendingMouseDownEvent ?? event
+        pendingMouseDownEvent = nil
+
+        let anchor = NSPoint(x: countBadge.frame.midX, y: countBadge.frame.midY)
+        startNativeFileDrag(urls: allURLs, anchorCenter: anchor, downEvent: downEvent, view: self, source: self)
+        onDragStarted?()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pendingMouseDownEvent = nil
+        didBeginDragForCurrentDown = false
+    }
+
+    @objc private func handleRevealClicked() {
+        guard !allURLs.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(allURLs)
+    }
+
+    @objc private func handleCloseClicked() {
+        onCloseRequested?()
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        DiagnosticLogger.shared.info("drag.relay", "列表顶栏全选拖拽结束: count=\(allURLs.count) op=\(operation.rawValue)")
+        onDragEnded?(allURLs, operation)
+    }
+}
+
+// MARK: - 多文件列表单行视图（悬停高亮 + 独立拖出单个文件 + 单行移除）
+
+@MainActor
+private final class DragRelayFileRowView: NSView, NSDraggingSource {
+    var onDragStarted: (() -> Void)?
+    var onDragEnded: (([URL], NSDragOperation) -> Void)?
+    var onRemoveRequested: ((URL) -> Void)?
+
+    private let hoverBg = NSView()
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let metaLabel = NSTextField(labelWithString: "")
+    private let removeButton = NSButton()
+    private var hoverArea: NSTrackingArea?
+
+    private var fileURL: URL?
+    private var pendingMouseDownEvent: NSEvent?
+    private var dragStartInWindow: NSPoint = .zero
+    private var didBeginDragForCurrentDown: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+
+        hoverBg.wantsLayer = true
+        hoverBg.layer?.cornerRadius = 8
+        hoverBg.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+        hoverBg.isHidden = true
+        hoverBg.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hoverBg)
+
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        nameLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        nameLabel.textColor = .labelColor
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.maximumNumberOfLines = 1
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(nameLabel)
+
+        metaLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        metaLabel.textColor = .secondaryLabelColor
+        metaLabel.alignment = .right
+        metaLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        metaLabel.setContentHuggingPriority(.required, for: .horizontal)
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(metaLabel)
+
+        configureToolbarIconButton(removeButton, symbolName: "xmark", tooltip: "从此列表移除", target: self, action: #selector(handleRemoveClicked))
+        removeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
+        removeButton.alphaValue = 0.55
+        addSubview(removeButton)
+
+        NSLayoutConstraint.activate([
+            hoverBg.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            hoverBg.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            hoverBg.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            hoverBg.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            iconView.heightAnchor.constraint(equalToConstant: 24),
+
+            removeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            removeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            removeButton.widthAnchor.constraint(equalToConstant: 18),
+            removeButton.heightAnchor.constraint(equalToConstant: 18),
+
+            metaLabel.trailingAnchor.constraint(equalTo: removeButton.leadingAnchor, constant: -6),
+            metaLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: metaLabel.leadingAnchor, constant: -8),
+            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(url: URL) {
+        fileURL = url
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 24, height: 24)
+        iconView.image = icon
+        nameLabel.stringValue = url.lastPathComponent
+
+        let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        if vals?.isDirectory == true {
+            metaLabel.stringValue = "文件夹"
+        } else {
+            let sz = Int64(max(0, vals?.fileSize ?? 0))
+            metaLabel.stringValue = ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hoverBg.isHidden = false
+        removeButton.alphaValue = 1.0
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverBg.isHidden = true
+        removeButton.alphaValue = 0.55
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard fileURL != nil else {
+            super.mouseDown(with: event)
+            return
+        }
+        pendingMouseDownEvent = event
+        dragStartInWindow = event.locationInWindow
+        didBeginDragForCurrentDown = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let url = fileURL, !didBeginDragForCurrentDown else { return }
+        let dist = hypot(event.locationInWindow.x - dragStartInWindow.x, event.locationInWindow.y - dragStartInWindow.y)
+        guard dist >= 3.0 else { return }
+
+        didBeginDragForCurrentDown = true
+        let downEvent = pendingMouseDownEvent ?? event
+        pendingMouseDownEvent = nil
+
+        let anchor = NSPoint(x: iconView.frame.midX, y: iconView.frame.midY)
+        startNativeFileDrag(urls: [url], anchorCenter: anchor, downEvent: downEvent, view: self, source: self)
+        onDragStarted?()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pendingMouseDownEvent = nil
+        didBeginDragForCurrentDown = false
+    }
+
+    @objc private func handleRemoveClicked() {
+        guard let url = fileURL else { return }
+        onRemoveRequested?(url)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        guard let url = fileURL else { return }
+        DiagnosticLogger.shared.info("drag.relay", "列表单行拖拽结束: file=\(url.lastPathComponent) op=\(operation.rawValue)")
+        onDragEnded?([url], operation)
+    }
+}
+
+// MARK: - 共享辅助函数
+
+@MainActor
+private func configureToolbarIconButton(
+    _ btn: NSButton,
+    symbolName: String,
+    tooltip: String,
+    target: AnyObject,
+    action: Selector
+) {
+    btn.isBordered = false
+    btn.bezelStyle = .regularSquare
+    btn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
+    btn.imagePosition = .imageOnly
+    btn.contentTintColor = .secondaryLabelColor
+    btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+    btn.toolTip = tooltip
+    btn.target = target
+    btn.action = action
+    btn.translatesAutoresizingMaskIntoConstraints = false
+}
+
+@MainActor
+private func startNativeFileDrag(
+    urls: [URL],
+    anchorCenter: NSPoint,
+    downEvent: NSEvent,
+    view: NSView,
+    source: NSDraggingSource
+) {
+    var items: [NSDraggingItem] = []
+    items.reserveCapacity(urls.count)
+    for (index, url) in urls.enumerated() {
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 42, height: 42)
+        let offset = CGFloat(min(index, 4)) * 3.0
+        let frame = NSRect(
+            x: anchorCenter.x - 21 + offset,
+            y: anchorCenter.y - 21 - offset,
+            width: 42,
+            height: 42
+        )
+        item.setDraggingFrame(frame, contents: icon)
+        items.append(item)
+    }
+    let session = view.beginDraggingSession(with: items, event: downEvent, source: source)
+    session.animatesToStartingPositionsOnCancelOrFail = true
+    DiagnosticLogger.shared.info("drag.relay", "从随手浮卡启动原生拖拽: count=\(items.count)")
 }

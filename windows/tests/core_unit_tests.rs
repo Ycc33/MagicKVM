@@ -558,3 +558,176 @@ fn input_ipc_frame_roundtrip_and_validation() {
     );
 }
 
+#[test]
+fn test_snip_toolbar_icons_rendering_and_bounds() {
+    use magic_kvm_core::canvas_ui::{PixelCanvas, SnipIcon};
+
+    let all_icons = [
+        SnipIcon::Rect,
+        SnipIcon::Ellipse,
+        SnipIcon::Arrow,
+        SnipIcon::Line,
+        SnipIcon::Pen,
+        SnipIcon::Highlighter,
+        SnipIcon::Mosaic,
+        SnipIcon::Text,
+        SnipIcon::Eraser,
+        SnipIcon::Undo,
+        SnipIcon::Redo,
+        SnipIcon::Cancel,
+        SnipIcon::Pin,
+        SnipIcon::Share,
+        SnipIcon::Save,
+        SnipIcon::Copy,
+    ];
+
+    for icon in all_icons {
+        let mut c = PixelCanvas::new(36, 36);
+        c.clear(0x26292F);
+        c.draw_snip_icon(icon, 18.0, 18.0, 17.0, 0xF5F7FC, 1.0);
+        let changed = c
+            .bgra
+            .chunks_exact(4)
+            .filter(|px| px[0] != 0x2F || px[1] != 0x29 || px[2] != 0x26)
+            .count();
+        assert!(changed > 8, "SnipIcon {:?} 应渲染出清晰可见的非背景像素", icon);
+
+        // 越界中心点与极端尺寸保护（不得 panic）
+        c.draw_snip_icon(icon, -5.0, 40.0, 20.0, 0xFFFFFF, 0.8);
+    }
+
+    // 校验 subrect 拷贝与回写边界安全
+    let mut big = vec![0x20u8; 64 * 48 * 4];
+    let mut sub = PixelCanvas::from_subrect_bgra(&big, 64, 48, -4, -4, 24, 24);
+    sub.fill_rrect(2.0, 2.0, 20.0, 20.0, 4.0, 0x0F6BE0, 0.95);
+    sub.blit_to_bgra(&mut big, 64, 48, -4, -4);
+
+    // 若设置环境变量，则导出完整 1x + 2x 主工具栏与二级栏视觉预览 PNG
+    if let Ok(out_path) = std::env::var("MAGICKVM_EXPORT_TOOLBAR_PREVIEW") {
+        let w = 980i32;
+        let h = 280i32;
+        let mut sheet = PixelCanvas::new(w, h);
+        sheet.clear(0x161922);
+
+        let draw_bar = |canvas: &mut PixelCanvas, ox: f32, oy: f32, s: f32| {
+            let btn_sz = 28.0 * s;
+            let gap = 3.0 * s;
+            let pad_x = 7.0 * s;
+            let pad_y = 5.0 * s;
+            let sep_slot = 11.0 * s;
+            let main_w = pad_x * 2.0 + 15.0 * btn_sz + 12.0 * gap + 2.0 * sep_slot;
+            let main_h = pad_y * 2.0 + btn_sz;
+
+            canvas.fill_rrect(ox, oy, main_w, main_h, 8.0 * s, 0x26292F, 0.96);
+            canvas.stroke_rrect(ox, oy, main_w, main_h, 8.0 * s, (1.0 * s).max(1.0), 0xFFFFFF, 0.24);
+
+            let mut cx = ox + pad_x;
+            let cy = oy + pad_y + btn_sz * 0.5;
+            let top = oy + pad_y;
+
+            let tools = [
+                SnipIcon::Rect,
+                SnipIcon::Ellipse,
+                SnipIcon::Arrow,
+                SnipIcon::Pen,
+                SnipIcon::Highlighter,
+                SnipIcon::Mosaic,
+                SnipIcon::Text,
+                SnipIcon::Eraser,
+            ];
+            for (i, icon) in tools.iter().enumerate() {
+                if i == 2 {
+                    // 激活态示例
+                    canvas.fill_rrect(cx, top, btn_sz, btn_sz, 6.0 * s, 0x0F6BE0, 0.95);
+                } else if i == 4 {
+                    // 悬停态示例
+                    canvas.fill_rrect(cx, top, btn_sz, btn_sz, 6.0 * s, 0xFFFFFF, 0.16);
+                }
+                canvas.draw_snip_icon(*icon, cx + btn_sz * 0.5, cy, btn_sz * 0.59, 0xF5F7FC, 1.0);
+                cx += btn_sz + if i + 1 < tools.len() { gap } else { 0.0 };
+            }
+
+            canvas.draw_line_aa(cx + sep_slot * 0.5, top + 5.0 * s, cx + sep_slot * 0.5, top + btn_sz - 5.0 * s, (1.0 * s).max(1.0), 0xFFFFFF, 0.22);
+            cx += sep_slot;
+
+            // Undo (禁用态) & Redo (正常态)
+            canvas.draw_snip_icon(SnipIcon::Undo, cx + btn_sz * 0.5, cy, btn_sz * 0.59, 0x9EA6B3, 0.45);
+            cx += btn_sz + gap;
+            canvas.draw_snip_icon(SnipIcon::Redo, cx + btn_sz * 0.5, cy, btn_sz * 0.59, 0xF5F7FC, 1.0);
+            cx += btn_sz;
+
+            canvas.draw_line_aa(cx + sep_slot * 0.5, top + 5.0 * s, cx + sep_slot * 0.5, top + btn_sz - 5.0 * s, (1.0 * s).max(1.0), 0xFFFFFF, 0.22);
+            cx += sep_slot;
+
+            let actions = [SnipIcon::Cancel, SnipIcon::Pin, SnipIcon::Share, SnipIcon::Save, SnipIcon::Copy];
+            for (i, icon) in actions.iter().enumerate() {
+                let is_copy = *icon == SnipIcon::Copy;
+                if is_copy {
+                    canvas.fill_rrect(cx, top, btn_sz, btn_sz, 6.0 * s, 0x2080F7, 0.24);
+                }
+                let rgb = if is_copy { 0x5CBDFF } else { 0xF5F7FC };
+                canvas.draw_snip_icon(*icon, cx + btn_sz * 0.5, cy, btn_sz * 0.59, rgb, 1.0);
+                cx += btn_sz + if i + 1 < actions.len() { gap } else { 0.0 };
+            }
+
+            // 二级属性栏（含 箭头/直线 + 线宽点 + 颜色圆点）
+            let sy = oy + main_h + 6.0 * s;
+            let sec_btn = 24.0 * s;
+            let sec_h = pad_y * 2.0 + sec_btn;
+            let swatch_sz = 18.0 * s;
+            let swatch_gap = 5.0 * s;
+            let sec_w = pad_x * 2.0 + (sec_btn * 2.0 + gap + sep_slot) + (3.0 * sec_btn + 2.0 * gap) + sep_slot + (8.0 * swatch_sz + 7.0 * swatch_gap);
+            canvas.fill_rrect(ox, sy, sec_w, sec_h, 8.0 * s, 0x26292F, 0.96);
+            canvas.stroke_rrect(ox, sy, sec_w, sec_h, 8.0 * s, (1.0 * s).max(1.0), 0xFFFFFF, 0.24);
+
+            let mut scx = ox + pad_x;
+            let stop = sy + pad_y;
+            let scy = stop + sec_btn * 0.5;
+            canvas.fill_rrect(scx, stop, sec_btn, sec_btn, 6.0 * s, 0x0F6BE0, 0.95);
+            canvas.draw_snip_icon(SnipIcon::Arrow, scx + sec_btn * 0.5, scy, sec_btn * 0.59, 0xFFFFFF, 1.0);
+            scx += sec_btn + gap;
+            canvas.draw_snip_icon(SnipIcon::Line, scx + sec_btn * 0.5, scy, sec_btn * 0.59, 0xF5F7FC, 1.0);
+            scx += sec_btn;
+            canvas.draw_line_aa(scx + sep_slot * 0.5, stop + 4.0 * s, scx + sep_slot * 0.5, stop + sec_btn - 4.0 * s, (1.0 * s).max(1.0), 0xFFFFFF, 0.22);
+            scx += sep_slot;
+
+            for (idx, r) in [1.8 * s, 2.8 * s, 4.0 * s].iter().enumerate() {
+                if idx == 1 {
+                    canvas.fill_rrect(scx, stop, sec_btn, sec_btn, 6.0 * s, 0x0F6BE0, 0.95);
+                }
+                canvas.fill_circle(scx + sec_btn * 0.5, scy, *r, 0xFFFFFF, 1.0);
+                scx += sec_btn + if idx < 2 { gap } else { 0.0 };
+            }
+            canvas.draw_line_aa(scx + sep_slot * 0.5, stop + 4.0 * s, scx + sep_slot * 0.5, stop + sec_btn - 4.0 * s, (1.0 * s).max(1.0), 0xFFFFFF, 0.22);
+            scx += sep_slot;
+
+            let colors = [0xF53D3D_u32, 0xFA9424, 0xFAD629, 0x2ED16B, 0x1CC8EB, 0x2080F7, 0x9356F7, 0xFAFAFA];
+            for (idx, col) in colors.iter().enumerate() {
+                let rad = swatch_sz * 0.5 - 1.5 * s;
+                canvas.fill_circle(scx + swatch_sz * 0.5, scy, rad, *col, 1.0);
+                if idx == 0 {
+                    canvas.stroke_circle(scx + swatch_sz * 0.5, scy, rad, (1.8 * s).max(1.5), 0xFFFFFF, 0.98);
+                } else {
+                    canvas.stroke_circle(scx + swatch_sz * 0.5, scy, rad, (1.0 * s).max(1.0), 0xFFFFFF, 0.32);
+                }
+                scx += swatch_sz + swatch_gap;
+            }
+        };
+
+        // 上方：1x 预览；下方：2x HiDPI 预览
+        draw_bar(&mut sheet, 20.0, 18.0, 1.0);
+        draw_bar(&mut sheet, 20.0, 112.0, 1.85);
+
+        let mut rgba = Vec::with_capacity(sheet.bgra.len());
+        for px in sheet.bgra.chunks_exact(4) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        let file = std::fs::File::create(out_path).unwrap();
+        let mut enc = png::Encoder::new(file, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+    }
+}
+
+
