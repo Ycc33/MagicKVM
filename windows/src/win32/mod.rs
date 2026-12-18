@@ -55,6 +55,17 @@ pub enum KvmRole {
     ControlledByPeer(String),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct LastConnectedPeer {
+    device_id: String,
+    device_name: String,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppSettings {
@@ -76,6 +87,8 @@ struct AppSettings {
     auto_reconnect_enabled: bool,
     #[serde(default)]
     diagnostic_logging_enabled: bool,
+    #[serde(default)]
+    last_connected_peer: Option<LastConnectedPeer>,
     drop_dir: String,
     #[serde(default)]
     screenshot_save_dir: String,
@@ -146,6 +159,8 @@ struct CoordinatorInner {
     ui_hwnd: usize,
     suppressed_remote_snip_kc: Option<u16>,
     edge_drop_anchor: Option<(ScreenEdge, i32, i32)>,
+    last_connected_peer: Option<LastConnectedPeer>,
+    pending_outgoing_endpoint: Option<(String, u16)>,
 }
 
 pub struct WinCoordinator {
@@ -484,6 +499,8 @@ impl WinCoordinator {
                     ui_hwnd: 0,
                     suppressed_remote_snip_kc: None,
                     edge_drop_anchor: None,
+                    last_connected_peer: settings.last_connected_peer.clone(),
+                    pending_outgoing_endpoint: None,
                 }),
                 shutting_down: AtomicBool::new(false),
             }
@@ -499,6 +516,31 @@ impl WinCoordinator {
             );
         }
         coord.network.start_listener(DEFAULT_PORT);
+        if settings.auto_reconnect_enabled {
+            if let Some(last_peer) = settings.last_connected_peer {
+                let is_still_trusted = coord
+                    .trusted_store
+                    .all_peers()
+                    .iter()
+                    .any(|p| p.device_id == last_peer.device_id);
+                if is_still_trusted {
+                    let short_id: String = last_peer.device_id.chars().take(8).collect();
+                    crate::diagnostics::info(
+                        "net.peer",
+                        &format!(
+                            "启动恢复上次连接设备自动回连: peer={}({short_id}) host={:?} port={:?}",
+                            last_peer.device_name, last_peer.host, last_peer.port
+                        ),
+                    );
+                    coord.network.restore_reconnect_target(
+                        last_peer.device_id,
+                        last_peer.device_name,
+                        last_peer.host,
+                        last_peer.port,
+                    );
+                }
+            }
+        }
         Ok(coord)
     }
 
@@ -610,6 +652,7 @@ impl WinCoordinator {
             };
             st.did_initiate_conn = true;
             st.last_notice = None;
+            st.pending_outgoing_endpoint = Some((peer.addr.ip().to_string(), peer.addr.port()));
             peer
         };
         self.network.connect_addr(target.addr, target.device_name);
@@ -636,6 +679,7 @@ impl WinCoordinator {
             let mut st = self.inner.lock().unwrap();
             st.did_initiate_conn = true;
             st.last_notice = None;
+            st.pending_outgoing_endpoint = Some((clean_host.to_string(), port));
         }
         self.network.connect_host_port(clean_host, port);
     }
@@ -644,6 +688,10 @@ impl WinCoordinator {
         {
             let mut st = self.inner.lock().unwrap();
             st.did_initiate_conn = false;
+            st.pending_outgoing_endpoint = None;
+            if st.last_connected_peer.take().is_some() {
+                save_settings_locked(&self.config_dir, &st);
+            }
         }
         self.reset_kvm_and_transfers("连接已手动断开");
         self.network.disconnect();
@@ -656,6 +704,17 @@ impl WinCoordinator {
     pub fn remove_trusted_peer(&self, device_id: &str) {
         if let Err(e) = self.trusted_store.remove(device_id) {
             self.inner.lock().unwrap().last_notice = Some(format!("移除信任失败: {e}"));
+        } else {
+            let mut st = self.inner.lock().unwrap();
+            if st
+                .last_connected_peer
+                .as_ref()
+                .map(|p| p.device_id == device_id)
+                .unwrap_or(false)
+            {
+                st.last_connected_peer = None;
+                save_settings_locked(&self.config_dir, &st);
+            }
         }
         self.notify_ui();
     }
@@ -1376,6 +1435,28 @@ impl WinCoordinator {
     }
 
     fn handle_discovered_peers(&self, peers: Vec<MdnsDiscoveredPeer>) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(ref mut last) = st.last_connected_peer {
+                if let Some(matched) = peers
+                    .iter()
+                    .find(|p| p.device_id.as_deref() == Some(last.device_id.as_str()))
+                {
+                    let next_host = Some(matched.addr.ip().to_string());
+                    let next_port = Some(matched.addr.port());
+                    if last.host != next_host
+                        || last.port != next_port
+                        || last.device_name != matched.device_name
+                    {
+                        last.host = next_host;
+                        last.port = next_port;
+                        last.device_name = matched.device_name.clone();
+                        save_settings_locked(&self.config_dir, &st);
+                    }
+                }
+            }
+            st.discovered_peers = peers.clone();
+        }
         for peer in &peers {
             self.network.refresh_reconnect_target_if_matching(
                 peer.device_id.as_deref(),
@@ -1383,7 +1464,6 @@ impl WinCoordinator {
                 &peer.device_name,
             );
         }
-        self.inner.lock().unwrap().discovered_peers = peers;
         self.notify_ui();
     }
 
@@ -1399,6 +1479,7 @@ impl WinCoordinator {
             st.session_state = state.clone();
             match &state {
                 NetworkSessionState::Connected {
+                    remote_device_id,
                     remote_name,
                     remote_platform,
                     remote_protocol_version,
@@ -1414,6 +1495,32 @@ impl WinCoordinator {
                         send_edge = Some(st.edge_towards_peer);
                     }
                     st.did_initiate_conn = false;
+
+                    let outgoing_ep = st.pending_outgoing_endpoint.take();
+                    let mdns_ep = st
+                        .discovered_peers
+                        .iter()
+                        .find(|p| p.device_id.as_deref() == Some(remote_device_id.as_str()))
+                        .map(|p| (p.addr.ip().to_string(), p.addr.port()));
+                    let prev_ep = st
+                        .last_connected_peer
+                        .as_ref()
+                        .filter(|p| p.device_id == *remote_device_id)
+                        .and_then(|p| p.host.clone().zip(p.port));
+                    let (host, port) = match outgoing_ep.or(mdns_ep).or(prev_ep) {
+                        Some((h, p)) => (Some(h), Some(p)),
+                        None => (None, None),
+                    };
+                    let next_last = LastConnectedPeer {
+                        device_id: remote_device_id.clone(),
+                        device_name: remote_name.clone(),
+                        host,
+                        port,
+                    };
+                    if st.last_connected_peer.as_ref() != Some(&next_last) {
+                        st.last_connected_peer = Some(next_last);
+                        save_settings_locked(&self.config_dir, &st);
+                    }
                 }
                 NetworkSessionState::Idle => {
                     st.did_initiate_conn = false;
@@ -1955,6 +2062,7 @@ fn load_settings(dir: &PathBuf, default_downloads: &PathBuf, default_shots: &Pat
         archive_incoming_screenshot: true,
         auto_reconnect_enabled: true,
         diagnostic_logging_enabled: false,
+        last_connected_peer: None,
         drop_dir: default_downloads.to_string_lossy().into_owned(),
         screenshot_save_dir: default_shots.to_string_lossy().into_owned(),
     }
@@ -1973,6 +2081,7 @@ fn save_settings_locked(dir: &PathBuf, st: &CoordinatorInner) {
         archive_incoming_screenshot: st.archive_incoming_screenshot,
         auto_reconnect_enabled: st.auto_reconnect_enabled,
         diagnostic_logging_enabled: st.diagnostic_logging_enabled,
+        last_connected_peer: st.last_connected_peer.clone(),
         drop_dir: st.drop_dir.to_string_lossy().into_owned(),
         screenshot_save_dir: st.screenshot_save_dir.to_string_lossy().into_owned(),
     };

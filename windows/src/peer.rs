@@ -528,8 +528,55 @@ impl PeerNetworkManager {
         }
     }
 
+    pub fn restore_reconnect_target(
+        self: &Arc<Self>,
+        device_id: String,
+        device_name: String,
+        host: Option<String>,
+        port: Option<u16>,
+    ) {
+        if !self.auto_reconnect_enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let valid_target = match (host, port) {
+            (Some(h), Some(p)) if !h.trim().is_empty() && p > 0 => {
+                Some(OutgoingTarget::HostPort(h.trim().to_string(), p, device_name.clone()))
+            }
+            _ => None,
+        };
+
+        let mut spawn_info: Option<(u64, OutgoingTarget, NetworkSessionState)> = None;
+        {
+            let mut st = self.inner.lock().unwrap();
+            if st.active_conn.is_some() {
+                return;
+            }
+            st.last_connected_device_id = Some(device_id);
+            st.was_connected_once = true;
+            st.auto_reconnect_active = true;
+            st.reconnect_attempt = 0;
+
+            if let Some(target) = valid_target {
+                st.last_outgoing_target = Some(target.clone());
+                let my_gen = self.bump_reconnect_generation();
+                let next_state = NetworkSessionState::Connecting {
+                    target_name: format!("正在重连 {device_name}…"),
+                };
+                st.session_state = next_state.clone();
+                spawn_info = Some((my_gen, target, next_state));
+            } else {
+                st.last_outgoing_target = None;
+            }
+        }
+
+        if let Some((my_gen, target, next_state)) = spawn_info {
+            self.observer.on_session_state(next_state);
+            Self::spawn_reconnect_worker(Arc::clone(self), my_gen, target, 0, true);
+        }
+    }
+
     pub fn refresh_reconnect_target_if_matching(
-        &self,
+        self: &Arc<Self>,
         device_id: Option<&str>,
         addr: SocketAddr,
         device_name: &str,
@@ -537,25 +584,51 @@ impl PeerNetworkManager {
         if !self.auto_reconnect_enabled.load(Ordering::SeqCst) {
             return;
         }
-        let matched = {
+        enum MatchAction {
+            None,
+            WakeExisting,
+            SpawnNew(u64, OutgoingTarget, NetworkSessionState),
+        }
+
+        let action = {
             let mut st = self.inner.lock().unwrap();
             if !st.auto_reconnect_active || st.active_conn.is_some() {
-                false
+                MatchAction::None
             } else {
                 let id_match = match (device_id, st.last_connected_device_id.as_deref()) {
                     (Some(a), Some(b)) => a == b,
                     _ => false,
                 };
                 if id_match {
-                    st.last_outgoing_target = Some(OutgoingTarget::Addr(addr, device_name.to_string()));
-                    true
+                    let had_target = st.last_outgoing_target.is_some();
+                    let target = OutgoingTarget::Addr(addr, device_name.to_string());
+                    st.last_outgoing_target = Some(target.clone());
+                    if had_target {
+                        MatchAction::WakeExisting
+                    } else {
+                        st.reconnect_attempt = 0;
+                        let my_gen = self.bump_reconnect_generation();
+                        let next_state = NetworkSessionState::Connecting {
+                            target_name: format!("正在重连 {device_name}…"),
+                        };
+                        st.session_state = next_state.clone();
+                        MatchAction::SpawnNew(my_gen, target, next_state)
+                    }
                 } else {
-                    false
+                    MatchAction::None
                 }
             }
         };
-        if matched {
-            self.trigger_immediate_reconnect();
+
+        match action {
+            MatchAction::None => {}
+            MatchAction::WakeExisting => {
+                self.trigger_immediate_reconnect();
+            }
+            MatchAction::SpawnNew(my_gen, target, next_state) => {
+                self.observer.on_session_state(next_state);
+                Self::spawn_reconnect_worker(Arc::clone(self), my_gen, target, 0, true);
+            }
         }
     }
 
@@ -848,13 +921,19 @@ impl PeerNetworkManager {
 
     fn attach_incoming_stream(self: &Arc<Self>, stream: TcpStream, peer_label: String) {
         let (has_active, bulk_producer) = {
-            let st = self.inner.lock().unwrap();
+            let mut st = self.inner.lock().unwrap();
+            let active = st.active_conn.is_some();
+            if !active {
+                st.auto_reconnect_active = false;
+                st.reconnect_attempt = 0;
+            }
             (
-                st.active_conn.is_some(),
+                active,
                 st.bulk_producer.clone().unwrap_or_else(|| Arc::new(|| None)),
             )
         };
         if !has_active {
+            let _ = self.bump_reconnect_generation();
             self.attach_stream(stream, peer_label);
             return;
         }
@@ -1185,7 +1264,7 @@ impl PeerNetworkManager {
         }
 
         if let Some((gen_id, target, initial_attempt)) = spawn_reconnect {
-            Self::spawn_reconnect_worker(Arc::clone(self), gen_id, target, initial_attempt);
+            Self::spawn_reconnect_worker(Arc::clone(self), gen_id, target, initial_attempt, false);
         }
     }
 
@@ -1194,36 +1273,42 @@ impl PeerNetworkManager {
         expected_gen: u64,
         mut target: OutgoingTarget,
         mut attempt: usize,
+        immediate_first_attempt: bool,
     ) {
         let _ = thread::Builder::new()
             .name("magickvm-auto-reconnect".into())
             .spawn(move || {
+                let mut skip_wait = immediate_first_attempt;
                 loop {
-                    let wait_secs = reconnect_backoff_secs(attempt);
-                    let seen_wake = {
-                        let (lock, _) = &*mgr.reconnect_signal;
-                        lock.lock().unwrap().1
-                    };
+                    if !skip_wait {
+                        let wait_secs = reconnect_backoff_secs(attempt);
+                        let seen_wake = {
+                            let (lock, _) = &*mgr.reconnect_signal;
+                            lock.lock().unwrap().1
+                        };
 
-                    let mut aborted = false;
-                    {
-                        let (lock, cv) = &*mgr.reconnect_signal;
-                        let mut sig = lock.lock().unwrap();
-                        let res = cv
-                            .wait_timeout_while(sig, Duration::from_secs(wait_secs), |s| {
-                                s.0 == expected_gen && s.1 == seen_wake
-                            })
-                            .unwrap();
-                        sig = res.0;
-                        if sig.0 != expected_gen {
-                            aborted = true;
-                        } else if sig.1 != seen_wake {
-                            attempt = 0;
+                        let mut aborted = false;
+                        {
+                            let (lock, cv) = &*mgr.reconnect_signal;
+                            let mut sig = lock.lock().unwrap();
+                            let res = cv
+                                .wait_timeout_while(sig, Duration::from_secs(wait_secs), |s| {
+                                    s.0 == expected_gen && s.1 == seen_wake
+                                })
+                                .unwrap();
+                            sig = res.0;
+                            if sig.0 != expected_gen {
+                                aborted = true;
+                            } else if sig.1 != seen_wake {
+                                attempt = 0;
+                            }
                         }
-                    }
 
-                    if aborted || !mgr.auto_reconnect_enabled.load(Ordering::SeqCst) {
-                        return;
+                        if aborted || !mgr.auto_reconnect_enabled.load(Ordering::SeqCst) {
+                            return;
+                        }
+                    } else {
+                        skip_wait = false;
                     }
 
                     {
@@ -1243,9 +1328,9 @@ impl PeerNetworkManager {
                     match target.dial() {
                         Ok(stream) => {
                             let still_valid = {
+                                let st = mgr.inner.lock().unwrap();
                                 let (lock, _) = &*mgr.reconnect_signal;
                                 let sig = lock.lock().unwrap();
-                                let st = mgr.inner.lock().unwrap();
                                 sig.0 == expected_gen
                                     && st.auto_reconnect_active
                                     && st.active_conn.is_none()

@@ -730,4 +730,193 @@ fn test_snip_toolbar_icons_rendering_and_bounds() {
     }
 }
 
+#[test]
+fn test_restore_reconnect_target_cold_start_and_mdns_discovery() {
+    use magic_kvm_core::crypto::{LocalIdentity, PeerPlatform, TrustedPeer, TrustedPeerStore};
+    use magic_kvm_core::peer::{NetworkSessionState, PeerNetworkManager, PeerObserver};
+    use magic_kvm_core::protocol::WireMessage;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    struct ObsState {
+        listening_port: Option<u16>,
+        connect_count: usize,
+        is_idle: bool,
+    }
+    struct TestObs {
+        st: Mutex<ObsState>,
+        cv: Condvar,
+    }
+    impl PeerObserver for TestObs {
+        fn on_listening_port(&self, port: Option<u16>) {
+            self.st.lock().unwrap().listening_port = port;
+            self.cv.notify_all();
+        }
+        fn on_session_state(&self, state: NetworkSessionState) {
+            let mut st = self.st.lock().unwrap();
+            match state {
+                NetworkSessionState::Connected { .. } => {
+                    st.connect_count += 1;
+                    st.is_idle = false;
+                }
+                NetworkSessionState::Idle => {
+                    st.is_idle = true;
+                }
+                _ => {
+                    st.is_idle = false;
+                }
+            }
+            self.cv.notify_all();
+        }
+        fn on_message(&self, _msg: WireMessage) {}
+    }
+
+    let tmp = std::env::temp_dir().join(format!("magickvm-restore-reconn-{}", uuid::Uuid::new_v4()));
+    let dir_srv = tmp.join("srv");
+    let dir_cli = tmp.join("cli");
+    let id_srv = LocalIdentity::load_or_create(&dir_srv, "Srv".into(), PeerPlatform::Macos).unwrap();
+    let id_cli = LocalIdentity::load_or_create(&dir_cli, "Cli".into(), PeerPlatform::Windows).unwrap();
+    let store_srv = Arc::new(TrustedPeerStore::new(&dir_srv).unwrap());
+    let store_cli = Arc::new(TrustedPeerStore::new(&dir_cli).unwrap());
+    store_srv
+        .trust(TrustedPeer {
+            device_id: id_cli.device_id.clone(),
+            device_name: "Cli".into(),
+            identity_public_key_base64: id_cli.identity_public_key_base64(),
+            added_at: 0.0,
+            last_seen_at: 0.0,
+        })
+        .unwrap();
+    store_cli
+        .trust(TrustedPeer {
+            device_id: id_srv.device_id.clone(),
+            device_name: "Srv".into(),
+            identity_public_key_base64: id_srv.identity_public_key_base64(),
+            added_at: 0.0,
+            last_seen_at: 0.0,
+        })
+        .unwrap();
+
+    let mk_obs = || {
+        Arc::new(TestObs {
+            st: Mutex::new(ObsState {
+                listening_port: None,
+                connect_count: 0,
+                is_idle: true,
+            }),
+            cv: Condvar::new(),
+        })
+    };
+
+    let obs_srv = mk_obs();
+    let srv = PeerNetworkManager::new(id_srv.clone(), store_srv.clone(), obs_srv.clone());
+    srv.start_listener(0);
+    let srv_port = {
+        let mut st = obs_srv.st.lock().unwrap();
+        while st.listening_port.is_none() {
+            st = obs_srv.cv.wait(st).unwrap();
+        }
+        st.listening_port.unwrap()
+    };
+
+    // 场景 1：已知 host:port 冷启动秒连
+    {
+        let obs_cli = mk_obs();
+        let cli = PeerNetworkManager::new(id_cli.clone(), store_cli.clone(), obs_cli.clone());
+        cli.restore_reconnect_target(
+            id_srv.device_id.clone(),
+            "Srv".into(),
+            Some("127.0.0.1".into()),
+            Some(srv_port),
+        );
+        {
+            let st = obs_cli.st.lock().unwrap();
+            let res = obs_cli
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(4), |s| s.connect_count < 1)
+                .unwrap();
+            assert!(res.0.connect_count >= 1, "已知 host:port 时冷启动应立即自动回连成功");
+        }
+        cli.disconnect();
+        srv.disconnect();
+    }
+
+    // 场景 2：仅已知 device_id（暂无 host:port），先保持 Idle，待 mDNS 发现后立即直连
+    {
+        let obs_cli = mk_obs();
+        let cli = PeerNetworkManager::new(id_cli.clone(), store_cli.clone(), obs_cli.clone());
+        cli.restore_reconnect_target(id_srv.device_id.clone(), "Srv".into(), None, None);
+        {
+            let st = obs_cli.st.lock().unwrap();
+            assert!(st.is_idle && st.connect_count == 0, "无地址前应保持 Idle 不产生假连接");
+        }
+        let addr: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+        cli.refresh_reconnect_target_if_matching(Some(&id_srv.device_id), addr, "Srv");
+        {
+            let st = obs_cli.st.lock().unwrap();
+            let res = obs_cli
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(4), |s| s.connect_count < 1)
+                .unwrap();
+            assert!(res.0.connect_count >= 1, "mDNS 发现匹配设备后应立即自动回连成功");
+        }
+        cli.disconnect();
+        srv.disconnect();
+    }
+
+    // 场景 3：关闭 auto_reconnect_enabled 时不自动回连
+    {
+        let obs_cli = mk_obs();
+        let cli = PeerNetworkManager::new(id_cli.clone(), store_cli.clone(), obs_cli.clone());
+        cli.set_auto_reconnect_enabled(false);
+        cli.restore_reconnect_target(
+            id_srv.device_id.clone(),
+            "Srv".into(),
+            Some("127.0.0.1".into()),
+            Some(srv_port),
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        let st = obs_cli.st.lock().unwrap();
+        assert_eq!(st.connect_count, 0);
+        assert!(st.is_idle);
+    }
+
+    // 场景 4：入站连接到达时取消后台等待中的重连并正常接管 Connected
+    {
+        let obs_cli = mk_obs();
+        let cli = PeerNetworkManager::new(id_cli, store_cli, obs_cli.clone());
+        cli.start_listener(0);
+        let cli_port = {
+            let mut st = obs_cli.st.lock().unwrap();
+            while st.listening_port.is_none() {
+                st = obs_cli.cv.wait(st).unwrap();
+            }
+            st.listening_port.unwrap()
+        };
+        // 指向一个不可达端口让后台进入退避等待
+        cli.restore_reconnect_target(
+            id_srv.device_id.clone(),
+            "Srv".into(),
+            Some("127.0.0.1".into()),
+            Some(1),
+        );
+        // 对端主动连入 cli
+        srv.connect_host_port("127.0.0.1", cli_port);
+        {
+            let st = obs_cli.st.lock().unwrap();
+            let res = obs_cli
+                .cv
+                .wait_timeout_while(st, Duration::from_secs(4), |s| s.connect_count < 1)
+                .unwrap();
+            assert!(res.0.connect_count >= 1, "入站连接到达应正常接管并进入 Connected");
+        }
+        cli.disconnect();
+        srv.disconnect();
+    }
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+
 
